@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::runner_win::OwnedHandle;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_IO_PENDING, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
@@ -29,6 +29,22 @@ const MAX_CACHE_CONTENT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_SINGLE_CACHED_FILE_BYTES: usize = 512 * 1024;
 const MAX_CACHED_TREE_ENTRIES: usize = 50_000;
 const MAX_WATCHED_ROOTS: usize = 8;
+const CACHE_SHARD_COUNT: usize = 16;
+const MAX_TREES_PER_SHARD: usize = 4;
+
+#[repr(align(64))]
+struct TreeShard {
+    map: RwLock<HashMap<TreeKey, Arc<TreeRecord>>>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+#[repr(align(64))]
+struct ContentShard {
+    lru: RwLock<ContentLru>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
 
 #[derive(Clone, Debug)]
 pub struct CachedFileEntry {
@@ -66,12 +82,19 @@ struct FileContentEntry {
     size: u64,
     mtime_ns: u128,
     gen_num: u64,
+    referenced: AtomicBool,
     bytes: Arc<Vec<u8>>,
 }
 
+enum EvictDecision {
+    Stale,
+    SecondChance,
+    Evict,
+}
+
 struct ContentLru {
-    map: HashMap<String, FileContentEntry>,
-    order: VecDeque<(String, u64)>,
+    map: HashMap<Arc<str>, FileContentEntry>,
+    order: VecDeque<(Arc<str>, u64)>,
     next_gen: u64,
     total_bytes: usize,
     max_bytes: usize,
@@ -89,47 +112,82 @@ impl ContentLru {
         }
     }
 
+    fn mark_referenced(entry: &FileContentEntry) {
+        if !entry.referenced.load(Ordering::Relaxed) {
+            entry.referenced.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn compact_if_needed(&mut self) {
-        if self.order.len() > self.map.len().saturating_mul(2).saturating_add(1024) {
+        if self.order.len() > self.map.len().saturating_mul(2).saturating_add(128) {
             let map = &self.map;
             self.order
-                .retain(|(k, g)| map.get(k).map(|e| e.gen_num == *g).unwrap_or(false));
+                .retain(|(k, g)| map.get(k).is_some_and(|e| e.gen_num == *g));
         }
     }
 
     fn insert(&mut self, key: String, size: u64, mtime_ns: u128, bytes: Arc<Vec<u8>>) {
         let blen = bytes.len();
         if blen > MAX_SINGLE_CACHED_FILE_BYTES || blen > self.max_bytes {
+            self.remove(&key);
             return;
         }
-        if let Some(old) = self.map.remove(&key) {
+        if let Some(existing) = self.map.get_mut(key.as_str()) {
+            let new_total = self
+                .total_bytes
+                .saturating_sub(existing.bytes.len())
+                .saturating_add(blen);
+            if new_total <= self.max_bytes {
+                existing.size = size;
+                existing.mtime_ns = mtime_ns;
+                *existing.referenced.get_mut() = true;
+                existing.bytes = bytes;
+                self.total_bytes = new_total;
+                return;
+            }
+        }
+        if let Some(old) = self.map.remove(key.as_str()) {
             self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len());
         }
-        while self.total_bytes + blen > self.max_bytes {
+        while self.total_bytes.saturating_add(blen) > self.max_bytes {
             let Some((evict_key, evict_gen)) = self.order.pop_front() else {
                 break;
             };
-            if self
-                .map
-                .get(&evict_key)
-                .map(|e| e.gen_num == evict_gen)
-                .unwrap_or(false)
-            {
-                if let Some(removed) = self.map.remove(&evict_key) {
-                    self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+            let decision = match self.map.get_mut(&evict_key) {
+                Some(entry) if entry.gen_num == evict_gen => {
+                    if *entry.referenced.get_mut() {
+                        *entry.referenced.get_mut() = false;
+                        EvictDecision::SecondChance
+                    } else {
+                        EvictDecision::Evict
+                    }
                 }
+                _ => EvictDecision::Stale,
+            };
+            match decision {
+                EvictDecision::SecondChance => {
+                    self.order.push_back((evict_key, evict_gen));
+                }
+                EvictDecision::Evict => {
+                    if let Some(removed) = self.map.remove(&evict_key) {
+                        self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+                    }
+                }
+                EvictDecision::Stale => {}
             }
         }
         self.next_gen = self.next_gen.wrapping_add(1);
         let gen_num = self.next_gen;
-        self.total_bytes += blen;
-        self.order.push_back((key.clone(), gen_num));
+        let key_arc: Arc<str> = Arc::from(key);
+        self.total_bytes = self.total_bytes.saturating_add(blen);
+        self.order.push_back((key_arc.clone(), gen_num));
         self.map.insert(
-            key,
+            key_arc,
             FileContentEntry {
                 size,
                 mtime_ns,
                 gen_num,
+                referenced: AtomicBool::new(false),
                 bytes,
             },
         );
@@ -139,6 +197,7 @@ impl ContentLru {
     fn get_if_matching(&self, key: &str, size: u64, mtime_ns: u128) -> Option<Arc<Vec<u8>>> {
         let hit = self.map.get(key)?;
         if hit.size == size && hit.mtime_ns == mtime_ns {
+            Self::mark_referenced(hit);
             Some(hit.bytes.clone())
         } else {
             None
@@ -146,26 +205,39 @@ impl ContentLru {
     }
 
     fn get_unchecked(&self, key: &str) -> Option<Arc<Vec<u8>>> {
-        self.map.get(key).map(|e| e.bytes.clone())
+        let hit = self.map.get(key)?;
+        Self::mark_referenced(hit);
+        Some(hit.bytes.clone())
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &str) -> bool {
+        self.map.contains_key(key)
     }
 
     fn remove(&mut self, key: &str) {
         if let Some(removed) = self.map.remove(key) {
             self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+            self.compact_if_needed();
         }
-        self.compact_if_needed();
     }
 
     fn remove_under(&mut self, prefix: &str) {
+        if self.map.is_empty() {
+            return;
+        }
         let slash_prefix = format!("{}\\", prefix.trim_end_matches('\\'));
-        let to_remove: Vec<String> = self
-            .map
-            .keys()
-            .filter(|k| k.as_str() == prefix || k.starts_with(&slash_prefix))
-            .cloned()
-            .collect();
-        for k in to_remove {
-            self.remove(&k);
+        let mut removed_bytes = 0usize;
+        self.map.retain(|k, entry| {
+            let matches = k.as_ref() == prefix || k.starts_with(&slash_prefix);
+            if matches {
+                removed_bytes = removed_bytes.saturating_add(entry.bytes.len());
+            }
+            !matches
+        });
+        if removed_bytes > 0 {
+            self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+            self.compact_if_needed();
         }
     }
 
@@ -205,11 +277,9 @@ impl Drop for DirWatcher {
 
 pub struct WorkspaceCache {
     enabled: AtomicBool,
-    trees: Mutex<HashMap<TreeKey, Arc<TreeRecord>>>,
-    watchers: Mutex<VecDeque<(PathBuf, Arc<DirWatcher>)>>,
-    contents: RwLock<ContentLru>,
-    hits: AtomicU64,
-    misses: AtomicU64,
+    trees: [TreeShard; CACHE_SHARD_COUNT],
+    watchers: RwLock<VecDeque<(PathBuf, Arc<DirWatcher>)>>,
+    contents: [ContentShard; CACHE_SHARD_COUNT],
 }
 
 static WORKSPACE_CACHE: OnceLock<WorkspaceCache> = OnceLock::new();
@@ -220,15 +290,37 @@ pub fn global() -> &'static WorkspaceCache {
             .ok()
             .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
             .unwrap_or(false);
-        WorkspaceCache {
-            enabled: AtomicBool::new(!disabled),
-            trees: Mutex::new(HashMap::new()),
-            watchers: Mutex::new(VecDeque::new()),
-            contents: RwLock::new(ContentLru::new(MAX_CACHE_CONTENT_BYTES)),
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-        }
+        WorkspaceCache::with_capacity(!disabled, MAX_CACHE_CONTENT_BYTES)
     })
+}
+
+fn fnv1a_mixed(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 31;
+    h
+}
+
+fn content_shard_index(key: &str) -> usize {
+    (fnv1a_mixed(key.as_bytes()) as usize) & (CACHE_SHARD_COUNT - 1)
+}
+
+fn tree_shard_index(key: &TreeKey) -> usize {
+    let mut h = with_lru_key(&key.root, |k| fnv1a_mixed(k.as_bytes()));
+    let flags = u64::from(key.hidden)
+        | (u64::from(key.no_ignore) << 1)
+        | key
+            .max_depth
+            .map_or(u64::MAX, |d| d as u64)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h ^= flags;
+    h ^= h >> 33;
+    (h as usize) & (CACHE_SHARD_COUNT - 1)
 }
 
 thread_local! { static LRU_KEY_SCRATCH: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }
@@ -274,6 +366,63 @@ pub(crate) fn metadata_sig(meta: &fs::Metadata) -> (u64, u128) {
 }
 
 impl WorkspaceCache {
+    fn with_capacity(enabled: bool, max_content_bytes: usize) -> Self {
+        let per_shard_bytes = if max_content_bytes == 0 {
+            0
+        } else {
+            (max_content_bytes / CACHE_SHARD_COUNT).max(1)
+        };
+        Self {
+            enabled: AtomicBool::new(enabled),
+            trees: std::array::from_fn(|_| TreeShard {
+                map: RwLock::new(HashMap::new()),
+                hits: AtomicU64::new(0),
+                misses: AtomicU64::new(0),
+            }),
+            watchers: RwLock::new(VecDeque::new()),
+            contents: std::array::from_fn(|_| ContentShard {
+                lru: RwLock::new(ContentLru::new(per_shard_bytes)),
+                hits: AtomicU64::new(0),
+                misses: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    fn content_shard(&self, key: &str) -> &ContentShard {
+        &self.contents[content_shard_index(key)]
+    }
+
+    fn tree_shard(&self, key: &TreeKey) -> &TreeShard {
+        &self.trees[tree_shard_index(key)]
+    }
+
+    fn remove_content_key(&self, key: &str) {
+        self.content_shard(key).lru.write().remove(key);
+    }
+
+    fn remove_content_under(&self, prefix: &str) {
+        for shard in &self.contents {
+            shard.lru.write().remove_under(prefix);
+        }
+    }
+
+    fn remove_trees_for_root(&self, root: &Path) {
+        for shard in &self.trees {
+            shard.map.write().retain(|k, _| k.root != root);
+        }
+    }
+
+    fn remove_trees_under(&self, root: &Path) {
+        for shard in &self.trees {
+            shard.map.write().retain(|k, _| !paths_ci_prefix(&k.root, root));
+        }
+    }
+
+    #[cfg(test)]
+    fn contains_cached_path(&self, path: &Path) -> bool {
+        with_lru_key(path, |k| self.content_shard(k).lru.read().contains_key(k))
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
     }
@@ -288,21 +437,24 @@ impl WorkspaceCache {
 
     #[allow(dead_code)]
     pub fn clear_all(&self) {
-        self.trees.lock().clear();
-        let mut w = self.watchers.lock();
+        for shard in &self.trees {
+            shard.map.write().clear();
+        }
+        let mut w = self.watchers.write();
         while let Some((_, dw)) = w.pop_front() {
             dw.stop();
         }
-        self.contents.write().clear();
+        drop(w);
+        for shard in &self.contents {
+            shard.lru.write().clear();
+        }
     }
 
     #[allow(dead_code)]
     pub fn unwatch_root(&self, root: &Path) {
         let key_root = canonical_key(root);
-        self.trees
-            .lock()
-            .retain(|k, _| !paths_ci_prefix(&k.root, &key_root));
-        let mut w = self.watchers.lock();
+        self.remove_trees_under(&key_root);
+        let mut w = self.watchers.write();
         let mut kept = VecDeque::new();
         while let Some((p, dw)) = w.pop_front() {
             if paths_ci_prefix(&p, &key_root) || paths_ci_prefix(&key_root, &p) {
@@ -312,7 +464,8 @@ impl WorkspaceCache {
             }
         }
         *w = kept;
-        self.contents.write().remove_under(&lru_key(&key_root));
+        drop(w);
+        self.remove_content_under(&lru_key(&key_root));
     }
 
     pub fn invalidate_file_mutation(&self, path: &Path, created_or_deleted: bool) {
@@ -320,10 +473,11 @@ impl WorkspaceCache {
             return;
         }
         let canon = canonical_key(path);
-        {
-            let mut lru = self.contents.write();
-            lru.remove(&lru_key(path));
-            lru.remove(&lru_key(&canon));
+        let raw_key = lru_key(path);
+        let canon_key = lru_key(&canon);
+        self.remove_content_key(&raw_key);
+        if canon_key != raw_key {
+            self.remove_content_key(&canon_key);
         }
         let name = canon
             .file_name()
@@ -333,7 +487,7 @@ impl WorkspaceCache {
         if created_or_deleted || name == ".gitignore" || name == ".ignore" || canon.is_dir() {
             self.invalidate_tree(&canon);
         } else {
-            let watchers = self.watchers.lock();
+            let watchers = self.watchers.read();
             for (p, dw) in watchers.iter() {
                 if paths_ci_prefix(&canon, p) {
                     dw.content_epoch.fetch_add(1, Ordering::AcqRel);
@@ -348,7 +502,7 @@ impl WorkspaceCache {
         }
         let canon = canonical_key(path);
         {
-            let watchers = self.watchers.lock();
+            let watchers = self.watchers.read();
             for (p, dw) in watchers.iter() {
                 if paths_ci_prefix(&canon, p) || paths_ci_prefix(p, &canon) {
                     dw.tree_epoch.fetch_add(1, Ordering::AcqRel);
@@ -356,16 +510,20 @@ impl WorkspaceCache {
                 }
             }
         }
-        let trees = self.trees.lock();
-        for (k, rec) in trees.iter() {
-            if paths_ci_prefix(&canon, &k.root) || paths_ci_prefix(&k.root, &canon) {
-                rec.dirty.store(true, Ordering::Release);
+        for shard in &self.trees {
+            let trees = shard.map.read();
+            for (k, rec) in trees.iter() {
+                if paths_ci_prefix(&canon, &k.root) || paths_ci_prefix(&k.root, &canon) {
+                    rec.dirty.store(true, Ordering::Release);
+                }
             }
         }
-        drop(trees);
-        let mut lru = self.contents.write();
-        lru.remove_under(&lru_key(path));
-        lru.remove_under(&lru_key(&canon));
+        let raw_key = lru_key(path);
+        let canon_key = lru_key(&canon);
+        self.remove_content_under(&raw_key);
+        if canon_key != raw_key {
+            self.remove_content_under(&canon_key);
+        }
     }
 
     /// Starts or attaches an active watcher before beginning a tree walk, capturing its epoch.
@@ -403,7 +561,7 @@ impl WorkspaceCache {
             max_depth,
         };
         let current_epoch = {
-            let watchers = self.watchers.lock();
+            let watchers = self.watchers.read();
             watchers
                 .iter()
                 .find(|(p, _)| *p == key.root)
@@ -416,19 +574,20 @@ impl WorkspaceCache {
                 })
         };
 
+        let shard = self.tree_shard(&key);
         let Some(watcher_epoch) = current_epoch else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
+            shard.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
 
-        let guard = self.trees.lock();
+        let guard = shard.map.read();
         if let Some(rec) = guard.get(&key) {
             if !rec.dirty.load(Ordering::Acquire) && rec.watcher_epoch == watcher_epoch {
-                self.hits.fetch_add(1, Ordering::Relaxed);
+                shard.hits.fetch_add(1, Ordering::Relaxed);
                 return Some(rec.clone());
             }
         }
-        self.misses.fetch_add(1, Ordering::Relaxed);
+        shard.misses.fetch_add(1, Ordering::Relaxed);
         None
     }
 
@@ -496,8 +655,8 @@ impl WorkspaceCache {
             watcher_epoch: walk_epoch,
             built_at: Instant::now(),
         });
-        let mut trees = self.trees.lock();
-        if trees.len() >= 24 && !trees.contains_key(&key) {
+        let mut trees = self.tree_shard(&key).map.write();
+        if trees.len() >= MAX_TREES_PER_SHARD && !trees.contains_key(&key) {
             trees.clear();
         }
         trees.insert(key, rec);
@@ -506,7 +665,7 @@ impl WorkspaceCache {
     fn ensure_watcher(&self, canon_root: &Path) -> Arc<DirWatcher> {
         let mut evicted_roots = Vec::new();
         {
-            let mut watchers = self.watchers.lock();
+            let mut watchers = self.watchers.write();
             let mut i = 0;
             while i < watchers.len() {
                 if !watchers[i].1.active.load(Ordering::Acquire)
@@ -524,8 +683,8 @@ impl WorkspaceCache {
                 let ret = existing.clone();
                 drop(watchers);
                 for old_root in evicted_roots {
-                    self.trees.lock().retain(|k, _| k.root != old_root);
-                    self.contents.write().remove_under(&lru_key(&old_root));
+                    self.remove_trees_for_root(&old_root);
+                    self.remove_content_under(&lru_key(&old_root));
                 }
                 return ret;
             }
@@ -543,8 +702,8 @@ impl WorkspaceCache {
             }
             drop(watchers);
             for old_root in evicted_roots {
-                self.trees.lock().retain(|k, _| k.root != old_root);
-                self.contents.write().remove_under(&lru_key(&old_root));
+                self.remove_trees_for_root(&old_root);
+                self.remove_content_under(&lru_key(&old_root));
             }
             watcher
         }
@@ -555,12 +714,15 @@ impl WorkspaceCache {
         if !self.is_enabled() {
             return None;
         }
-        let hit = with_lru_key(path, |k| self.contents.read().get_unchecked(k))?;
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        Some(hit)
+        with_lru_key(path, |k| {
+            let shard = self.content_shard(k);
+            let hit = shard.lru.read().get_unchecked(k)?;
+            shard.hits.fetch_add(1, Ordering::Relaxed);
+            Some(hit)
+        })
     }
 
-    /// Reads file bytes with metadata validation against the hot LRU cache.
+    /// Reads file bytes with metadata validation against the hot CLOCK cache.
     pub fn read_file_verified(&self, path: &Path) -> std::io::Result<Arc<Vec<u8>>> {
         if !self.is_enabled() {
             return fs::read(path).map(Arc::new);
@@ -569,19 +731,23 @@ impl WorkspaceCache {
         let meta = fs::metadata(&canon)?;
         let (size, mtime_ns) = metadata_sig(&meta);
         if size as usize <= MAX_SINGLE_CACHED_FILE_BYTES {
-            if let Some(hit) = with_lru_key(&canon, |k| self.contents.read().get_if_matching(k, size, mtime_ns)) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
+            if let Some(hit) = with_lru_key(&canon, |k| {
+                let shard = self.content_shard(k);
+                let hit = shard.lru.read().get_if_matching(k, size, mtime_ns)?;
+                shard.hits.fetch_add(1, Ordering::Relaxed);
+                Some(hit)
+            }) {
                 return Ok(hit);
             }
         }
-        self.misses.fetch_add(1, Ordering::Relaxed);
+        let key = lru_key(&canon);
+        let shard = self.content_shard(&key);
+        shard.misses.fetch_add(1, Ordering::Relaxed);
         let bytes = Arc::new(fs::read(&canon)?);
         if bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES
             && memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_none()
         {
-            self.contents
-                .write()
-                .insert(lru_key(&canon), size, mtime_ns, bytes.clone());
+            shard.lru.write().insert(key, size, mtime_ns, bytes.clone());
         }
         Ok(bytes)
     }
@@ -591,13 +757,17 @@ impl WorkspaceCache {
         if !self.is_enabled() {
             return fs::read(path).map(Arc::new);
         }
-        {
-            if let Some(hit) = with_lru_key(path, |k| self.contents.read().get_unchecked(k)) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(hit);
-            }
+        if let Some(hit) = with_lru_key(path, |k| {
+            let shard = self.content_shard(k);
+            let hit = shard.lru.read().get_unchecked(k)?;
+            shard.hits.fetch_add(1, Ordering::Relaxed);
+            Some(hit)
+        }) {
+            return Ok(hit);
         }
-        self.misses.fetch_add(1, Ordering::Relaxed);
+        let key = lru_key(path);
+        let shard = self.content_shard(&key);
+        shard.misses.fetch_add(1, Ordering::Relaxed);
         let file = fs::File::open(path)?;
         let meta = file.metadata()?;
         let (size, mtime_ns) = metadata_sig(&meta);
@@ -607,9 +777,7 @@ impl WorkspaceCache {
         if bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES
             && memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_none()
         {
-            self.contents
-                .write()
-                .insert(lru_key(path), size, mtime_ns, bytes.clone());
+            shard.lru.write().insert(key, size, mtime_ns, bytes.clone());
         }
         Ok(bytes)
     }
@@ -618,25 +786,68 @@ impl WorkspaceCache {
         if !self.is_enabled() || items.is_empty() {
             return;
         }
-        let mut lru = self.contents.write();
+        if items.len() == 1 {
+            if let Some((p, size, mtime_ns, bytes)) = items.into_iter().next() {
+                if bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES {
+                    let key = lru_key(&p);
+                    self.content_shard(&key)
+                        .lru
+                        .write()
+                        .insert(key, size, mtime_ns, bytes);
+                }
+            }
+            return;
+        }
+        struct ShardInsertItem {
+            key: String,
+            size: u64,
+            mtime_ns: u128,
+            bytes: Arc<Vec<u8>>,
+        }
+        let mut per_shard: [Vec<ShardInsertItem>; CACHE_SHARD_COUNT] =
+            std::array::from_fn(|_| Vec::new());
         for (p, size, mtime_ns, bytes) in items {
             if bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES {
-                lru.insert(lru_key(&p), size, mtime_ns, bytes);
+                let key = lru_key(&p);
+                let idx = content_shard_index(&key);
+                per_shard[idx].push(ShardInsertItem {
+                    key,
+                    size,
+                    mtime_ns,
+                    bytes,
+                });
+            }
+        }
+        for (shard, batch) in self.contents.iter().zip(per_shard) {
+            if batch.is_empty() {
+                continue;
+            }
+            let mut lru = shard.lru.write();
+            for item in batch {
+                lru.insert(item.key, item.size, item.mtime_ns, item.bytes);
             }
         }
     }
 
     pub fn stats_summary(&self) -> (usize, usize, usize, u64, u64) {
-        let tree_count = self.trees.lock().len();
-        let entry_count: usize = self.trees.lock().values().map(|r| r.entries.len()).sum();
-        let lru_bytes = self.contents.read().total_bytes;
-        (
-            tree_count,
-            entry_count,
-            lru_bytes,
-            self.hits.load(Ordering::Relaxed),
-            self.misses.load(Ordering::Relaxed),
-        )
+        let mut tree_count = 0usize;
+        let mut entry_count = 0usize;
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        for shard in &self.trees {
+            let guard = shard.map.read();
+            tree_count += guard.len();
+            entry_count += guard.values().map(|r| r.entries.len()).sum::<usize>();
+            hits += shard.hits.load(Ordering::Relaxed);
+            misses += shard.misses.load(Ordering::Relaxed);
+        }
+        let mut lru_bytes = 0usize;
+        for shard in &self.contents {
+            lru_bytes += shard.lru.read().total_bytes;
+            hits += shard.hits.load(Ordering::Relaxed);
+            misses += shard.misses.load(Ordering::Relaxed);
+        }
+        (tree_count, entry_count, lru_bytes, hits, misses)
     }
 }
 
@@ -765,7 +976,7 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
             if returned == 0 {
                 tree_ep_t.fetch_add(1, Ordering::AcqRel);
                 content_ep_t.fetch_add(1, Ordering::AcqRel);
-                global().contents.write().remove_under(&lru_key(&root_t));
+                global().remove_content_under(&lru_key(&root_t));
                 continue;
             }
 
@@ -799,9 +1010,9 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
                 let full_changed = root_t.join(&rel);
                 let changed_key = lru_key(&full_changed);
                 if action == FILE_ACTION_MODIFIED {
-                    global().contents.write().remove(&changed_key);
+                    global().remove_content_key(&changed_key);
                 } else {
-                    global().contents.write().remove_under(&changed_key);
+                    global().remove_content_under(&changed_key);
                 }
                 content_ep_t.fetch_add(1, Ordering::AcqRel);
 
@@ -827,7 +1038,7 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
             }
         }
 
-        global().contents.write().remove_under(&lru_key(&root_t));
+        global().remove_content_under(&lru_key(&root_t));
         content_ep_t.fetch_add(1, Ordering::AcqRel);
         tree_ep_t.fetch_add(1, Ordering::AcqRel);
         active_t.store(false, Ordering::Release);
@@ -941,17 +1152,211 @@ mod tests {
         fs::remove_dir_all(&sub).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
-            if cache.contents.read().get_unchecked(&lru_key(&child)).is_none() {
+            if !cache.contains_cached_path(&child) {
                 break;
             }
             thread::sleep(Duration::from_millis(25));
         }
         assert!(
-            cache.contents.read().get_unchecked(&lru_key(&child)).is_none(),
+            !cache.contains_cached_path(&child),
             "stale child remained in content LRU after directory deletion"
         );
 
         cache.unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clock_retains_hot_entries_under_cold_scan_pressure() {
+        let mut lru = ContentLru::new(16 * 1024);
+        let payload = Arc::new(vec![b'x'; 1024]);
+        for h in 0..4usize {
+            lru.insert(format!("hot_{h}"), 1024, 1, payload.clone());
+        }
+
+        let mut hot_hits = 0usize;
+        let mut hot_lookups = 0usize;
+        for round in 0..20usize {
+            for c in 0..12usize {
+                lru.insert(format!("cold_{round}_{c}"), 1024, 1, payload.clone());
+                if c % 3 == 2 {
+                    for h in 0..4usize {
+                        hot_lookups += 1;
+                        let hit = if h % 2 == 0 {
+                            lru.get_if_matching(&format!("hot_{h}"), 1024, 1)
+                        } else {
+                            lru.get_unchecked(&format!("hot_{h}"))
+                        };
+                        if hit.is_some() {
+                            hot_hits += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        assert_eq!(hot_hits, hot_lookups);
+        assert!(lru.total_bytes <= 16 * 1024);
+    }
+
+    #[test]
+    fn clock_evicts_formerly_hot_entry_once_it_goes_cold() {
+        let mut lru = ContentLru::new(12);
+        lru.insert("hot".into(), 6, 1, Arc::new(vec![1; 6]));
+        lru.insert("cold1".into(), 6, 1, Arc::new(vec![2; 6]));
+
+        assert!(lru.get_if_matching("hot", 6, 1).is_some());
+
+        lru.insert("cold2".into(), 6, 1, Arc::new(vec![3; 6]));
+        assert!(lru.contains_key("hot"));
+        assert!(!lru.contains_key("cold1"));
+        assert!(lru.contains_key("cold2"));
+
+        lru.insert("cold3".into(), 6, 1, Arc::new(vec![4; 6]));
+        assert!(!lru.contains_key("hot"));
+        assert!(lru.contains_key("cold2"));
+        assert!(lru.contains_key("cold3"));
+        assert_eq!(lru.total_bytes, 12);
+    }
+
+    #[test]
+    fn insert_oversized_file_removes_stale_cached_entry() {
+        let mut lru = ContentLru::new(16);
+        lru.insert("growing".into(), 8, 1, Arc::new(vec![1; 8]));
+        assert!(lru.contains_key("growing"));
+        assert_eq!(lru.total_bytes, 8);
+
+        lru.insert("growing".into(), 32, 2, Arc::new(vec![2; 32]));
+        assert!(!lru.contains_key("growing"));
+        assert_eq!(lru.total_bytes, 0);
+    }
+
+    #[test]
+    fn shard_hashing_distributes_paths_and_trees_across_shards() {
+        use std::collections::HashSet;
+
+        let content_shards: HashSet<usize> = (0..64usize)
+            .map(|i| content_shard_index(&lru_key(Path::new(&format!(r"C:\repo\src\mod_{i}.rs")))))
+            .collect();
+        assert!(
+            content_shards.len() >= 8,
+            "expected paths to spread across shards, got {}",
+            content_shards.len()
+        );
+
+        let k1 = lru_key(Path::new("C:/Repo/SRC/Main.RS"));
+        let k2 = lru_key(Path::new(r"\\?\c:\repo\src\main.rs"));
+        assert_eq!(content_shard_index(&k1), content_shard_index(&k2));
+
+        let tree_shards: HashSet<usize> = (0..32usize)
+            .map(|i| {
+                tree_shard_index(&TreeKey {
+                    root: PathBuf::from(format!(r"C:\repo\pkg_{i}")),
+                    hidden: i % 2 == 0,
+                    no_ignore: i % 3 == 0,
+                    max_depth: (i % 4 == 0).then_some(i),
+                })
+            })
+            .collect();
+        assert!(
+            tree_shards.len() >= 8,
+            "expected trees to spread across shards, got {}",
+            tree_shards.len()
+        );
+    }
+
+    #[test]
+    fn sharded_cache_handles_concurrent_content_and_tree_access() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_wcache_concurrent_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let mut files = Vec::new();
+        for i in 0..32usize {
+            let p = base.join(format!("file_{i:02}.rs"));
+            fs::write(&p, format!("pub const V_{i}: usize = {i};\n")).unwrap();
+            files.push(p);
+        }
+
+        let cache = Arc::new(WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES));
+        let ticket = cache.begin_watched_walk(&base);
+        cache.put_tree(
+            &base,
+            false,
+            false,
+            None,
+            files
+                .iter()
+                .enumerate()
+                .map(|(i, p)| CachedFileEntry {
+                    abs_path: p.clone(),
+                    rel_path: format!("file_{i:02}.rs"),
+                    file_name: format!("file_{i:02}.rs"),
+                    ext_lower: "rs".into(),
+                    is_dir: false,
+                    is_file: true,
+                    is_symlink: false,
+                })
+                .collect(),
+            0,
+            ticket,
+        );
+
+        let files = Arc::new(files);
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let mut handles = Vec::new();
+        for tid in 0..16usize {
+            let c = cache.clone();
+            let fs_list = files.clone();
+            let b = barrier.clone();
+            let root = base.clone();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                for iter in 0..200usize {
+                    let idx = (tid * 7 + iter) % fs_list.len();
+                    let path = &fs_list[idx];
+                    match iter % 5 {
+                        0 => {
+                            let bytes = c.read_file_verified(path).unwrap();
+                            assert!(!bytes.is_empty());
+                        }
+                        1 => {
+                            let _ = c.get_cached_bytes(path);
+                        }
+                        2 => {
+                            let tree = c.get_tree(&root, false, false, None);
+                            assert!(tree.is_some());
+                        }
+                        3 => {
+                            let payload = Arc::new(format!("pub const V_{idx}: usize = {idx};\n").into_bytes());
+                            c.put_file_bytes_batch(vec![(
+                                path.clone(),
+                                payload.len() as u64,
+                                1,
+                                payload,
+                            )]);
+                        }
+                        _ => {
+                            c.invalidate_file_mutation(path, false);
+                        }
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        let (tree_count, entry_count, _, hits, _) = cache.stats_summary();
+        assert_eq!(tree_count, 1);
+        assert_eq!(entry_count, 32);
+        assert!(hits > 0);
+
+        cache.unwatch_root(&base);
+        cache.clear_all();
         let _ = fs::remove_dir_all(&base);
     }
 }
