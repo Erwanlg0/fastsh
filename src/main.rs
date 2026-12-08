@@ -207,6 +207,7 @@ struct SessionArgs {
 struct FastshMcp {
     tool_router: ToolRouter<Self>,
     sessions: Arc<SessionManager>,
+    metrics_writer: Arc<metrics::MetricsWriter>,
     root: Option<PathBuf>,
     run_max_output_bytes: usize,
     batch_max_output_bytes: usize,
@@ -218,11 +219,16 @@ impl FastshMcp {
         Self {
             tool_router: Self::tool_router(),
             sessions: Arc::new(SessionManager::new()),
+            metrics_writer: Arc::new(metrics::MetricsWriter::new()),
             root,
             run_max_output_bytes: output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES),
             batch_max_output_bytes: output::configured_max_output_bytes(output::DEFAULT_BATCH_MAX_OUTPUT_BYTES),
             client_name: Arc::new(OnceLock::new()),
         }
+    }
+
+    fn metrics_writer(&self) -> Arc<metrics::MetricsWriter> {
+        self.metrics_writer.clone()
     }
 
     fn client(&self) -> String {
@@ -257,7 +263,7 @@ impl FastshMcp {
                     &out,
                     &measured,
                 );
-                metrics::record_event(&ev);
+                self.metrics_writer.record(ev);
                 if out.exit_code != 0 {
                     Ok(CallToolResult::error(vec![ContentBlock::text(measured.text)]))
                 } else {
@@ -317,7 +323,7 @@ impl FastshMcp {
         .await;
         let measured = output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact);
         let ev = metrics::build_batch_event(&self.client(), "batch", &jobs, &batch_out, &measured);
-        metrics::record_event(&ev);
+        self.metrics_writer.record(ev);
         let all_failed = !batch_out.results.is_empty()
             && batch_out.results.iter().all(|r| match r {
                 Ok(o) => o.exit_code != 0,
@@ -404,7 +410,7 @@ impl FastshMcp {
                     text.len() as u64,
                     false,
                 );
-                metrics::record_event(&ev);
+                self.metrics_writer.record(ev);
                 Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
             }
             Ok(Err(err)) => {
@@ -417,7 +423,7 @@ impl FastshMcp {
                     msg.len() as u64,
                     true,
                 );
-                metrics::record_event(&ev);
+                self.metrics_writer.record(ev);
                 Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
             }
             Err(e) => {
@@ -430,7 +436,7 @@ impl FastshMcp {
                     msg.len() as u64,
                     true,
                 );
-                metrics::record_event(&ev);
+                self.metrics_writer.record(ev);
                 Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
             }
         }
@@ -521,14 +527,15 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 sent_bytes: formatted_text.len(),
                 spilled: false,
             };
-            metrics::record_event(&metrics::build_run_event(
+            let ev = metrics::build_run_event(
                 "cli",
                 "cli",
                 &cmd,
                 cwd.as_deref(),
                 &out,
                 &measured,
-            ));
+            );
+            let _ = tokio::task::spawn_blocking(move || metrics::record_event(&ev)).await;
             println!("{formatted_text}");
             if out.exit_code != 0 {
                 std::process::exit(out.exit_code);
@@ -593,13 +600,14 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 sent_bytes: formatted_text.len(),
                 spilled: false,
             };
-            metrics::record_event(&metrics::build_batch_event(
+            let ev = metrics::build_batch_event(
                 "cli",
                 "batch",
                 &jobs,
                 &batch_out,
                 &measured,
-            ));
+            );
+            let _ = tokio::task::spawn_blocking(move || metrics::record_event(&ev)).await;
             println!("{formatted_text}");
             let mut exit_code = 0i32;
             for r in &batch_out.results {
@@ -646,10 +654,12 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Commands::Hook { .. } => unreachable!("handled cleanly before runtime startup"),
         Commands::Mcp { root } => {
             let resolved_root = resolve_cli_root(root)?;
-            let service = FastshMcp::new(resolved_root)
-                .serve(rmcp::transport::stdio())
-                .await?;
-            service.waiting().await?;
+            let mcp = FastshMcp::new(resolved_root);
+            let metrics_writer = mcp.metrics_writer();
+            let service = mcp.serve(rmcp::transport::stdio()).await?;
+            let wait_res = service.waiting().await;
+            let _ = tokio::task::spawn_blocking(move || metrics_writer.shutdown()).await;
+            wait_res?;
         }
         Commands::Stats { window, json } => {
             let events = metrics::read_events_from_path(&metrics::metrics_path());
