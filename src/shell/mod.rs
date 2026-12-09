@@ -1441,8 +1441,8 @@ mod tests {
         }
 
         let sub = run_command("echo $(q=1; echo $q)", None, None).await.unwrap();
-        assert_eq!(sub.exit_code, 1);
-        assert!(sub.stderr.contains("inside $(...)"), "{}", sub.stderr);
+        assert_eq!(sub.exit_code, 0, "stderr={}", sub.stderr);
+        assert_eq!(sub.stdout.trim(), "1");
 
         let batch = run_batch(
             vec![
@@ -3585,5 +3585,100 @@ mod tests {
         assert!(!exec::is_readonly_external("go", &os(&["env", "-w", "GOPROXY=direct"])));
         assert!(!exec::is_readonly_external("go", &os(&["env", "-u", "GOPROXY"])));
         assert!(!exec::is_readonly_external("dotnet", &os(&["build"])));
+    }
+
+    #[tokio::test]
+    async fn agent_dx_rg_types_test_sed_arith_and_jq() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh-dx-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("app.ts"), "export const token = 1;\n").unwrap();
+        fs::write(base.join("data.json"), "{\"token\": 1}\n").unwrap();
+        fs::write(base.join("lines.txt"), "top\nSTART\na b a\nEND\nbottom\n").unwrap();
+        let cwd = base.to_string_lossy().to_string();
+
+        // rg -t typescript and -T json
+        let r_ts = run_command("rg -t typescript token .", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_ts.exit_code, 0, "stderr={}", r_ts.stderr);
+        assert!(r_ts.stdout.contains("app.ts"));
+        assert!(!r_ts.stdout.contains("data.json"));
+
+        let r_not_json = run_command("rg -T json token .", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_not_json.exit_code, 0, "stderr={}", r_not_json.stderr);
+        assert!(r_not_json.stdout.contains("app.ts"));
+        assert!(!r_not_json.stdout.contains("data.json"));
+
+        // [ "foo" == "foo" ] and -r/-w
+        let r_test = run_command(
+            "[ \"foo\" == \"foo\" ] && [ -r app.ts ] && echo ok",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_test.exit_code, 0, "stderr={}", r_test.stderr);
+        assert_eq!(r_test.stdout.trim(), "ok");
+
+        // sed regex range, q, and s/a/X/2
+        let r_sed_range = run_command("sed -n '/START/,/END/p' lines.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sed_range.exit_code, 0, "stderr={}", r_sed_range.stderr);
+        assert_eq!(r_sed_range.stdout.trim(), "START\na b a\nEND");
+
+        let r_sed_q = run_command("sed '2q' lines.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sed_q.exit_code, 0, "stderr={}", r_sed_q.stderr);
+        assert_eq!(r_sed_q.stdout.trim(), "top\nSTART");
+
+        let r_sed_nth = run_command("echo 'a b a c a' | sed 's/a/X/2'", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sed_nth.exit_code, 0, "stderr={}", r_sed_nth.stderr);
+        assert_eq!(r_sed_nth.stdout.trim(), "a b X c a");
+
+        // $(( $? + 1 )) and lowercase var inside $(...)
+        let r_arith = run_command("true; echo $(( $? + 1 ))", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_arith.exit_code, 0, "stderr={}", r_arith.stderr);
+        assert_eq!(r_arith.stdout.trim(), "1");
+
+        let r_sub = run_command("x=$(val=42; echo $val); echo $x", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sub.exit_code, 0, "stderr={}", r_sub.stderr);
+        assert_eq!(r_sub.stdout.trim(), "42");
+
+        // jq if/then/else/end, split/join, ascii_downcase, first/last, -R
+        let r_jq = run_command(
+            r#"echo '["A","B"]' | jq -r 'if (first | ascii_downcase) == "a" then join("-") else "no" end'"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_jq.exit_code, 0, "stderr={}", r_jq.stderr);
+        assert_eq!(r_jq.stdout.trim(), "A-B");
+
+        let r_jq_raw = run_command(
+            r#"echo 'a,b,c' | jq -R -c 'split(",") | last'"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_jq_raw.exit_code, 0, "stderr={}", r_jq_raw.stderr);
+        assert_eq!(r_jq_raw.stdout.trim(), "\"c\"");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

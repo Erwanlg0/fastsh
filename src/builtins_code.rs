@@ -49,6 +49,7 @@ impl ShellCommand for JqCommand {
 
 pub(crate) const JQ_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("raw_output", Some('r'), Some("raw-output")),
+    FlagSpec::flag("raw_input", Some('R'), Some("raw-input")),
     FlagSpec::flag("compact_output", Some('c'), Some("compact-output")),
     FlagSpec::flag("null_input", Some('n'), Some("null-input")),
     FlagSpec::flag("slurp", Some('s'), Some("slurp")),
@@ -84,6 +85,7 @@ pub(crate) fn run_jq_sync(
         return 0;
     }
     let raw_out = parsed.has("raw_output");
+    let raw_input = parsed.has("raw_input");
     let compact = parsed.has("compact_output");
     let null_input = parsed.has("null_input");
     let slurp = parsed.has("slurp");
@@ -141,22 +143,36 @@ pub(crate) fn run_jq_sync(
             ctx.record_lossy_replacements(decoded.invalid_sequences);
             let raw_text = decoded.text;
             let text = raw_text.strip_prefix('\u{feff}').unwrap_or(&raw_text);
-            let de = serde_json::Deserializer::from_str(text).into_iter::<Value>();
-            for item in de {
-                if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                    return 124;
+            if raw_input {
+                if slurp {
+                    inputs.push(Value::String(text.to_string()));
+                } else {
+                    for line in text.lines() {
+                        inputs.push(Value::String(line.trim_end_matches('\r').to_string()));
+                    }
                 }
-                match item {
-                    Ok(v) => inputs.push(v),
-                    Err(e) => {
-                        let _ = stderr.write_line(&format!("jq: JSON parse error: {e}"));
-                        return 4;
+            } else {
+                let de = serde_json::Deserializer::from_str(text).into_iter::<Value>();
+                for item in de {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        return 124;
+                    }
+                    match item {
+                        Ok(v) => inputs.push(v),
+                        Err(e) => {
+                            let _ = stderr.write_line(&format!("jq: JSON parse error: {e}"));
+                            return 4;
+                        }
                     }
                 }
             }
         }
 
-        if slurp { vec![Value::Array(inputs)] } else { inputs }
+        if slurp && !raw_input {
+            vec![Value::Array(inputs)]
+        } else {
+            inputs
+        }
     };
     let mut results = Vec::new();
     for root in roots {
@@ -223,6 +239,7 @@ enum JqExpr {
     Neg(Box<JqExpr>),
     ArrayCtor(Option<Box<JqExpr>>),
     ObjCtor(Vec<(JqKey, JqExpr)>),
+    IfElse(Box<JqExpr>, Box<JqExpr>, Box<JqExpr>),
 }
 
 #[derive(Clone, Debug)]
@@ -630,11 +647,45 @@ impl JqParser {
                 "true" => JqExpr::Literal(Value::Bool(true)),
                 "false" => JqExpr::Literal(Value::Bool(false)),
                 "empty" => JqExpr::Empty,
+                "if" => {
+                    let mut branches: Vec<(JqExpr, JqExpr)> = Vec::new();
+                    loop {
+                        let cond = self.parse_expr(0, true, depth + 1)?;
+                        match self.next() {
+                            Some(t) if matches!(&t.kind, JqTokKind::Ident(s) if s == "then") => {}
+                            _ => return Err("jq: expected 'then' in if expression".to_string()),
+                        }
+                        let then_br = self.parse_expr(0, true, depth + 1)?;
+                        branches.push((cond, then_br));
+                        if self.peek().is_some_and(|t| matches!(&t.kind, JqTokKind::Ident(s) if s == "elif")) {
+                            self.pos += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    let else_br = if self
+                        .peek()
+                        .is_some_and(|t| matches!(&t.kind, JqTokKind::Ident(s) if s == "else"))
+                    {
+                        self.pos += 1;
+                        self.parse_expr(0, true, depth + 1)?
+                    } else {
+                        JqExpr::Identity
+                    };
+                    match self.next() {
+                        Some(t) if matches!(&t.kind, JqTokKind::Ident(s) if s == "end") => {}
+                        _ => return Err("jq: expected 'end' to close if expression".to_string()),
+                    }
+                    branches.into_iter().rev().fold(else_br, |acc, (c, t)| {
+                        JqExpr::IfElse(Box::new(c), Box::new(t), Box::new(acc))
+                    })
+                }
                 "length" | "keys" | "keys_unsorted" | "values" | "type" | "reverse" | "unique"
                 | "add" | "min" | "max" | "flatten" | "to_entries" | "from_entries"
-                | "tonumber" | "tostring" | "not" | "sort" => JqExpr::Builtin(name, None),
+                | "tonumber" | "tostring" | "not" | "sort" | "ascii_downcase" | "ascii_upcase"
+                | "first" | "last" => JqExpr::Builtin(name, None),
                 "select" | "map" | "sort_by" | "group_by" | "has" | "contains"
-                | "startswith" | "endswith" | "test" => {
+                | "startswith" | "endswith" | "test" | "split" | "join" | "any" | "all" => {
                     self.expect(&JqTokKind::LParen, &format!("jq: '{name}' requires '(...)' argument"))?;
                     let arg = self.parse_expr(0, true, depth + 1)?;
                     self.expect(&JqTokKind::RParen, &format!("jq: unmatched '(' in '{name}'"))?;
@@ -1533,8 +1584,131 @@ fn eval_jq_depth(
                 }
                 Ok(out)
             }
+            "ascii_downcase" => match input {
+                Value::String(s) => Ok(vec![Value::String(s.to_ascii_lowercase())]),
+                _ => Err(format!(
+                    "jq: ascii_downcase requires string, got {}",
+                    jq_type_name(input)
+                )),
+            },
+            "ascii_upcase" => match input {
+                Value::String(s) => Ok(vec![Value::String(s.to_ascii_uppercase())]),
+                _ => Err(format!(
+                    "jq: ascii_upcase requires string, got {}",
+                    jq_type_name(input)
+                )),
+            },
+            "first" => match input {
+                Value::Array(arr) => Ok(vec![arr.first().cloned().unwrap_or(Value::Null)]),
+                _ => Err(format!(
+                    "jq: first requires array, got {}",
+                    jq_type_name(input)
+                )),
+            },
+            "last" => match input {
+                Value::Array(arr) => Ok(vec![arr.last().cloned().unwrap_or(Value::Null)]),
+                _ => Err(format!(
+                    "jq: last requires array, got {}",
+                    jq_type_name(input)
+                )),
+            },
+            "split" => {
+                let Some(sub) = arg else {
+                    return Err("jq: split requires separator argument".to_string());
+                };
+                let Value::String(s) = input else {
+                    return Err(format!(
+                        "jq: split requires string input, got {}",
+                        jq_type_name(input)
+                    ));
+                };
+                let seps = eval_jq_depth(sub, input, depth + 1, abort)?;
+                let mut out = Vec::with_capacity(seps.len());
+                for sep in seps {
+                    let Value::String(sep_s) = sep else {
+                        return Err("jq: split separator must be a string".to_string());
+                    };
+                    let parts: Vec<Value> = if sep_s.is_empty() {
+                        s.chars().map(|c| Value::String(c.to_string())).collect()
+                    } else {
+                        s.split(&sep_s).map(|p| Value::String(p.to_string())).collect()
+                    };
+                    out.push(Value::Array(parts));
+                }
+                Ok(out)
+            }
+            "join" => {
+                let Some(sub) = arg else {
+                    return Err("jq: join requires separator argument".to_string());
+                };
+                let Value::Array(arr) = input else {
+                    return Err(format!(
+                        "jq: join requires array input, got {}",
+                        jq_type_name(input)
+                    ));
+                };
+                let seps = eval_jq_depth(sub, input, depth + 1, abort)?;
+                let mut out = Vec::with_capacity(seps.len());
+                for sep in seps {
+                    let Value::String(sep_s) = sep else {
+                        return Err("jq: join separator must be a string".to_string());
+                    };
+                    let mut pieces = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        match item {
+                            Value::Null => pieces.push(String::new()),
+                            Value::String(s) => pieces.push(s.clone()),
+                            Value::Bool(b) => pieces.push(b.to_string()),
+                            Value::Number(n) => pieces.push(n.to_string()),
+                            other => {
+                                return Err(format!(
+                                    "jq: cannot join {} element",
+                                    jq_type_name(other)
+                                ));
+                            }
+                        }
+                    }
+                    out.push(Value::String(pieces.join(&sep_s)));
+                }
+                Ok(out)
+            }
+            "any" | "all" => {
+                let Some(sub) = arg else {
+                    return Err(format!("jq: {name} requires condition argument"));
+                };
+                let Value::Array(arr) = input else {
+                    return Err(format!(
+                        "jq: {name} requires array input, got {}",
+                        jq_type_name(input)
+                    ));
+                };
+                let is_any = name == "any";
+                let mut result = !is_any;
+                for item in arr {
+                    let vals = eval_jq_depth(sub, item, depth + 1, abort)?;
+                    let truthy = vals.iter().any(jq_truthy);
+                    if is_any && truthy {
+                        result = true;
+                        break;
+                    }
+                    if !is_any && !truthy {
+                        result = false;
+                        break;
+                    }
+                }
+                Ok(vec![Value::Bool(result)])
+            }
             _ => Err(format!("jq: unsupported function '{name}'")),
         },
+        JqExpr::IfElse(cond, then_br, else_br) => {
+            let cond_vals = eval_jq_depth(cond, input, depth + 1, abort)?;
+            let mut out = Vec::new();
+            for cv in cond_vals {
+                let branch = if jq_truthy(&cv) { then_br } else { else_br };
+                out.extend(eval_jq_depth(branch, input, depth + 1, abort)?);
+            }
+            Ok(out)
+        }
     }
 }
 
