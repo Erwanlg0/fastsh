@@ -18,7 +18,8 @@ use crate::workspace_cache;
 
 use super::fence::{
     blocked_root_err, canonicalize_clean, check_path_within_root, check_path_within_root_access,
-    normalize_lexical_components, path_starts_with_ci, resolve_arg_path, ExecCtx, PathAccess,
+    is_reparse_or_symlink, normalize_lexical_components, path_starts_with_ci, resolve_arg_path,
+    ExecCtx, PathAccess,
 };
 use super::ExecStats;
 
@@ -1692,6 +1693,25 @@ pub(super) struct GuardedRmCommand {
     pub ctx: ExecCtx,
 }
 
+/// Returns `Some(".")` or `Some("..")` if `raw`'s final lexical path segment
+/// (ignoring trailing separators and any leading Windows drive prefix like `C:`)
+/// is `.` or `..`.
+fn trailing_dot_component(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    let bytes = trimmed.as_bytes();
+    let without_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &trimmed[2..]
+    } else {
+        trimmed
+    };
+    let last = without_drive.rsplit(['/', '\\']).next().unwrap_or(without_drive);
+    match last {
+        "." => Some("."),
+        ".." => Some(".."),
+        _ => None,
+    }
+}
+
 pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
     let parsed = match PosixArgParser::parse("rm", RM_FLAGS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -1707,6 +1727,20 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
     let mut code = 0;
     let mut err = String::new();
     for raw in paths {
+        if raw.is_empty() {
+            if !force {
+                err.push_str("rm: cannot remove '': No such file or directory\n");
+                code = 1;
+            }
+            continue;
+        }
+        if trailing_dot_component(&raw).is_some() {
+            err.push_str(&format!(
+                "rm: refusing to remove '.' or '..' directory: skipping '{raw}'\n"
+            ));
+            code = 1;
+            continue;
+        }
         let clean = match ctx.resolve_path(cwd, &raw, PathAccess::Unlink) {
             Ok(c) => c,
             Err(msg) => {
@@ -1715,9 +1749,17 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 continue;
             }
         };
+        if clean.parent().is_none() {
+            err.push_str(&format!("rm: refusing to remove root directory '{raw}'\n"));
+            code = 1;
+            continue;
+        }
         if let Some(ref root_dir) = ctx.root {
             if path_starts_with_ci(root_dir, &clean) && path_starts_with_ci(&clean, root_dir) {
-                err.push_str("[blocked by --root: cannot delete root directory]\n");
+                err.push_str(&format!(
+                    "[blocked by --root: cannot delete root directory '{raw}' (root: '{}')]\n",
+                    root_dir.display()
+                ));
                 code = 1;
                 continue;
             }
@@ -1737,7 +1779,8 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 continue;
             }
         };
-        let canon_clean = if meta.file_type().is_symlink() {
+        let is_link = is_reparse_or_symlink(&meta);
+        let canon_clean = if is_link {
             clean
                 .parent()
                 .and_then(|p| canonicalize_clean(p).ok())
@@ -1746,11 +1789,11 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         } else {
             canonicalize_clean(&clean).unwrap_or_else(|_| normalize_lexical_components(&clean))
         };
-        if meta.is_dir() && !meta.file_type().is_symlink() {
+        if meta.is_dir() && !is_link {
             workspace_cache::global().unwatch_root(&canon_clean);
         }
         workspace_cache::global().invalidate_file_mutation(&canon_clean, true);
-        let res = if meta.file_type().is_symlink() {
+        let res = if is_link {
             // Never recurse through a symlink/junction target; remove only the link itself.
             fs::remove_file(&clean).or_else(|_| fs::remove_dir(&clean))
         } else if meta.is_dir() {
@@ -1910,8 +1953,6 @@ impl ShellCommand for GuardedCpCommand {
     }
 }
 
-use super::fence::is_reparse_or_symlink;
-
 fn copy_dir_recursive(src: &Path, dst: &Path, root: Option<&Path>) -> io::Result<()> {
     if let Some(r) = root {
         check_path_within_root_access(r, src, PathAccess::Read)
@@ -1985,6 +2026,13 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         return (1, String::new(), "mv: missing file operand\n".to_string());
     }
     let dst_raw = paths.pop().unwrap();
+    if dst_raw.is_empty() {
+        return (
+            1,
+            String::new(),
+            "mv: cannot stat '': No such file or directory\n".to_string(),
+        );
+    }
     let dst = match ctx.resolve_path(cwd, &dst_raw, PathAccess::Write) {
         Ok(p) => p,
         Err(msg) => return (1, String::new(), format!("{msg}\n")),
@@ -1995,6 +2043,18 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
     let mut code = 0;
     let mut err = String::new();
     for src_raw in &paths {
+        if src_raw.is_empty() {
+            err.push_str("mv: cannot stat '': No such file or directory\n");
+            code = 1;
+            continue;
+        }
+        if trailing_dot_component(src_raw).is_some() {
+            err.push_str(&format!(
+                "mv: refusing to move '.' or '..' directory: skipping '{src_raw}'\n"
+            ));
+            code = 1;
+            continue;
+        }
         let src = match ctx.resolve_path(cwd, src_raw, PathAccess::Unlink) {
             Ok(p) => p,
             Err(msg) => {
@@ -2003,6 +2063,16 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 continue;
             }
         };
+        if let Some(ref root_dir) = ctx.root {
+            if path_starts_with_ci(root_dir, &src) && path_starts_with_ci(&src, root_dir) {
+                err.push_str(&format!(
+                    "[blocked by --root: cannot move root directory '{src_raw}' (root: '{}')]\n",
+                    root_dir.display()
+                ));
+                code = 1;
+                continue;
+            }
+        }
         let target_cand = if dst.is_dir() {
             match src.file_name() {
                 Some(n) => dst.join(n),
@@ -2036,7 +2106,7 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             }
         }
         let src_is_sym = fs::symlink_metadata(&src)
-            .map(|m| m.file_type().is_symlink())
+            .map(|m| is_reparse_or_symlink(&m))
             .unwrap_or(false);
         let canon_src = if src_is_sym {
             src.parent()
@@ -2055,7 +2125,19 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             workspace_cache::global().unwatch_root(&canon_src);
         }
         workspace_cache::global().invalidate_file_mutation(&canon_src, true);
-        if let Err(e) = fs::rename(&src, &target) {
+        let rename_res = match fs::rename(&src, &target) {
+            Ok(()) => Ok(()),
+            Err(e) if e.raw_os_error() == Some(17) && !src_is_sym => {
+                if src.is_dir() {
+                    copy_dir_recursive(&src, &target, ctx.root.as_deref())
+                        .and_then(|()| fs::remove_dir_all(&src))
+                } else {
+                    fs::copy(&src, &target).and_then(|_| fs::remove_file(&src))
+                }
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = rename_res {
             workspace_cache::global().invalidate_file_mutation(&canon_src, true);
             workspace_cache::global().invalidate_file_mutation(&canon_target, true);
             err.push_str(&format!("mv: {src_raw}: {e}\n"));

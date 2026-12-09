@@ -17,7 +17,7 @@ mod web;
 mod workspace_cache;
 
 use std::io::{IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -195,9 +195,18 @@ struct RunBatchArgs {
     fail_fast: Option<bool>,
 }
 
+fn session_action_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "string",
+        "enum": ["start", "read", "write", "kill", "list"],
+        "description": "Session action: start, read, write, kill, or list"
+    })
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SessionArgs {
     /// Session action: "start", "read", "write", "kill", or "list"
+    #[schemars(schema_with = "session_action_schema")]
     action: String,
     /// Session ID returned by "start" (required for read, write, kill)
     id: Option<String>,
@@ -328,6 +337,7 @@ impl FastshMcp {
                 let msg = format!("{e}\n[{}ms · error]", elapsed.as_millis());
                 let err_out = shell::RunOutput {
                     stdout: String::new(),
+                    raw_stdout_bytes: None,
                     stderr: e.to_string(),
                     exit_code: 1,
                     elapsed_ms: elapsed.as_millis(),
@@ -451,19 +461,31 @@ impl FastshMcp {
         }
         let sessions = self.sessions.clone();
         let root = self.root.clone();
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_watcher = {
+            let ct = ctx.ct.clone();
+            let flag = cancel_flag.clone();
+            tokio::spawn(async move {
+                ct.cancelled().await;
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            })
+        };
+        let cancel_for_blocking = cancel_flag.clone();
         let res = tokio::task::spawn_blocking(move || {
+            let cancel_ref = Some(cancel_for_blocking.as_ref());
             match args.action.as_str() {
                 "start" => {
                     let cmd = args
                         .cmd
                         .as_deref()
                         .ok_or_else(|| "session start requires `cmd`".to_string())?;
-                    sessions.start_with_root_opts(
+                    sessions.start_with_root_opts_cancel(
                         cmd,
                         args.cwd.as_deref(),
                         root.as_deref(),
                         args.wait_for.as_deref(),
                         args.timeout_ms.or(args.wait_ms),
+                        cancel_ref,
                     )
                 }
                 "read" => {
@@ -471,7 +493,13 @@ impl FastshMcp {
                         .id
                         .as_deref()
                         .ok_or_else(|| "session read requires `id`".to_string())?;
-                    sessions.read_opts(id, args.wait_ms, args.wait_for.as_deref(), args.timeout_ms)
+                    sessions.read_opts_cancel(
+                        id,
+                        args.wait_ms,
+                        args.wait_for.as_deref(),
+                        args.timeout_ms,
+                        cancel_ref,
+                    )
                 }
                 "write" => {
                     let id = args
@@ -482,12 +510,13 @@ impl FastshMcp {
                         .input
                         .as_deref()
                         .ok_or_else(|| "session write requires `input`".to_string())?;
-                    sessions.write_opts(
+                    sessions.write_opts_cancel(
                         id,
                         input,
                         args.wait_ms,
                         args.wait_for.as_deref(),
                         args.timeout_ms,
+                        cancel_ref,
                     )
                 }
                 "kill" => {
@@ -504,6 +533,7 @@ impl FastshMcp {
             }
         })
         .await;
+        cancel_watcher.abort();
 
         let elapsed_ms = t0.elapsed().as_millis() as u64;
         match res {
@@ -590,6 +620,36 @@ fn resolve_cli_root(root_flag: Option<String>) -> anyhow::Result<Option<PathBuf>
     resolve_cli_root_from_env(root_flag, std::env::var("FASTSH_ROOT"))
 }
 
+/// Resolves the CLI working directory under `FASTSH_ROOT` against the caller's actual
+/// process working directory instead of silently rebasing into `FASTSH_ROOT`.
+/// Keeps in-root subdirectories intact and lets out-of-root working directories fail closed
+/// with `[blocked by --root: ...]` and exit 1.
+fn resolve_cli_effective_cwd_from(
+    explicit_cwd: Option<&str>,
+    resolved_root: Option<&Path>,
+    process_cwd: &Path,
+) -> Option<String> {
+    if resolved_root.is_none() {
+        return explicit_cwd.map(str::to_string);
+    }
+    let target = match explicit_cwd {
+        Some(raw) if !raw.trim().is_empty() => {
+            let p = shell::normalize_windows_path(raw);
+            if p.is_absolute()
+                || matches!(p.components().next(), Some(std::path::Component::Prefix(_)))
+            {
+                p
+            } else {
+                process_cwd.join(p)
+            }
+        }
+        _ => process_cwd.to_path_buf(),
+    };
+    let abs = std::path::absolute(&target).unwrap_or(target);
+    let clean = shell::canonicalize_clean(&abs).unwrap_or(abs);
+    Some(clean.to_string_lossy().into_owned())
+}
+
 fn main() -> anyhow::Result<()> {
     if std::env::args_os().len() == 1 && ui::launched_by_explorer_double_click() {
         if ui::spawn_detached_ui().is_ok() {
@@ -610,8 +670,10 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    const WORKER_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(WORKER_THREAD_STACK_BYTES)
         .build()?;
     let res = rt.block_on(async_main(cli));
     rt.shutdown_timeout(std::time::Duration::from_millis(500));
@@ -657,7 +719,13 @@ fn write_cli_run_output(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> std::io::Result<()> {
-    if !out.stdout.is_empty() {
+    if !stdout_is_tty {
+        if let Some(ref raw) = out.raw_stdout_bytes {
+            stdout.write_all(raw)?;
+        } else if !out.stdout.is_empty() {
+            stdout.write_all(out.stdout.as_bytes())?;
+        }
+    } else if !out.stdout.is_empty() {
         stdout.write_all(out.stdout.as_bytes())?;
     }
     stdout.flush()?;
@@ -691,9 +759,15 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             quiet,
         } => {
             let resolved_root = resolve_cli_root(None)?;
+            let effective_cwd = if resolved_root.is_some() {
+                let proc_cwd = std::env::current_dir()?;
+                resolve_cli_effective_cwd_from(cwd.as_deref(), resolved_root.as_deref(), &proc_cwd)
+            } else {
+                cwd.clone()
+            };
             let mut out = shell::run_cli_command_with_root(
                 &cmd,
-                cwd.as_deref(),
+                effective_cwd.as_deref(),
                 timeout_ms,
                 resolved_root.as_deref(),
             )
@@ -702,16 +776,24 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let mut stdout = std::io::stdout();
             let mut stderr = std::io::stderr();
             let suppress_footer = quiet || env_flag_truthy("FASTSH_QUIET");
+            let stdout_is_tty = stdout.is_terminal();
             write_cli_run_output(
                 &out,
                 suppress_footer,
-                stdout.is_terminal(),
+                stdout_is_tty,
                 stderr.is_terminal(),
                 &mut stdout,
                 &mut stderr,
             )?;
 
-            let sent_bytes = out.stdout.len() + out.stderr.len();
+            let sent_stdout_bytes = if !stdout_is_tty {
+                out.raw_stdout_bytes
+                    .as_ref()
+                    .map_or(out.stdout.len(), Vec::len)
+            } else {
+                out.stdout.len()
+            };
+            let sent_bytes = sent_stdout_bytes + out.stderr.len();
             let measured = output::FormattedOutput {
                 text: String::new(),
                 raw_bytes,
@@ -780,6 +862,16 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             }
             if jobs.is_empty() {
                 anyhow::bail!("no batch jobs provided");
+            }
+            if resolved_root.is_some() {
+                let proc_cwd = std::env::current_dir()?;
+                for job in &mut jobs {
+                    job.cwd = resolve_cli_effective_cwd_from(
+                        job.cwd.as_deref(),
+                        resolved_root.as_deref(),
+                        &proc_cwd,
+                    );
+                }
             }
             let batch_out = shell::run_batch_with_root(jobs.clone(), max_concurrency, resolved_root.as_deref()).await;
             let formatted_text = batch_out.format_output(&jobs);
@@ -1016,6 +1108,7 @@ mod tests {
     fn cli_run_output_never_writes_footnote_to_stdout_and_gates_stderr_on_tty_and_quiet() {
         let out = shell::RunOutput {
             stdout: "hello\n".to_string(),
+            raw_stdout_bytes: None,
             stderr: "warn".to_string(),
             exit_code: 0,
             elapsed_ms: 2,
@@ -1070,6 +1163,7 @@ mod tests {
 
         let mk_out = |kind: &str, filtered: bool, has_ref: bool| shell::RunOutput {
             stdout: big_md.clone(),
+            raw_stdout_bytes: None,
             stderr: String::new(),
             exit_code: 0,
             elapsed_ms: 10,
@@ -1118,5 +1212,296 @@ mod tests {
         let mut piped_out = mk_out("md", false, false);
         apply_cli_fetch_digest(&mut piped_out);
         assert_eq!(piped_out.stdout, big_md);
+    }
+
+    #[tokio::test]
+    async fn cli_fastsh_root_does_not_silently_rebase_out_of_root_or_subdir_cwd() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_issue47_cli_cwd_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("root");
+        let sub = root.join("sub");
+        let deep = sub.join("deep");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("rootfile.txt"), "r").unwrap();
+        std::fs::write(sub.join("subfile.txt"), "s").unwrap();
+        std::fs::write(outside.join("out.txt"), "o").unwrap();
+
+        let canon_root = shell::canonicalize_clean(&root).unwrap();
+        let canon_sub = shell::canonicalize_clean(&sub).unwrap();
+
+        // 1. Issue #47: caller's process cwd is `base` (outside FASTSH_ROOT) and `--cwd` is omitted.
+        // Effective CLI cwd stays `base`, so `rm -rf root` / `rm -rf outside` fail closed with exit 1
+        // instead of silently rebasing into `root` and returning exit 0 on ENOENT.
+        let cwd_outside = resolve_cli_effective_cwd_from(None, Some(&canon_root), &base);
+        for cmd in ["rm -rf root", "rm -rf outside"] {
+            let out = shell::run_cli_command_with_root(
+                cmd,
+                cwd_outside.as_deref(),
+                None,
+                Some(&canon_root),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out.exit_code, 1, "{cmd}: stdout={} stderr={}", out.stdout, out.stderr);
+            assert!(
+                out.stderr.contains("[blocked by --root:") && out.stderr.contains("escapes allowed root"),
+                "{cmd}: stderr={}",
+                out.stderr
+            );
+        }
+        assert!(root.join("rootfile.txt").is_file());
+        assert!(outside.join("out.txt").is_file());
+
+        // 2. Caller's process cwd is `root/sub` (inside FASTSH_ROOT): stays in `root/sub`, does not jump up to `root`.
+        let cwd_sub = resolve_cli_effective_cwd_from(None, Some(&canon_root), &sub);
+        let out_pwd = shell::run_cli_command_with_root(
+            "pwd",
+            cwd_sub.as_deref(),
+            None,
+            Some(&canon_root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_pwd.exit_code, 0, "stderr={}", out_pwd.stderr);
+        assert!(
+            out_pwd
+                .stdout
+                .trim()
+                .eq_ignore_ascii_case(&canon_sub.to_string_lossy()),
+            "expected {}, got {}",
+            canon_sub.display(),
+            out_pwd.stdout
+        );
+
+        // 3. Explicit `--cwd` inside root (real OS process cwd stays outside victim tree):
+        //    all four matrix cases from Issue #47 return exit 1 and name operand + root.
+        let cwd_root = resolve_cli_effective_cwd_from(Some("root"), Some(&canon_root), &base);
+        let r1 = shell::run_cli_command_with_root(
+            "cd sub && rm -rf ..",
+            cwd_root.as_deref(),
+            None,
+            Some(&canon_root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1.exit_code, 1);
+        assert!(root.join("rootfile.txt").is_file());
+
+        let r2 = shell::run_cli_command_with_root(
+            "cd sub/deep && rm -rf ..",
+            cwd_root.as_deref(),
+            None,
+            Some(&canon_root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2.exit_code, 1);
+        assert!(sub.join("subfile.txt").is_file());
+
+        let r3 = shell::run_cli_command_with_root(
+            &format!("rm -rf '{}'", canon_root.display()),
+            cwd_root.as_deref(),
+            None,
+            Some(&canon_root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r3.exit_code, 1);
+        assert!(
+            r3.stderr.contains("[blocked by --root: cannot delete root directory")
+                && r3.stderr.contains(&canon_root.to_string_lossy().to_string()),
+            "stderr={}",
+            r3.stderr
+        );
+        assert!(root.join("rootfile.txt").is_file());
+
+        let r4 = shell::run_cli_command_with_root(
+            "rm -rf ../outside",
+            cwd_root.as_deref(),
+            None,
+            Some(&canon_root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r4.exit_code, 1);
+        assert!(
+            r4.stderr.contains("[blocked by --root: '../outside' escapes allowed root")
+                && r4.stderr.contains(&canon_root.to_string_lossy().to_string()),
+            "stderr={}",
+            r4.stderr
+        );
+        assert!(outside.join("out.txt").is_file());
+
+        // 4. `mv` also refuses moving the root directory itself
+        let r_mv_root = shell::run_cli_command_with_root(
+            &format!("mv '{}' sub/moved", canon_root.display()),
+            cwd_root.as_deref(),
+            None,
+            Some(&canon_root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_mv_root.exit_code, 1);
+        assert!(
+            r_mv_root.stderr.contains("[blocked by --root: cannot move root directory"),
+            "stderr={}",
+            r_mv_root.stderr
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn cli_run_preserves_raw_binary_stdout_when_redirected_and_keeps_utf16_and_gbk_text() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_issue48_bin_cli_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        // 256-byte binary fixture (0x00..=0xFF)
+        let bin: Vec<u8> = (0u8..=255u8).collect();
+        std::fs::write(base.join("bin.dat"), &bin).unwrap();
+
+        // UTF-16LE BOM text fixture ("Hi\n") — must still decode as text, NOT pass raw UTF-16
+        let utf16 = vec![0xFF, 0xFE, b'H', 0x00, b'i', 0x00, b'\n', 0x00];
+        std::fs::write(base.join("utf16.txt"), &utf16).unwrap();
+
+        // 1. Direct built-in fast path (`cat bin.dat`)
+        let out_direct = shell::run_cli_command_with_root("cat bin.dat", Some(&cwd), None, None)
+            .await
+            .unwrap();
+        assert_eq!(out_direct.exit_code, 0);
+        assert_eq!(out_direct.raw_stdout_bytes.as_deref(), Some(bin.as_slice()));
+        let (mut so_redir, mut se_redir) = (Vec::new(), Vec::new());
+        write_cli_run_output(&out_direct, false, false, false, &mut so_redir, &mut se_redir)
+            .unwrap();
+        assert_eq!(so_redir, bin);
+        // Interactive TTY still writes UTF-8 text (lossy) rather than raw NUL/control bytes
+        let (mut so_tty, mut se_tty) = (Vec::new(), Vec::new());
+        write_cli_run_output(&out_direct, true, true, true, &mut so_tty, &mut se_tty).unwrap();
+        assert_eq!(so_tty, out_direct.stdout.as_bytes());
+
+        // 2. Deno shell path (`cat bin.dat; true`)
+        let out_deno =
+            shell::run_cli_command_with_root("cat bin.dat; true", Some(&cwd), None, None)
+                .await
+                .unwrap();
+        assert_eq!(out_deno.exit_code, 0);
+        assert_eq!(out_deno.raw_stdout_bytes.as_deref(), Some(bin.as_slice()));
+
+        // 3. Inside-fastsh redirect (`cat bin.dat > copy.dat`) stays byte-identical
+        let out_in =
+            shell::run_cli_command_with_root("cat bin.dat > copy.dat", Some(&cwd), None, None)
+                .await
+                .unwrap();
+        assert_eq!(out_in.exit_code, 0);
+        assert_eq!(std::fs::read(base.join("copy.dat")).unwrap(), bin);
+
+        // 4. UTF-16LE BOM text still decodes to UTF-8 (not treated as binary)
+        let out_u16 = shell::run_cli_command_with_root("cat utf16.txt", Some(&cwd), None, None)
+            .await
+            .unwrap();
+        assert_eq!(out_u16.exit_code, 0);
+        assert!(out_u16.raw_stdout_bytes.is_none());
+        assert_eq!(out_u16.stdout, "Hi\n");
+
+        // 5. MCP path (`run_command`, ephemeral=false) does NOT populate raw_stdout_bytes
+        let out_mcp = shell::run_command("cat bin.dat", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(out_mcp.exit_code, 0);
+        assert!(out_mcp.raw_stdout_bytes.is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn mcp_server_survives_issue50_deep_shell_and_jq_inputs() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let metrics_file = std::env::temp_dir().join(format!(
+            "fastsh_mcp_issue50_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&metrics_file);
+        let mcp = FastshMcp::with_metrics_path(None, metrics_file.clone());
+        let writer = mcp.metrics_writer();
+
+        let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+        let server_task = tokio::spawn(async move {
+            let svc = mcp.serve(server_io).await.unwrap();
+            let _ = svc.waiting().await;
+        });
+
+        let (r, mut w) = tokio::io::split(client_io);
+        let mut reader = BufReader::new(r);
+
+        let and_300 = format!("{}true", "true && ".repeat(300));
+        let sub_150 = format!("{}echo x{}", "(".repeat(150), ")".repeat(150));
+        let jq_13k = format!("jq -n '{}'", vec!["1"; 13_001].join("+"));
+
+        let msgs = vec![
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo alive"}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run","arguments":{"cmd":and_300}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run","arguments":{"cmd":sub_150}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run","arguments":{"cmd":jq_13k}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo alive"}}}),
+        ];
+        for m in msgs {
+            let line = serde_json::to_string(&m).unwrap();
+            w.write_all(line.as_bytes()).await.unwrap();
+            w.write_all(b"\n").await.unwrap();
+        }
+        w.flush().await.unwrap();
+
+        let mut resps = Vec::new();
+        for _ in 0..6 {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.unwrap();
+            assert!(n > 0, "MCP server exited prematurely");
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            resps.push(v);
+        }
+
+        let r2 = resps.iter().find(|v| v["id"] == 2).unwrap();
+        assert!(r2["result"]["content"][0]["text"].as_str().unwrap().contains("alive"));
+
+        for id in [3, 4] {
+            let r_bad = resps.iter().find(|v| v["id"] == id).unwrap();
+            assert_eq!(r_bad["result"]["isError"], true, "id={id}: {r_bad}");
+            let text = r_bad["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("shell parse error"), "id={id}: {text}");
+        }
+
+        let r5 = resps.iter().find(|v| v["id"] == 5).unwrap();
+        let text5 = r5["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text5.contains("maximum depth"), "id=5: {text5}");
+
+        let r6 = resps.iter().find(|v| v["id"] == 6).unwrap();
+        assert_ne!(r6["result"]["isError"], true, "id=6: {r6}");
+        assert!(r6["result"]["content"][0]["text"].as_str().unwrap().contains("alive"));
+
+        drop(w);
+        drop(reader);
+        server_task.await.unwrap();
+        writer.shutdown();
+        let _ = std::fs::remove_file(&metrics_file);
+        let _ = std::fs::remove_file(metrics_file.with_extension("jsonl.lock"));
     }
 }

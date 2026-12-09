@@ -32,7 +32,7 @@
 
 - Built-ins: `rg`, `grep`, `fd`, `find`, `ls`, `cat`, `head`, `tail`, `outline`, `slice`, `wc`, `nl`, `diff`, `stat`, `du`, `date`, `hostname`, `whoami`, `printenv`, `time`, `awk`, `jq`, `sed`, `iconv`, `sort`, `uniq`, `cut`, `tr`, `tee`, `xargs`, `fold`, `compact`, `printf`, `echo`, `cd`, `pwd`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `basename`, `dirname`, `realpath`, `which`, `env`, `export`, `unset`, `set`, `shopt`, `sleep`, `test`, `[`, `true`, `false`, `:`, `exit`, `fetch`, `websearch`
 - `outline --match 'REGEX' PATH` filters declaration lines before applying `--max-lines`.
-- Env vars: `FASTSH_ROOT`, `FASTSH_MAX_OUTPUT_BYTES`, `FASTSH_FALLBACK_ENCODING`, `FASTSH_NO_CACHE`, `FASTSH_QUIET`, `FASTSH_NO_METRICS`, `FASTSH_METRICS_PATH`, `FASTSH_NO_DOUBLE_CLICK_UI`, `FASTSH_DISABLE_HOOK`, `CODEX_HOME`, `HERMES_HOME`, `XDG_CONFIG_HOME`, `PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`, `OMP_PROFILE`, `BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`, `SEARXNG_URL`, `KEENABLE_API_KEY`, `KEENABLE_KEYLESS`
+- Env vars: `FASTSH_ROOT`, `FASTSH_MAX_OUTPUT_BYTES`, `FASTSH_FALLBACK_ENCODING`, `FASTSH_NO_CACHE`, `FASTSH_QUIET`, `FASTSH_NO_METRICS`, `FASTSH_METRICS_PATH`, `FASTSH_NO_DOUBLE_CLICK_UI`, `FASTSH_DISABLE_HOOK`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `HERMES_HOME`, `XDG_CONFIG_HOME`, `PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`, `OMP_PROFILE`, `BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`, `SEARXNG_URL`, `KEENABLE_API_KEY`, `KEENABLE_KEYLESS`
 
 ## Source Map
 

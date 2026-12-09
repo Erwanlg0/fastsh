@@ -11,8 +11,20 @@ permissions:
 
 jobs:
   windows-ci:
-    name: Windows x86_64 Test, Clippy & Verification
-    runs-on: windows-latest
+    name: Windows ${{ matrix.name }} Test, Clippy & Verification
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            arch: amd64
+          - name: ARM64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            arch: arm64
     steps:
       - uses: actions/checkout@v4
 
@@ -20,7 +32,7 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
-          targets: x86_64-pc-windows-msvc
+          targets: ${{ matrix.target }}
           components: clippy
 
       - name: Run unit & integration tests
@@ -34,4 +46,4 @@ jobs:
 
       - name: Verify release binary, PE metadata, doctor & live MCP
         shell: pwsh
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -ExePath .\target\release\fastsh.exe
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -ExePath .\target\release\fastsh.exe -ExpectedArch ${{ matrix.arch }}

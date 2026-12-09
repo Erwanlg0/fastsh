@@ -1040,19 +1040,25 @@ async fn fetch_url_internal(
             };
         }
     }
-    let mime = resp
+    let content_type_raw = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let mime = content_type_raw
+        .as_deref()
         .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
         .unwrap_or_else(|| "application/octet-stream".to_string());
+    let charset = content_type_raw
+        .as_deref()
+        .and_then(extract_content_type_charset);
 
     if !status.is_success() {
         if opts.out_file.is_none() && !is_binary_mime(&mime) {
             if let Ok((raw_bytes, truncated_err)) = read_bounded_text_body(&mut resp).await {
                 let has_nul = memchr::memchr(0, &raw_bytes[..raw_bytes.len().min(8192)]).is_some();
                 if !has_nul {
-                    let mut raw_text = String::from_utf8_lossy(&raw_bytes).into_owned();
+                    let mut raw_text = decode_http_text(&raw_bytes, charset.as_deref());
                     let is_json_err = !looks_like_html(&raw_text)
                         && ((is_json_mime(&mime)
                             && raw_text
@@ -1090,15 +1096,46 @@ async fn fetch_url_internal(
                 }
             }
         }
-        if is_block_status(status) {
-            return FetchResult {
-                stdout: format!(
-                    "[blocked: HTTP {} / JS-rendered or bot-protected — use a real browser]\n",
-                    status.as_u16()
+        let status_notice = match status.as_u16() {
+            401 => Some((
+                "[unauthorized: HTTP 401 (authentication required)]\n".to_string(),
+                1,
+                "web · HTTP 401".to_string(),
+            )),
+            429 => {
+                let ra = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty());
+                let msg = match ra {
+                    Some(v) => format!("[rate-limited: HTTP 429 (Retry-After: {v})]\n"),
+                    None => "[rate-limited: HTTP 429 (retry later)]\n".to_string(),
+                };
+                Some((msg, 1, "web · HTTP 429".to_string()))
+            }
+            503 => Some((
+                "[service unavailable: HTTP 503 (server overloaded or in maintenance)]\n"
+                    .to_string(),
+                1,
+                "web · HTTP 503".to_string(),
+            )),
+            code if is_block_status(status) => Some((
+                format!(
+                    "[blocked: HTTP {code} / JS-rendered or bot-protected — use a real browser]\n"
                 ),
+                2,
+                "web · blocked".to_string(),
+            )),
+            _ => None,
+        };
+        if let Some((stdout, exit_code, web_tag)) = status_notice {
+            return FetchResult {
+                stdout,
                 stderr: String::new(),
-                exit_code: 2,
-                web_tag: "web · blocked".to_string(),
+                exit_code,
+                web_tag,
                 elapsed_ms: start.elapsed().as_millis(),
                 source_ref: None,
                 original_bytes: 0,
@@ -1227,7 +1264,7 @@ async fn fetch_url_internal(
         };
     }
 
-    let raw_text = String::from_utf8_lossy(&raw_bytes).into_owned();
+    let raw_text = decode_http_text(&raw_bytes, charset.as_deref());
     let is_html = is_html_mime(&mime) || looks_like_html(&raw_text);
     let is_json = mime == "application/json" || mime.ends_with("+json");
     let final_url_str = cur_url.as_str().to_string();
@@ -1447,6 +1484,40 @@ fn is_block_status(status: StatusCode) -> bool {
         status.as_u16(),
         401 | 403 | 429 | 503
     )
+}
+
+fn extract_content_type_charset(content_type: &str) -> Option<String> {
+    for param in content_type.split(';').skip(1) {
+        let trimmed = param.trim();
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("charset") {
+            let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn decode_http_text(raw_bytes: &[u8], charset: Option<&str>) -> String {
+    if let Some(label) = charset {
+        if let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+            if enc != encoding_rs::UTF_8 {
+                let (decoded, _, _) = enc.decode(raw_bytes);
+                return decoded.into_owned();
+            }
+        }
+    }
+    if let Some((enc, bom_len)) = encoding_rs::Encoding::for_bom(raw_bytes) {
+        if enc != encoding_rs::UTF_8 {
+            let (decoded, _, _) = enc.decode(&raw_bytes[bom_len..]);
+            return decoded.into_owned();
+        }
+    }
+    String::from_utf8_lossy(raw_bytes).into_owned()
 }
 
 fn is_binary_mime(mime: &str) -> bool {
@@ -3981,5 +4052,20 @@ mod tests {
         assert!(bot.stdout.contains("use a real browser"));
 
         srv.abort();
+    }
+
+    #[test]
+    fn decode_http_text_honors_content_type_charset() {
+        assert_eq!(
+            extract_content_type_charset("text/html; charset=\"Shift_JIS\"").as_deref(),
+            Some("Shift_JIS")
+        );
+        // "日本語" in Shift_JIS
+        let sjis = [0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
+        assert_eq!(decode_http_text(&sjis, Some("shift_jis")), "日本語");
+
+        // UTF-16LE BOM fallback when charset header is absent
+        let utf16le_bom = [0xFF, 0xFE, b'H', 0x00, b'i', 0x00];
+        assert_eq!(decode_http_text(&utf16le_bom, None), "Hi");
     }
 }

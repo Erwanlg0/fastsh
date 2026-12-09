@@ -33,7 +33,7 @@ impl ExecCtx {
         match &self.root {
             Some(r) => match check_path_within_root_access(r, &candidate, access) {
                 Ok(p) => Ok(p),
-                Err(err) => {
+                Err(_) => {
                     if access == PathAccess::Read && !self.allowed_read_files.is_empty() {
                         if let Ok(canon) = canonicalize_clean(&candidate) {
                             if self.allowed_read_files.iter().any(|allowed| {
@@ -44,7 +44,7 @@ impl ExecCtx {
                             }
                         }
                     }
-                    Err(err)
+                    Err(blocked_root_path_err(raw, r))
                 }
             },
             None => Ok(candidate),
@@ -177,6 +177,13 @@ pub(super) fn blocked_root_err() -> String {
     "[blocked by --root: path escapes allowed root]".to_string()
 }
 
+pub(super) fn blocked_root_path_err(operand: &str, root: &Path) -> String {
+    format!(
+        "[blocked by --root: '{operand}' escapes allowed root '{}']",
+        root.display()
+    )
+}
+
 /// Fail-closed root containment check for Read, Write, and Unlink operations.
 pub(crate) fn check_path_within_root_access(
     root: &Path,
@@ -213,7 +220,7 @@ pub(crate) fn check_path_within_root_access(
                 cur.push(seg);
                 match fs::symlink_metadata(&cur) {
                     Ok(meta) => {
-                        let is_sym = meta.file_type().is_symlink();
+                        let is_sym = is_reparse_or_symlink(&meta);
                         if is_last && access == PathAccess::Unlink && is_sym {
                             // Removing/moving a symlink inside root: verify its parent resolves inside root.
                             let parent = cur.parent().ok_or_else(blocked_root_err)?;
@@ -248,6 +255,21 @@ pub(crate) fn check_path_within_root_access(
     }
 }
 
+pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Ensures `candidate` (existing or not yet created) stays inside canonical `root`.
 pub fn check_path_within_root(root: &Path, candidate: &Path) -> Result<PathBuf, String> {
     check_path_within_root_access(root, candidate, PathAccess::Write)
@@ -269,21 +291,6 @@ pub fn resolve_cwd(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
     };
     let abs = std::path::absolute(&target)?;
     Ok(canonicalize_clean(&abs).unwrap_or_else(|_| normalize_lexical_components(&abs)))
-}
-
-pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
 }
 
 pub(crate) fn resolve_arg_path(cwd: &Path, raw: &str) -> PathBuf {

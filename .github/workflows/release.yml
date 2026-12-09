@@ -11,10 +11,24 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build Windows x86_64 Standalone
-    runs-on: windows-latest
+    name: Build Windows ${{ matrix.name }} Standalone
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            arch: amd64
+            asset: fastsh-windows-x86_64.exe
+          - name: ARM64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            arch: arm64
+            asset: fastsh-windows-arm64.exe
     steps:
       - uses: actions/checkout@v4
 
@@ -22,7 +36,7 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
-          targets: x86_64-pc-windows-msvc
+          targets: ${{ matrix.target }}
           components: clippy
 
       - name: Run unit & integration tests
@@ -39,22 +53,26 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target\release\fastsh.exe dist\fastsh-windows-x86_64.exe
+          $asset = '${{ matrix.asset }}'
+          $target = '${{ matrix.target }}'
+          Copy-Item target\release\fastsh.exe "dist\$asset"
 
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-          $hash = (Get-FileHash dist\fastsh-windows-x86_64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          [System.IO.File]::WriteAllText((Join-Path (Get-Location).Path 'dist\SHA256SUMS.txt'), "$hash  fastsh-windows-x86_64.exe`n", $utf8NoBom)
-          Get-Content dist\SHA256SUMS.txt
+          $hash = (Get-FileHash "dist\$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaPath = Join-Path (Get-Location).Path "dist\SHA256SUMS-${{ matrix.arch }}.txt"
+          [System.IO.File]::WriteAllText($shaPath, "$hash  $asset`n", $utf8NoBom)
+          Get-Content $shaPath
 
-          $meta = cargo metadata --filter-platform x86_64-pc-windows-msvc --format-version 1 --locked | ConvertFrom-Json
-          $licLines = @("Third-Party Crate Licenses bundled in fastsh (x86_64-pc-windows-msvc)", "==================================================================", "")
+          $meta = cargo metadata --filter-platform $target --format-version 1 --locked | ConvertFrom-Json
           $deps = $meta.packages | Where-Object { $_.name -ne 'fastsh' } | Sort-Object name
+          $licLines = @()
           foreach ($p in $deps) {
             $lic = if ($p.license) { $p.license } elseif ($p.license_file) { "see $($p.license_file)" } else { "unspecified" }
             $repo = if ($p.repository) { " - $($p.repository)" } else { "" }
             $licLines += "$($p.name) $($p.version) | $lic$repo"
           }
-          [System.IO.File]::WriteAllText((Join-Path (Get-Location).Path 'dist\THIRD_PARTY_LICENSES.txt'), (($licLines -join "`n") + "`n"), $utf8NoBom)
+          $licPath = Join-Path (Get-Location).Path "dist\THIRD_PARTY_LICENSES-${{ matrix.arch }}.txt"
+          [System.IO.File]::WriteAllText($licPath, (($licLines -join "`n") + "`n"), $utf8NoBom)
 
       - name: Verify release binary, SHA256SUMS, tag & live MCP
         shell: pwsh
@@ -67,8 +85,9 @@ jobs:
             '-NoProfile',
             '-ExecutionPolicy', 'Bypass',
             '-File', 'scripts/verify-release.ps1',
-            '-ExePath', 'dist\fastsh-windows-x86_64.exe',
-            '-ShaSumsPath', 'dist\SHA256SUMS.txt'
+            '-ExePath', 'dist\${{ matrix.asset }}',
+            '-ShaSumsPath', 'dist\SHA256SUMS-${{ matrix.arch }}.txt',
+            '-ExpectedArch', '${{ matrix.arch }}'
           )
           if ($env:GITHUB_REF -like 'refs/tags/v*') {
             $argsList += @('-CheckTag', $env:GITHUB_REF_NAME)
@@ -79,11 +98,11 @@ jobs:
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: fastsh-windows-x86_64
+          name: fastsh-windows-${{ matrix.arch }}
           path: |
-            dist/fastsh-windows-x86_64.exe
-            dist/SHA256SUMS.txt
-            dist/THIRD_PARTY_LICENSES.txt
+            dist/${{ matrix.asset }}
+            dist/SHA256SUMS-${{ matrix.arch }}.txt
+            dist/THIRD_PARTY_LICENSES-${{ matrix.arch }}.txt
           if-no-files-found: error
 
   release:
@@ -97,24 +116,40 @@ jobs:
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
-          name: fastsh-windows-x86_64
+          pattern: fastsh-windows-*
+          merge-multiple: true
           path: dist
+
+      - name: Combine SHA256SUMS and THIRD_PARTY_LICENSES
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat dist/SHA256SUMS-amd64.txt dist/SHA256SUMS-arm64.txt | sort -k2 > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+          {
+            echo "Third-Party Crate Licenses bundled in fastsh (Windows x86_64 & ARM64 MSVC)"
+            echo "=========================================================================="
+            echo ""
+            cat dist/THIRD_PARTY_LICENSES-amd64.txt dist/THIRD_PARTY_LICENSES-arm64.txt | LC_ALL=C sort -u
+          } > dist/THIRD_PARTY_LICENSES.txt
+          (cd dist && sha256sum -c SHA256SUMS.txt)
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/fastsh-windows-x86_64.exe
+            dist/fastsh-windows-arm64.exe
             dist/SHA256SUMS.txt
             dist/THIRD_PARTY_LICENSES.txt
           generate_release_notes: true
           body: |
-            ### Quick Install & SHA-256 Verification (Windows 10/11 `x86_64`)
+            ### Quick Install & SHA-256 Verification (Windows 10/11 `x86_64` & `ARM64`)
 
-            Prebuilt binaries are compiled directly on GitHub Actions (`windows-latest`, `+crt-static`) and are not yet Authenticode-signed, so Windows SmartScreen may prompt on first run. Verify the checksum before running, or build locally from source with `cargo build --release --locked`.
+            Download `fastsh-windows-x86_64.exe` (Intel/AMD) or `fastsh-windows-arm64.exe` (Snapdragon / Windows on ARM). Prebuilt binaries are compiled directly on GitHub Actions (`windows-latest` / `windows-11-arm`, `+crt-static`) and are not yet Authenticode-signed, so Windows SmartScreen may prompt on first run. Verify the checksum before running, or build locally from source with `cargo build --release --locked`.
 
             ```powershell
-            # 1. Verify SHA-256 against SHA256SUMS.txt
+            # 1. Verify SHA-256 against SHA256SUMS.txt (replace x86_64 with arm64 on Snapdragon/ARM64)
             Get-FileHash .\fastsh-windows-x86_64.exe -Algorithm SHA256
 
             # 2. Preview detected AI agents without editing anything

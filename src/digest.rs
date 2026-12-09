@@ -67,7 +67,7 @@ pub(crate) fn truncate_utf8_fence_safe(text: &str, max_bytes: usize) -> String {
     if max_bytes == 0 {
         return String::new();
     }
-    if text.len() <= max_bytes {
+    if text.len() <= max_bytes && !text.contains("```") && !text.contains("~~~") {
         return text.to_string();
     }
     output::fit_utf8_fence_safe(text, max_bytes, output::CutMode::Head)
@@ -2580,12 +2580,27 @@ fn digest_flat_thread_with_profile(
         out.push_str("\n\n--- middle anchors ---");
         out.push_str(&anchors);
     } else {
-        out.push_str(&format!("\n\n... [middle omitted; lines L1-L{tail_end_line}] ...\n"));
+        let omit_start = lead_end_line + line_offset + 1;
+        let omit_end = tail_start_line.saturating_sub(1).max(omit_start);
+        out.push_str(&format!("\n\n... [middle omitted; lines L{omit_start}-L{omit_end}] ...\n"));
     }
     if !tail_slice.is_empty() && tail_start > lead.len() {
         out.push_str(&format!("\n--- closing (L{tail_start_line}-L{tail_end_line}) ---\n"));
+        let tail_with_fence = if text.contains("```") || text.contains("~~~") {
+            let mut ft = FenceTracker::default();
+            for line in text[..tail_start].lines() {
+                ft.feed_line(line);
+            }
+            if let Some(reopen) = ft.closing_fence() {
+                format!("{reopen}\n{tail_slice}")
+            } else {
+                tail_slice.to_string()
+            }
+        } else {
+            tail_slice.to_string()
+        };
         out.push_str(&truncate_utf8_fence_safe(
-            tail_slice,
+            &tail_with_fence,
             budget_bytes.saturating_sub(out.len() + jump.len() + 4),
         ));
     }

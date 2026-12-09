@@ -128,20 +128,48 @@ fn build_walk(
 fn type_extensions(ty: &str) -> &'static [&'static str] {
     match ty {
         "rs" | "rust" => &["rs"],
-        "py" | "python" => &["py", "pyi"],
-        "js" => &["js", "mjs", "cjs", "jsx"],
-        "ts" => &["ts", "mts", "cts", "tsx"],
+        "py" | "python" => &["py", "pyi", "pyw"],
+        "js" | "javascript" => &["js", "mjs", "cjs", "jsx"],
+        "ts" | "typescript" => &["ts", "mts", "cts", "tsx"],
+        "go" | "golang" => &["go"],
+        "java" => &["java"],
+        "kt" | "kotlin" => &["kt", "kts"],
+        "rb" | "ruby" => &["rb", "rake", "gemspec"],
+        "cs" | "csharp" => &["cs", "csx"],
+        "php" => &["php", "phtml"],
+        "swift" => &["swift"],
+        "zig" => &["zig"],
+        "scala" => &["scala", "sc"],
+        "dart" => &["dart"],
+        "elixir" | "ex" => &["ex", "exs"],
+        "perl" | "pl" => &["pl", "pm", "t"],
         "luau" | "lua" => &["luau", "lua"],
         "c" => &["c", "h"],
-        "cpp" => &["cpp", "cc", "cxx", "hpp", "hh", "h"],
-        "json" => &["json", "jsonc"],
+        "cpp" | "cxx" => &["cpp", "cc", "cxx", "hpp", "hh", "hxx", "h"],
+        "json" => &["json", "jsonc", "jsonl"],
         "toml" => &["toml"],
-        "md" | "markdown" => &["md", "mdx"],
-        "sh" => &["sh", "bash", "zsh"],
+        "xml" => &["xml", "xsd", "xsl", "svg"],
+        "sql" => &["sql"],
+        "proto" | "protobuf" => &["proto"],
+        "vue" => &["vue"],
+        "svelte" => &["svelte"],
+        "tf" | "terraform" => &["tf", "tfvars"],
+        "md" | "markdown" => &["md", "mdx", "markdown"],
+        "sh" | "shell" | "bash" => &["sh", "bash", "zsh", "ksh"],
+        "ps" | "ps1" | "powershell" => &["ps1", "psm1", "psd1"],
         "yaml" | "yml" => &["yaml", "yml"],
         "html" => &["html", "htm"],
-        "css" => &["css", "scss"],
+        "css" => &["css", "scss", "sass", "less"],
         _ => &[],
+    }
+}
+
+fn matches_single_type(ext_lower: &str, t: &str) -> bool {
+    let exts = type_extensions(t);
+    if exts.is_empty() {
+        ext_lower == t
+    } else {
+        exts.contains(&ext_lower)
     }
 }
 
@@ -149,14 +177,21 @@ fn matches_types(ext_lower: &str, types: &[String]) -> bool {
     if types.is_empty() {
         return true;
     }
-    types.iter().any(|t| {
-        let exts = type_extensions(t);
-        if exts.is_empty() {
-            ext_lower == *t
+    let mut has_include = false;
+    let mut include_matched = false;
+    for raw in types {
+        if let Some(excluded) = raw.strip_prefix('!') {
+            if matches_single_type(ext_lower, excluded) {
+                return false;
+            }
         } else {
-            exts.contains(&ext_lower)
+            has_include = true;
+            if !include_matched && matches_single_type(ext_lower, raw) {
+                include_matched = true;
+            }
         }
-    })
+    }
+    !has_include || include_matched
 }
 
 // ============================================================================
@@ -792,6 +827,7 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::str("sort", None, Some("sort")),
     FlagSpec::str("glob", Some('g'), Some("glob")),
     FlagSpec::str("type", Some('t'), Some("type")),
+    FlagSpec::str("type_not", Some('T'), Some("type-not")),
     FlagSpec::u64_range("max_count", Some('m'), Some("max-count"), 0, u64::MAX),
     FlagSpec::usize_range("max_depth", None, Some("max-depth"), 0, usize::MAX),
     FlagSpec::usize_range("before_context", Some('B'), Some("before-context"), 0, usize::MAX),
@@ -821,7 +857,7 @@ pub(super) const GREP_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("no_ignore", Some('u'), Some("no-ignore")).with_aliases(&["no-ignore-vcs"]),
     FlagSpec::flag("with_filename", Some('H'), Some("with-filename")),
     FlagSpec::flag("no_filename", Some('h'), Some("no-filename")),
-    FlagSpec::flag("no_filename", Some('I'), None),
+    FlagSpec::flag("ignore_binary", Some('I'), None),
     FlagSpec::flag("text", Some('a'), Some("text")),
     FlagSpec::flag("recursive", Some('r'), Some("recursive")),
     FlagSpec::flag("recursive", Some('R'), None),
@@ -834,6 +870,7 @@ pub(super) const GREP_FLAGS: &[FlagSpec] = &[
     FlagSpec::str("sort", None, Some("sort")),
     FlagSpec::str("glob", Some('g'), Some("glob")),
     FlagSpec::str("type", Some('t'), Some("type")),
+    FlagSpec::str("type_not", Some('T'), Some("type-not")),
     FlagSpec::u64_range("max_count", Some('m'), Some("max-count"), 0, u64::MAX),
     FlagSpec::usize_range("max_depth", None, Some("max-depth"), 0, usize::MAX),
     FlagSpec::usize_range("before_context", Some('B'), Some("before-context"), 0, usize::MAX),
@@ -1244,7 +1281,7 @@ pub(super) fn run_search_sync(
     let quiet = parsed.has("quiet");
     let no_messages = parsed.has("no_messages");
     let only_matching = parsed.has("only_matching");
-    let text_mode = parsed.has("text");
+    let text_mode = parsed.last_of(&["text", "ignore_binary"]) == Some("text");
     let encoding_mode = if let Some(enc_name) = parsed.last_str("encoding") {
         resolve_encoding_mode(enc_name).map_err(|e| (2, format!("{cmd_name}: {e}")))?
     } else {
@@ -1281,11 +1318,14 @@ pub(super) fn run_search_sync(
         }
     }
     let globs: Vec<String> = parsed.strs("glob").into_iter().map(str::to_string).collect();
-    let types: Vec<String> = parsed
+    let mut types: Vec<String> = parsed
         .strs("type")
         .into_iter()
         .map(|t| t.to_ascii_lowercase())
         .collect();
+    for t in parsed.strs("type_not") {
+        types.push(format!("!{}", t.to_ascii_lowercase()));
+    }
     let mut patterns: Vec<String> = parsed
         .strs("regexp")
         .into_iter()
@@ -2597,26 +2637,57 @@ pub(super) fn run_find_sync(
         let mut all_out = String::new();
         let mut all_err = String::new();
         if batch_plus {
-            let mut full_args = Vec::new();
-            let mut substituted = false;
-            for t in &tpl {
-                if t == "{}" {
-                    full_args.extend(list.iter().cloned());
-                    substituted = true;
-                } else {
-                    full_args.push(t.clone());
+            const FIND_BATCH_CMD_BUDGET: usize = 16_384;
+            let tpl_fixed_bytes: usize = tpl
+                .iter()
+                .filter(|t| t.as_str() != "{}")
+                .map(|t| t.len() + 3)
+                .sum::<usize>()
+                + prog.len()
+                + 16;
+            let has_placeholder = tpl.iter().any(|t| t == "{}");
+            let mut offset = 0usize;
+            while offset < list.len() {
+                if stats.abort_flag.load(Ordering::Relaxed) {
+                    return Ok((124, all_out, all_err));
                 }
+                let mut used_bytes = tpl_fixed_bytes;
+                let mut end = offset;
+                while end < list.len() {
+                    let arg_cost = list[end].len() + 3;
+                    if end > offset && used_bytes.saturating_add(arg_cost) > FIND_BATCH_CMD_BUDGET {
+                        break;
+                    }
+                    used_bytes = used_bytes.saturating_add(arg_cost);
+                    end += 1;
+                }
+                let chunk = &list[offset..end];
+                offset = end;
+
+                let mut full_args = Vec::with_capacity(tpl.len() + chunk.len());
+                if has_placeholder {
+                    for t in &tpl {
+                        if t == "{}" {
+                            full_args.extend(chunk.iter().cloned());
+                        } else {
+                            full_args.push(t.clone());
+                        }
+                    }
+                } else {
+                    full_args.extend(tpl.iter().cloned());
+                    full_args.extend(chunk.iter().cloned());
+                }
+                let (code, o, e, used_ext) =
+                    dispatch_subcommand(&prog, &full_args, cwd, env, ctx, None);
+                if used_ext {
+                    stats.used_external.store(true, Ordering::Relaxed);
+                }
+                if code != 0 {
+                    overall_code = code;
+                }
+                all_out.push_str(&o);
+                all_err.push_str(&e);
             }
-            if !substituted {
-                full_args.extend(list.iter().cloned());
-            }
-            let (code, o, e, used_ext) = dispatch_subcommand(&prog, &full_args, cwd, env, ctx, None);
-            if used_ext {
-                stats.used_external.store(true, Ordering::Relaxed);
-            }
-            overall_code = code;
-            all_out.push_str(&o);
-            all_err.push_str(&e);
         } else {
             for item in list.iter() {
                 if stats.abort_flag.load(Ordering::Relaxed) {

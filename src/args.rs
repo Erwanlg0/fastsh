@@ -353,8 +353,14 @@ impl PosixArgParser {
 
             // Short options / clusters (`-abc`, `-0r`, `-sf1`, `-i.bak`, `-vOFS=\t`)
             let rest = &arg[1..];
+            let is_cluster = rest.chars().count() > 1;
             for (byte_idx, ch) in rest.char_indices() {
                 let Some(spec) = find_short_spec(specs, ch) else {
+                    if is_cluster {
+                        return Err(format!(
+                            "{cmd_name}: unsupported flag '-{ch}' in '-{rest}'"
+                        ));
+                    }
                     return Err(format!("{cmd_name}: unsupported flag '-{ch}'"));
                 };
                 let next_byte_offset = byte_idx + ch.len_utf8();
@@ -856,10 +862,15 @@ mod tests {
             FlagSpec::flag("a", Some('a'), None),
             FlagSpec::str("s", Some('s'), None),
         ];
-        // Non-ASCII unknown flag inside cluster returns clean error without byte-slice panic
+        // Non-ASCII unknown flag inside cluster includes the full token without byte-slice panic
         let err = PosixArgParser::parse("cmd", &specs, &s(&["-aé"]), ParseOptions::default())
             .unwrap_err();
-        assert_eq!(err, "cmd: unsupported flag '-é'");
+        assert_eq!(err, "cmd: unsupported flag '-é' in '-aé'");
+
+        // Single non-ASCII unknown flag does not repeat itself as a cluster
+        let err_single = PosixArgParser::parse("cmd", &specs, &s(&["-é"]), ParseOptions::default())
+            .unwrap_err();
+        assert_eq!(err_single, "cmd: unsupported flag '-é'");
 
         // Non-ASCII attached value after short Str flag is preserved verbatim
         let ok = PosixArgParser::parse("cmd", &specs, &s(&["-s日本語"]), ParseOptions::default())

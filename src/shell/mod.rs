@@ -86,6 +86,7 @@ pub struct ExecStats {
     pub source_ref: Mutex<Option<SourceRef>>,
     pub(crate) fallback_pref: Mutex<Option<crate::encoding::FallbackPreference>>,
     pub(crate) lossy_replacements: AtomicUsize,
+    pub(crate) raw_stdout_bytes: Mutex<Option<Vec<u8>>>,
     pub web_raw_bytes: AtomicUsize,
     pub web_hits: AtomicUsize,
     pub web_cached_hits: AtomicUsize,
@@ -95,6 +96,9 @@ pub struct ExecStats {
 #[derive(Debug, Clone)]
 pub struct RunOutput {
     pub stdout: String,
+    /// Original raw bytes for binary stdout on CLI `fastsh run` so non-TTY redirects
+    /// pass binary streams through without UTF-8 `U+FFFD` corruption.
+    pub raw_stdout_bytes: Option<Vec<u8>>,
     pub stderr: String,
     pub exit_code: i32,
     pub elapsed_ms: u128,
@@ -1441,8 +1445,8 @@ mod tests {
         }
 
         let sub = run_command("echo $(q=1; echo $q)", None, None).await.unwrap();
-        assert_eq!(sub.exit_code, 1);
-        assert!(sub.stderr.contains("inside $(...)"), "{}", sub.stderr);
+        assert_eq!(sub.exit_code, 0, "stderr={}", sub.stderr);
+        assert_eq!(sub.stdout.trim(), "1");
 
         let batch = run_batch(
             vec![
@@ -3585,5 +3589,643 @@ mod tests {
         assert!(!exec::is_readonly_external("go", &os(&["env", "-w", "GOPROXY=direct"])));
         assert!(!exec::is_readonly_external("go", &os(&["env", "-u", "GOPROXY"])));
         assert!(!exec::is_readonly_external("dotnet", &os(&["build"])));
+    }
+
+    #[tokio::test]
+    async fn inprocess_capture_capped_at_max_pipe_bytes_intermediate_uncapped() {
+        use std::io::Write as _;
+
+        let base = std::env::temp_dir().join(format!("fastsh_cap_capture_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cap = crate::runner_win::MAX_PIPE_CAPTURE_BYTES;
+        let big_len = 18 * 1024 * 1024 + 1;
+        {
+            let mut f = fs::File::create(base.join("big.txt")).unwrap();
+            f.write_all(&vec![b'a'; big_len]).unwrap();
+        }
+        let cwd = base.to_string_lossy().into_owned();
+
+        let direct = run_command("cat big.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(direct.exit_code, 0, "stderr: {}", direct.stderr);
+        assert_eq!(direct.stdout.len(), cap);
+        assert!(direct.stdout.bytes().all(|b| b == b'a'));
+
+        let deno = run_command("cat big.txt; echo END", Some(&cwd), None).await.unwrap();
+        assert_eq!(deno.exit_code, 0, "stderr: {}", deno.stderr);
+        assert_eq!(deno.stdout.len(), cap);
+        assert!(deno.stdout.bytes().all(|b| b == b'a'));
+
+        let piped = run_command("cat big.txt | wc -c", Some(&cwd), None).await.unwrap();
+        assert_eq!(piped.exit_code, 0, "stderr: {}", piped.stderr);
+        assert_eq!(piped.stdout.trim(), big_len.to_string());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn grep_dash_i_cache_redirect_coherence_nested_quotes_and_diff_crlf() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh-robustness-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("sample.txt"), "needle_old\n").unwrap();
+        fs::write(base.join("lf.txt"), "a+b\n").unwrap();
+        fs::write(base.join("crlf.txt"), "a + b\r\n").unwrap();
+        let cwd = base.to_string_lossy().to_string();
+
+        let r_grep = run_command("grep -rnI needle_old .", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_grep.exit_code, 0, "stderr={}", r_grep.stderr);
+        assert!(
+            r_grep.stdout.contains("sample.txt"),
+            "grep -I must keep filenames, got: {}",
+            r_grep.stdout
+        );
+
+        let r_chain = run_command(
+            "rg needle_old . && echo needle_new > sample.txt && rg needle_new .",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_chain.exit_code, 0, "stderr={}", r_chain.stderr);
+        assert!(r_chain.stdout.contains("needle_new"));
+
+        // Deno built-in output redirect still works cleanly through WordExecCommand.
+        let r_pwd = run_command("pwd > pwd_out.txt && cat pwd_out.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_pwd.exit_code, 0, "stderr={}", r_pwd.stderr);
+        assert!(r_pwd.stdout.to_ascii_lowercase().contains("fastsh-robustness-test-"));
+
+        let r_nested = run_command(
+            r#"echo "$(echo "don't")" $((1+1))"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_nested.exit_code, 0, "stderr={}", r_nested.stderr);
+        assert_eq!(r_nested.stdout.trim(), "don't 2");
+
+        // diff -b distinguishes "a+b" vs "a + b", while diff -w ignores all whitespace + CRLF
+        let r_diff_b = run_command("diff -b lf.txt crlf.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_diff_b.exit_code, 1);
+        let r_diff_w = run_command("diff -w lf.txt crlf.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_diff_w.exit_code, 0, "stderr={}", r_diff_w.stderr);
+
+        // --strip-trailing-cr handles CRLF vs LF without ignoring internal spaces
+        fs::write(base.join("same_crlf.txt"), "a+b\r\n").unwrap();
+        let r_cr = run_command("diff --strip-trailing-cr lf.txt same_crlf.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_cr.exit_code, 0, "stderr={}", r_cr.stderr);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn agent_dx_rg_types_test_sed_arith_and_jq() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh-dx-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("target_dir")).unwrap();
+        fs::write(base.join("app.ts"), "export const token = 1;\n").unwrap();
+        fs::write(base.join("data.json"), "{\"token\": 1}\n").unwrap();
+        fs::write(base.join("lines.txt"), "top\nSTART\na b a\nEND\nbottom\n").unwrap();
+        fs::write(base.join("r1.txt"), "hello\n").unwrap();
+        fs::write(base.join("r2.txt"), "world\n").unwrap();
+        let cwd = base.to_string_lossy().to_string();
+
+        // rg -t typescript and -T json
+        let r_ts = run_command("rg -t typescript token .", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_ts.exit_code, 0, "stderr={}", r_ts.stderr);
+        assert!(r_ts.stdout.contains("app.ts"));
+        assert!(!r_ts.stdout.contains("data.json"));
+
+        let r_not_json = run_command("rg -T json token .", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_not_json.exit_code, 0, "stderr={}", r_not_json.stderr);
+        assert!(r_not_json.stdout.contains("app.ts"));
+        assert!(!r_not_json.stdout.contains("data.json"));
+
+        // Both `[` and `test` support ==, -r, -w without --root
+        let r_test = run_command(
+            "[ \"foo\" == \"foo\" ] && test \"foo\" == \"foo\" && test -r app.ts && test -w target_dir && echo ok",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_test.exit_code, 0, "stderr={}", r_test.stderr);
+        assert_eq!(r_test.stdout.trim(), "ok");
+
+        // NTFS junction detected by `[ -L ]` and `test -L` even under `--root` (must not dereference to target!)
+        let junc_path = base.join("junc_dir");
+        let target_dir = base.join("target_dir");
+        let mk_ok = std::process::Command::new("cmd.exe")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &junc_path.to_string_lossy(),
+                &target_dir.to_string_lossy(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if mk_ok {
+            let r_junc = run_command_with_root(
+                "[ -L junc_dir ] && test -L junc_dir && [ ! -L app.ts ] && echo junc_ok",
+                Some(&cwd),
+                None,
+                Some(&base),
+            )
+            .await
+            .unwrap();
+            assert_eq!(r_junc.exit_code, 0, "stderr={}", r_junc.stderr);
+            assert_eq!(r_junc.stdout.trim(), "junc_ok");
+        }
+
+        // sed regex range, mixed ranges (/START/,$ and 1,/END/), q, s/a/X/2, s/a/X/2g, invalid 1g2
+        let r_sed_range = run_command("sed -n '/START/,/END/p' lines.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sed_range.exit_code, 0, "stderr={}", r_sed_range.stderr);
+        assert_eq!(r_sed_range.stdout.trim(), "START\na b a\nEND");
+
+        let r_sed_eof = run_command("sed -n '/END/,$p' lines.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sed_eof.exit_code, 0, "stderr={}", r_sed_eof.stderr);
+        assert_eq!(r_sed_eof.stdout.trim(), "END\nbottom");
+
+        let r_sed_mixed = run_command("sed -n '1,/START/p' lines.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sed_mixed.exit_code, 0, "stderr={}", r_sed_mixed.stderr);
+        assert_eq!(r_sed_mixed.stdout.trim(), "top\nSTART");
+
+        let r_sed_q = run_command("sed '2q' lines.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sed_q.exit_code, 0, "stderr={}", r_sed_q.stderr);
+        assert_eq!(r_sed_q.stdout.trim(), "top\nSTART");
+
+        let r_sed_nth = run_command("echo 'a b a c a' | sed 's/a/X/2'", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sed_nth.exit_code, 0, "stderr={}", r_sed_nth.stderr);
+        assert_eq!(r_sed_nth.stdout.trim(), "a b X c a");
+
+        let r_sed_nth_g = run_command("echo 'a b a c a' | sed 's/a/X/2g'", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sed_nth_g.exit_code, 0, "stderr={}", r_sed_nth_g.stderr);
+        assert_eq!(r_sed_nth_g.stdout.trim(), "a b X c X");
+
+        let r_sed_bad = run_command("echo a | sed 's/a/X/1g2'", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_ne!(r_sed_bad.exit_code, 0);
+
+        // $(( $? + 1 )) verified on both 0 and non-zero exit codes!
+        let r_arith0 = run_command("true; echo $(( $? + 1 ))", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_arith0.exit_code, 0, "stderr={}", r_arith0.stderr);
+        assert_eq!(r_arith0.stdout.trim(), "1");
+
+        let r_arith1 = run_command("false; echo $(( $? + 1 ))", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_arith1.exit_code, 0, "stderr={}", r_arith1.stderr);
+        assert_eq!(r_arith1.stdout.trim(), "2");
+
+        let r_arith7 = run_command("(exit 7); echo $(( $? + 1 ))", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_arith7.exit_code, 0, "stderr={}", r_arith7.stderr);
+        assert_eq!(r_arith7.stdout.trim(), "8");
+
+        // Lowercase var inside $(...) including nested $(...) while still rejecting PATH collision
+        let r_sub = run_command("x=$(val=42; echo $val); echo $x", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sub.exit_code, 0, "stderr={}", r_sub.stderr);
+        assert_eq!(r_sub.stdout.trim(), "42");
+
+        let r_sub_nested = run_command(
+            "echo $(a=1; echo $(b=2; echo $b)-$a)",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_sub_nested.exit_code, 0, "stderr={}", r_sub_nested.stderr);
+        assert_eq!(r_sub_nested.stdout.trim(), "2-1");
+
+        let r_sub_collide = run_command("echo $(path=1; echo $path)", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sub_collide.exit_code, 1);
+        assert!(r_sub_collide.stderr.contains("collides with"), "{}", r_sub_collide.stderr);
+
+        // jq if/then/elif/else/end, split/join, ascii_downcase/upcase, 0-arg & 1-arg first/last/any/all, -R/-Rs
+        let r_jq = run_command(
+            r#"echo '["A","B"]' | jq -r 'if (first | ascii_downcase) == "a" then join("-") else "no" end'"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_jq.exit_code, 0, "stderr={}", r_jq.stderr);
+        assert_eq!(r_jq.stdout.trim(), "A-B");
+
+        let r_jq_any = run_command(
+            r#"echo '[false, true]' | jq -c '[any, all, any(. == true), all(. == true)]'"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_jq_any.exit_code, 0, "stderr={}", r_jq_any.stderr);
+        assert_eq!(r_jq_any.stdout.trim(), "[true,false,true,false]");
+
+        let r_jq_raw = run_command(
+            r#"echo 'a,b,c' | jq -R -c 'split(",") | last | ascii_upcase'"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_jq_raw.exit_code, 0, "stderr={}", r_jq_raw.stderr);
+        assert_eq!(r_jq_raw.stdout.trim(), "\"C\"");
+
+        let r_jq_rs = run_command(
+            r#"jq -Rs -c 'split("\n") | length' r1.txt r2.txt"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_jq_rs.exit_code, 0, "stderr={}", r_jq_rs.stderr);
+        assert_eq!(r_jq_rs.stdout.trim(), "3");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rm_and_mv_refuse_dot_dotdot_empty_and_root_and_dot_globs_match_dotfiles() {
+        let base = std::env::temp_dir().join(format!("fastsh-rm-dots-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("a").join("b")).unwrap();
+        fs::create_dir_all(base.join("keep")).unwrap();
+        fs::create_dir_all(base.join("c")).unwrap();
+        fs::write(base.join("a").join("p.txt"), "parent\n").unwrap();
+        fs::write(base.join("keep").join("k.txt"), "safe\n").unwrap();
+        fs::write(base.join("c").join(".secret"), "dot\n").unwrap();
+        fs::write(base.join("c").join("stay.txt"), "stay\n").unwrap();
+        let cwd_root = base.to_string_lossy().to_string();
+        let cwd_b = base.join("a").join("b").to_string_lossy().to_string();
+        let cwd_c = base.join("c").to_string_lossy().to_string();
+
+        // Case 1 (Issue #43): rm -rf .. / . / ./ / sub/.. / empty / drive root must all refuse and keep parent intact
+        for cmd in [
+            "rm -rf ..",
+            "rm -rf .",
+            "rm -rf ../",
+            "rm -rf ./",
+            "rm -rf ../b/..",
+        ] {
+            let r = run_command(cmd, Some(&cwd_b), None).await.unwrap();
+            assert_eq!(r.exit_code, 1, "{cmd}: stdout={} stderr={}", r.stdout, r.stderr);
+            assert!(
+                r.stderr.contains("refusing to remove '.' or '..' directory"),
+                "{cmd}: stderr={}",
+                r.stderr
+            );
+        }
+        assert!(base.join("a").join("p.txt").is_file(), "parent file must survive rm -rf ..");
+        assert!(base.join("a").join("b").is_dir(), "cwd must survive rm -rf .");
+
+        // Under --root, parent inside root is also protected against `rm -rf ..`
+        let r_rooted = run_command_with_root("rm -rf ..", Some(&cwd_b), None, Some(&base))
+            .await
+            .unwrap();
+        assert_eq!(r_rooted.exit_code, 1);
+        assert!(r_rooted.stderr.contains("refusing to remove '.' or '..' directory"));
+        assert!(base.join("a").join("p.txt").is_file());
+
+        // Empty operand must never resolve to cwd and delete it
+        let r_empty_f = run_command("rm -rf ''", Some(&cwd_b), None).await.unwrap();
+        assert_eq!(r_empty_f.exit_code, 0, "stderr={}", r_empty_f.stderr);
+        assert!(base.join("a").join("b").is_dir());
+        let r_empty = run_command("rm ''", Some(&cwd_b), None).await.unwrap();
+        assert_eq!(r_empty.exit_code, 1);
+
+        // Drive root refusal even without --root
+        let r_drive = run_command("rm -rf C:/", Some(&cwd_b), None).await.unwrap();
+        assert_eq!(r_drive.exit_code, 1);
+        assert!(r_drive.stderr.contains("refusing to remove root directory"));
+
+        // Sibling `mv` also refuses `.` and `..`
+        let r_mv = run_command("mv .. keep", Some(&cwd_b), None).await.unwrap();
+        assert_eq!(r_mv.exit_code, 1);
+        assert!(r_mv.stderr.contains("refusing to move '.' or '..' directory"));
+
+        // Dotfile glob `.s*` matches `.secret`, while `*` still hides dotfiles
+        let r_glob_dot = run_command("echo .s*", Some(&cwd_c), None).await.unwrap();
+        assert_eq!(r_glob_dot.exit_code, 0, "stderr={}", r_glob_dot.stderr);
+        assert_eq!(r_glob_dot.stdout.trim(), ".secret");
+        let r_glob_star = run_command("echo *", Some(&cwd_c), None).await.unwrap();
+        assert_eq!(r_glob_star.stdout.trim(), "stay.txt");
+
+        // Case 2 (Issue #43): `rm -rf .*` removes `.secret`, refuses `.` and `..` (exit 1), keeps stay.txt & parent keep/k.txt
+        let r_dotstar = run_command("rm -rf .*", Some(&cwd_c), None).await.unwrap();
+        assert_eq!(r_dotstar.exit_code, 1, "stderr={}", r_dotstar.stderr);
+        assert!(
+            r_dotstar.stderr.contains("refusing to remove '.' or '..' directory"),
+            "stderr={}",
+            r_dotstar.stderr
+        );
+        assert!(!base.join("c").join(".secret").exists(), ".secret should be removed by rm -rf .*");
+        assert!(base.join("c").join("stay.txt").is_file(), "non-dotfile must remain");
+        assert!(base.join("keep").join("k.txt").is_file(), "parent sibling must survive rm -rf .*");
+
+        // And in an empty directory, `rm -rf .*` deletes nothing and exits 1
+        let empty_dir = base.join("empty");
+        fs::create_dir_all(&empty_dir).unwrap();
+        let cwd_empty = empty_dir.to_string_lossy().to_string();
+        let r_empty_dot = run_command("rm -rf .*", Some(&cwd_empty), None).await.unwrap();
+        assert_eq!(r_empty_dot.exit_code, 1);
+        assert!(empty_dir.is_dir());
+        assert!(base.join("keep").join("k.txt").is_file());
+        let _ = cwd_root;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn background_async_jobs_reap_after_foreground_finishes() {
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+
+        // 1. Issue #44: external background child (`cmd & echo started`) returns quickly after foreground finishes
+        let r_ext = run_command(
+            r#"cmd /c "ping -n 30 127.0.0.1 >nul" & echo started"#,
+            Some(&cwd),
+            Some(5000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_ext.exit_code, 0, "stderr={}", r_ext.stderr);
+        assert!(!r_ext.timed_out);
+        assert_eq!(r_ext.stdout.trim(), "started");
+        assert!(r_ext.reaped_helpers >= 1, "reaped={}", r_ext.reaped_helpers);
+        assert!(
+            r_ext.hint.as_deref().unwrap_or("").contains("session(action=\"start\")"),
+            "hint={:?}",
+            r_ext.hint
+        );
+        assert!(r_ext.elapsed_ms < 2500, "elapsed={}ms", r_ext.elapsed_ms);
+
+        // 2. Built-in background child (`sleep 30 & echo started`)
+        let r_bi = run_command("sleep 30 & echo started", Some(&cwd), Some(5000))
+            .await
+            .unwrap();
+        assert_eq!(r_bi.exit_code, 0, "stderr={}", r_bi.stderr);
+        assert!(!r_bi.timed_out);
+        assert_eq!(r_bi.stdout.trim(), "started");
+        assert!(r_bi.reaped_helpers >= 1);
+        assert!(r_bi.elapsed_ms < 2000, "elapsed={}ms", r_bi.elapsed_ms);
+
+        // 3. Short parallel jobs finish cleanly inside the 150ms grace with zero reaping or hint
+        let r_par = run_command("echo a & echo b & echo c", Some(&cwd), Some(5000))
+            .await
+            .unwrap();
+        assert_eq!(r_par.exit_code, 0, "stderr={}", r_par.stderr);
+        assert!(!r_par.timed_out);
+        assert_eq!(r_par.reaped_helpers, 0);
+        assert!(r_par.hint.is_none(), "hint={:?}", r_par.hint);
+        let mut lines: Vec<&str> = r_par.stdout.lines().map(|l| l.trim()).collect();
+        lines.sort();
+        assert_eq!(lines, vec!["a", "b", "c"]);
+
+        // 4. Non-zero foreground exits preserve exit code and still reap external background children
+        let r_false = run_command("sleep 30 & false", Some(&cwd), Some(5000))
+            .await
+            .unwrap();
+        assert_eq!(r_false.exit_code, 1);
+        assert!(!r_false.timed_out);
+        assert!(r_false.elapsed_ms < 2000, "elapsed={}ms", r_false.elapsed_ms);
+
+        let r_exit_fast = run_command(
+            r#"cmd /c "ping -n 30 127.0.0.1 >nul" & exit 7"#,
+            Some(&cwd),
+            Some(5000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_exit_fast.exit_code, 7, "stderr={}", r_exit_fast.stderr);
+        assert!(!r_exit_fast.timed_out);
+        assert!(r_exit_fast.elapsed_ms < 2500, "elapsed={}ms", r_exit_fast.elapsed_ms);
+
+        let r_exit = run_command(
+            r#"cmd /c "ping -n 30 127.0.0.1 >nul" & sleep 0.1; exit 7"#,
+            Some(&cwd),
+            Some(5000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_exit.exit_code, 7, "stderr={}", r_exit.stderr);
+        assert!(!r_exit.timed_out);
+        assert!(r_exit.reaped_helpers >= 1, "reaped={}", r_exit.reaped_helpers);
+        assert!(r_exit.elapsed_ms < 2500, "elapsed={}ms", r_exit.elapsed_ms);
+
+        let r_errexit = run_command(
+            r#"set -e; cmd /c "ping -n 30 127.0.0.1 >nul" & sleep 0.1; false; echo never"#,
+            Some(&cwd),
+            Some(5000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_errexit.exit_code, 1, "stderr={}", r_errexit.stderr);
+        assert!(!r_errexit.timed_out);
+        assert!(r_errexit.stdout.trim().is_empty(), "stdout={}", r_errexit.stdout);
+        assert!(r_errexit.reaped_helpers >= 1, "reaped={}", r_errexit.reaped_helpers);
+        assert!(r_errexit.elapsed_ms < 2500, "elapsed={}ms", r_errexit.elapsed_ms);
+
+        // 5. Subshell `(exit 7)` does NOT trigger top-level foreground exit prematurely
+        let r_subexit = run_command("sleep 30 & (exit 7); echo after", Some(&cwd), Some(5000))
+            .await
+            .unwrap();
+        assert_eq!(r_subexit.exit_code, 0, "stderr={}", r_subexit.stderr);
+        assert!(!r_subexit.timed_out);
+        assert_eq!(r_subexit.stdout.trim(), "after");
+        assert!(r_subexit.reaped_helpers >= 1);
+
+        // 6. Trailing `&` with no foreground command and subshell-yielded `&`
+        let r_trail = run_command("sleep 30 &", Some(&cwd), Some(5000))
+            .await
+            .unwrap();
+        assert_eq!(r_trail.exit_code, 0);
+        assert!(!r_trail.timed_out);
+        assert!(r_trail.reaped_helpers >= 1);
+        assert!(r_trail.elapsed_ms < 2000, "elapsed={}ms", r_trail.elapsed_ms);
+
+        let r_sub = run_command("(sleep 30 & echo sub) && echo outer", Some(&cwd), Some(5000))
+            .await
+            .unwrap();
+        assert_eq!(r_sub.exit_code, 0, "stderr={}", r_sub.stderr);
+        assert!(!r_sub.timed_out);
+        assert_eq!(r_sub.stdout.replace("\r\n", "\n").trim(), "sub\nouter");
+        assert!(r_sub.reaped_helpers >= 1);
+
+        // 7. Genuine foreground timeout still reports timed_out=true and exit_code=124
+        let r_to = run_command("sleep 30 & sleep 30", Some(&cwd), Some(300))
+            .await
+            .unwrap();
+        assert_eq!(r_to.exit_code, 124);
+        assert!(r_to.timed_out);
+    }
+
+    #[tokio::test]
+    async fn shell_complexity_guard_blocks_stack_overflow_vectors_without_false_positives() {
+        use super::preprocess::{
+            preprocess_arithmetic, preprocess_param_expansions, MAX_SHELL_BOOL_CHAIN,
+            MAX_SHELL_NEST_DEPTH, MAX_SHELL_PIPE_CHAIN,
+        };
+
+        // 1. Exact boundaries succeed cleanly even on a tight 1 MiB debug stack (wide ARM64 2 MiB margin)
+        let ok_and = format!("{}true", "true && ".repeat(MAX_SHELL_BOOL_CHAIN));
+        let ok_sub = format!(
+            "{}echo nested_ok{}",
+            "(".repeat(MAX_SHELL_NEST_DEPTH),
+            ")".repeat(MAX_SHELL_NEST_DEPTH)
+        );
+        std::thread::Builder::new()
+            .name("shell_tight_stack".into())
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .thread_stack_size(1024 * 1024)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let r_ok_and = run_command(&ok_and, None, Some(10_000)).await.unwrap();
+                    assert_eq!(r_ok_and.exit_code, 0, "stderr={}", r_ok_and.stderr);
+
+                    let r_ok_sub = run_command(&ok_sub, None, Some(10_000)).await.unwrap();
+                    assert_eq!(r_ok_sub.exit_code, 0, "stderr={}", r_ok_sub.stderr);
+                    assert_eq!(r_ok_sub.stdout.trim(), "nested_ok");
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+        // 2. Reported issue #50 vectors + unreported sibling vectors reject with `shell parse error`
+        let over_and = format!("{}true", "true && ".repeat(MAX_SHELL_BOOL_CHAIN + 1));
+        let issue50_and = format!("{}true", "true && ".repeat(300));
+        let over_or = format!("{}true", "false || ".repeat(MAX_SHELL_BOOL_CHAIN + 1));
+        let over_pipe = format!("{}true", "true | ".repeat(MAX_SHELL_PIPE_CHAIN + 1));
+        let issue50_sub = format!("{}echo x{}", "(".repeat(150), ")".repeat(150));
+        let over_sub = format!(
+            "{}echo x{}",
+            "(".repeat(MAX_SHELL_NEST_DEPTH + 1),
+            ")".repeat(MAX_SHELL_NEST_DEPTH + 1)
+        );
+        let cmdsubst_deep = format!("echo {}echo x{}", "$(".repeat(500), ")".repeat(500));
+        let arith_deep = format!("echo {}1{}", "$((".repeat(5000), "))".repeat(5000));
+        let brace_deep = format!("echo {}b{}", "{a,".repeat(1200), "}".repeat(1200));
+        let param_deep = format!("echo {}x{}", "${a:-".repeat(1500), "}".repeat(1500));
+        let backtick_and = format!("echo `{}true`", "true && ".repeat(MAX_SHELL_BOOL_CHAIN + 5));
+        // Combined nesting + boolean chain (must not reset boolean budget inside subshells)
+        let combo_half = (MAX_SHELL_BOOL_CHAIN / 2) + 5;
+        let combo = format!(
+            "{}({}true)",
+            "true && ".repeat(combo_half),
+            "true && ".repeat(combo_half)
+        );
+
+        for (label, bad_cmd) in [
+            ("over_and", &over_and),
+            ("issue50_and_300", &issue50_and),
+            ("over_or", &over_or),
+            ("over_pipe", &over_pipe),
+            ("over_sub", &over_sub),
+            ("issue50_sub_150", &issue50_sub),
+            ("cmdsubst_500", &cmdsubst_deep),
+            ("arith_5000", &arith_deep),
+            ("brace_1200", &brace_deep),
+            ("param_1500", &param_deep),
+            ("backtick_and", &backtick_and),
+            ("combo_nest_bool", &combo),
+        ] {
+            let err = run_command(bad_cmd, None, Some(5_000))
+                .await
+                .expect_err(&format!("expected shell parse error for {label}"));
+            assert!(
+                err.to_string().contains("shell parse error"),
+                "{label}: unexpected error: {err}"
+            );
+        }
+
+        // Direct preprocessor entrypoints also fail closed without overflowing
+        let direct_arith = format!("echo {}1{}", "$((".repeat(500), "))".repeat(500));
+        assert!(preprocess_arithmetic(&direct_arith).is_err());
+        let direct_param = format!(
+            "echo \"{}echo ${{x}}{}\"",
+            "$(".repeat(500),
+            ")".repeat(500)
+        );
+        // Should return cleanly (either Ok or Err, never stack overflow)
+        let _ = preprocess_param_expansions(&direct_param);
+
+        // 3. No false positives on valid wide/quoted/sequential commands
+        let many_semis = format!("{}echo seq_ok", "true; ".repeat(300));
+        let r_semi = run_command(&many_semis, None, Some(10_000)).await.unwrap();
+        assert_eq!(r_semi.exit_code, 0, "stderr={}", r_semi.stderr);
+        assert_eq!(r_semi.stdout.trim(), "seq_ok");
+
+        let many_lines = format!("{}echo lines_ok", "true && true\n".repeat(200));
+        let r_lines = run_command(&many_lines, None, Some(10_000)).await.unwrap();
+        assert_eq!(r_lines.exit_code, 0, "stderr={}", r_lines.stderr);
+        assert_eq!(r_lines.stdout.trim(), "lines_ok");
+
+        let quoted_pipes = format!("echo '{}'", vec!["a"; 300].join("|"));
+        let r_qp = run_command(&quoted_pipes, None, Some(5_000)).await.unwrap();
+        assert_eq!(r_qp.exit_code, 0, "stderr={}", r_qp.stderr);
+
+        let dquoted_and = format!("echo \"{}\"", vec!["a"; 300].join(" && "));
+        let r_dq = run_command(&dquoted_and, None, Some(5_000)).await.unwrap();
+        assert_eq!(r_dq.exit_code, 0, "stderr={}", r_dq.stderr);
+
+        let many_params = format!("echo {}", vec!["${a:-x}"; 200].join(" "));
+        let r_mp = run_command(&many_params, None, Some(10_000)).await.unwrap();
+        assert_eq!(r_mp.exit_code, 0, "stderr={}", r_mp.stderr);
+
+        let arith_ops = run_command("echo $(( (1 | 2) && (3 | 4) ))", None, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(arith_ops.exit_code, 0, "stderr={}", arith_ops.stderr);
+        assert_eq!(arith_ops.stdout.trim(), "1");
     }
 }

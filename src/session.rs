@@ -338,16 +338,7 @@ impl SessionManager {
         Ok(out)
     }
 
-    #[allow(dead_code)]
-    pub fn start_with_root(
-        &self,
-        cmd: &str,
-        cwd: Option<&str>,
-        root: Option<&Path>,
-    ) -> Result<String, String> {
-        self.start_with_root_opts(cmd, cwd, root, None, None)
-    }
-
+    #[cfg(test)]
     pub fn start_with_root_opts(
         &self,
         cmd: &str,
@@ -356,6 +347,21 @@ impl SessionManager {
         wait_for: Option<&str>,
         timeout_ms: Option<u64>,
     ) -> Result<String, String> {
+        self.start_with_root_opts_cancel(cmd, cwd, root, wait_for, timeout_ms, None)
+    }
+
+    pub fn start_with_root_opts_cancel(
+        &self,
+        cmd: &str,
+        cwd: Option<&str>,
+        root: Option<&Path>,
+        wait_for: Option<&str>,
+        timeout_ms: Option<u64>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<String, String> {
+        if is_cancelled(cancel) {
+            return Err("session request cancelled".to_string());
+        }
         let t0 = Instant::now();
         let resolved_cwd = match (root, cwd) {
             (Some(r), None) => shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf()),
@@ -540,11 +546,15 @@ impl SessionManager {
 
         let (initial_output, exited, exit_code, matched) = if let Some(spec) = wait_spec.as_ref() {
             let cap_ms = timeout_ms.unwrap_or(10_000).clamp(50, 30_000);
-            wait_for_session_condition(&shared, spec, cap_ms)
+            wait_for_session_condition(&shared, spec, cap_ms, None, cancel)
         } else {
             let cap_ms = timeout_ms.unwrap_or(50).min(5_000);
-            wait_until_output_or_exit(&shared, cap_ms)
+            wait_until_output_or_exit(&shared, cap_ms, cancel)
         };
+        if is_cancelled(cancel) {
+            let _ = self.kill(&id);
+            return Err("session request cancelled".to_string());
+        }
 
         let ms = t0.elapsed().as_millis();
         let status = format_session_status(
@@ -576,17 +586,24 @@ impl SessionManager {
         Ok(out)
     }
 
-    #[allow(dead_code)]
-    pub fn read(&self, id: &str, wait_ms: Option<u64>) -> Result<String, String> {
-        self.read_opts(id, wait_ms, None, None)
-    }
-
+    #[cfg(test)]
     pub fn read_opts(
         &self,
         id: &str,
         wait_ms: Option<u64>,
         wait_for: Option<&str>,
         timeout_ms: Option<u64>,
+    ) -> Result<String, String> {
+        self.read_opts_cancel(id, wait_ms, wait_for, timeout_ms, None)
+    }
+
+    pub fn read_opts_cancel(
+        &self,
+        id: &str,
+        wait_ms: Option<u64>,
+        wait_for: Option<&str>,
+        timeout_ms: Option<u64>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<String, String> {
         let t0 = Instant::now();
         let wait_spec = match wait_for {
@@ -603,11 +620,14 @@ impl SessionManager {
 
         let (text, exited, exit_code, matched) = if let Some(spec) = wait_spec.as_ref() {
             let cap_ms = timeout_ms.or(wait_ms).unwrap_or(10_000).clamp(50, 30_000);
-            wait_for_session_condition(&shared, spec, cap_ms)
+            wait_for_session_condition(&shared, spec, cap_ms, None, cancel)
         } else {
             let wait_cap = wait_ms.or(timeout_ms).unwrap_or(0).min(10_000);
-            wait_until_output_or_exit(&shared, wait_cap)
+            wait_until_output_or_exit(&shared, wait_cap, cancel)
         };
+        if is_cancelled(cancel) {
+            return Err("session request cancelled".to_string());
+        }
 
         let ms = t0.elapsed().as_millis();
         let status = format_session_status(
@@ -638,11 +658,12 @@ impl SessionManager {
         Ok(out)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn write(&self, id: &str, input: &str) -> Result<String, String> {
-        self.write_opts(id, input, None, None, None)
+        self.write_opts_cancel(id, input, None, None, None, None)
     }
 
+    #[cfg(test)]
     pub fn write_opts(
         &self,
         id: &str,
@@ -650,6 +671,18 @@ impl SessionManager {
         wait_ms: Option<u64>,
         wait_for: Option<&str>,
         timeout_ms: Option<u64>,
+    ) -> Result<String, String> {
+        self.write_opts_cancel(id, input, wait_ms, wait_for, timeout_ms, None)
+    }
+
+    pub fn write_opts_cancel(
+        &self,
+        id: &str,
+        input: &str,
+        wait_ms: Option<u64>,
+        wait_for: Option<&str>,
+        timeout_ms: Option<u64>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<String, String> {
         let t0 = Instant::now();
         let wait_spec = match wait_for {
@@ -663,6 +696,7 @@ impl SessionManager {
                 .ok_or_else(|| format!("unknown session '{id}'"))?;
             (sess.stdin_write.clone(), sess.shared.clone())
         };
+        let start_cursor = lock_unpoisoned(&shared.0).end_offset();
         {
             let stdin_guard = lock_unpoisoned(&stdin_arc);
             let stdin_h = stdin_guard
@@ -682,11 +716,14 @@ impl SessionManager {
 
         let (text, exited, exit_code, matched) = if let Some(spec) = wait_spec.as_ref() {
             let cap_ms = timeout_ms.or(wait_ms).unwrap_or(10_000).clamp(50, 30_000);
-            wait_for_session_condition(&shared, spec, cap_ms)
+            wait_for_session_condition(&shared, spec, cap_ms, Some(start_cursor), cancel)
         } else {
             let wait_cap = wait_ms.or(timeout_ms).unwrap_or(200).min(10_000);
-            wait_until_output_or_exit(&shared, wait_cap)
+            wait_until_output_or_exit(&shared, wait_cap, cancel)
         };
+        if is_cancelled(cancel) {
+            return Err("session request cancelled".to_string());
+        }
 
         let ms = t0.elapsed().as_millis();
         let status = format_session_status(
@@ -800,30 +837,18 @@ fn parse_wait_for(wait_for: &str) -> Result<WaitForSpec, String> {
     Ok(WaitForSpec::Regex(matcher))
 }
 
-fn wait_until_output_or_exit(
-    shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
-    wait_cap_ms: u64,
-) -> (String, bool, Option<i32>, bool) {
-    let (lock, cvar) = &**shared;
-    let mut guard = lock_unpoisoned(lock);
-    if wait_cap_ms > 0 {
-        let deadline = Instant::now() + Duration::from_millis(wait_cap_ms);
-        while guard.buf.is_empty() && !guard.is_fully_finished() {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let (ng, wr) = wait_timeout_unpoisoned(cvar, guard, deadline.duration_since(now));
-            guard = ng;
-            if wr.timed_out() {
-                break;
-            }
-        }
-    }
-    // If child already exited while pipe reader is closing, give a short drain grace.
-    if guard.exited && !(guard.stdout_eof && guard.stderr_eof) {
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+fn drain_eof_grace<'a>(
+    mut guard: std::sync::MutexGuard<'a, SessionOutputState>,
+    cvar: &Condvar,
+    cancel: Option<&AtomicBool>,
+) -> std::sync::MutexGuard<'a, SessionOutputState> {
+    if guard.exited && !(guard.stdout_eof && guard.stderr_eof) && !is_cancelled(cancel) {
         let drain_dl = Instant::now() + Duration::from_millis(EOF_DRAIN_GRACE_MS);
-        while !(guard.stdout_eof && guard.stderr_eof) {
+        while !(guard.stdout_eof && guard.stderr_eof) && !is_cancelled(cancel) {
             let now = Instant::now();
             if now >= drain_dl {
                 break;
@@ -835,6 +860,33 @@ fn wait_until_output_or_exit(
             }
         }
     }
+    guard
+}
+
+fn wait_until_output_or_exit(
+    shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
+    wait_cap_ms: u64,
+    cancel: Option<&AtomicBool>,
+) -> (String, bool, Option<i32>, bool) {
+    let (lock, cvar) = &**shared;
+    let mut guard = lock_unpoisoned(lock);
+    if wait_cap_ms > 0 {
+        let deadline = Instant::now() + Duration::from_millis(wait_cap_ms);
+        while guard.buf.is_empty() && !guard.is_fully_finished() && !is_cancelled(cancel) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let step = if cancel.is_some() {
+                deadline.duration_since(now).min(Duration::from_millis(25))
+            } else {
+                deadline.duration_since(now)
+            };
+            let (ng, _) = wait_timeout_unpoisoned(cvar, guard, step);
+            guard = ng;
+        }
+    }
+    let mut guard = drain_eof_grace(guard, cvar, cancel);
     (guard.drain_string(), guard.exited, guard.exit_code, true)
 }
 
@@ -842,6 +894,8 @@ fn wait_for_session_condition(
     shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
     spec: &WaitForSpec,
     cap_ms: u64,
+    start_cursor: Option<u64>,
+    cancel: Option<&AtomicBool>,
 ) -> (String, bool, Option<i32>, bool) {
     let deadline = Instant::now() + Duration::from_millis(cap_ms);
     let (lock, cvar) = &**shared;
@@ -852,6 +906,9 @@ fn wait_for_session_condition(
             let addr_v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, *port));
             let mut connected = false;
             loop {
+                if is_cancelled(cancel) {
+                    break;
+                }
                 // Check exited state BEFORE probing loopback so a process that died on EADDRINUSE
                 // cannot match a pre-existing or external listener.
                 {
@@ -866,7 +923,7 @@ fn wait_for_session_condition(
                 }
                 let probe_timeout = rem.min(Duration::from_millis(10)).max(Duration::from_millis(1));
                 let v4_ok = TcpStream::connect_timeout(&addr_v4, probe_timeout).is_ok();
-                let v6_ok = if !v4_ok {
+                let v6_ok = if !v4_ok && !is_cancelled(cancel) {
                     let rem_v6 = deadline.saturating_duration_since(Instant::now());
                     let exited = lock_unpoisoned(lock).exited;
                     if exited || rem_v6.is_zero() {
@@ -885,44 +942,43 @@ fn wait_for_session_condition(
                     }
                     break;
                 }
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
+                let now = Instant::now();
+                if now >= deadline || is_cancelled(cancel) {
                     break;
                 }
+                let next_probe = (now + Duration::from_millis(25)).min(deadline);
                 let mut guard = lock_unpoisoned(lock);
-                if guard.exited {
-                    break;
-                }
-                let wait_step = rem.min(Duration::from_millis(25));
-                let (ng, _) = wait_timeout_unpoisoned(cvar, guard, wait_step);
-                guard = ng;
-                if guard.exited || Instant::now() >= deadline {
-                    break;
-                }
-            }
-            let mut guard = lock_unpoisoned(lock);
-            if guard.exited && !(guard.stdout_eof && guard.stderr_eof) {
-                let drain_dl = Instant::now() + Duration::from_millis(EOF_DRAIN_GRACE_MS);
-                while !(guard.stdout_eof && guard.stderr_eof) {
-                    let now = Instant::now();
-                    if now >= drain_dl {
+                while !guard.exited && !is_cancelled(cancel) {
+                    let cur = Instant::now();
+                    if cur >= next_probe {
                         break;
                     }
-                    let (ng, wr) = wait_timeout_unpoisoned(cvar, guard, drain_dl.duration_since(now));
+                    let (ng, wr) =
+                        wait_timeout_unpoisoned(cvar, guard, next_probe.duration_since(cur));
                     guard = ng;
                     if wr.timed_out() {
                         break;
                     }
                 }
+                if guard.exited || is_cancelled(cancel) || Instant::now() >= deadline {
+                    break;
+                }
             }
+            let mut guard = drain_eof_grace(lock_unpoisoned(lock), cvar, cancel);
             (guard.drain_string(), guard.exited, guard.exit_code, connected)
         }
         WaitForSpec::Regex(matcher) => {
             let matched;
             let mut guard = lock_unpoisoned(lock);
-            let mut scan_cursor = guard.base_offset;
+            let mut scan_cursor = start_cursor
+                .unwrap_or(guard.base_offset)
+                .max(guard.base_offset);
             let mut last_gen: Option<u64> = None;
             loop {
+                if is_cancelled(cancel) {
+                    matched = false;
+                    break;
+                }
                 let current_gen = guard.generation;
                 if last_gen != Some(current_gen) {
                     let (snap, prev_byte, end_offset, snap_gen) =
@@ -966,7 +1022,12 @@ fn wait_for_session_condition(
                     matched = false;
                     break;
                 }
-                let wait_step = deadline.saturating_duration_since(now);
+                let rem = deadline.saturating_duration_since(now);
+                let wait_step = if cancel.is_some() {
+                    rem.min(Duration::from_millis(25))
+                } else {
+                    rem
+                };
                 let (ng, _) = wait_timeout_unpoisoned(cvar, guard, wait_step);
                 guard = ng;
             }
@@ -1066,7 +1127,16 @@ fn resolve_session_command(
                 Sequence::Pipeline(p) => {
                     if !p.negated {
                         if let PipelineInner::Command(c) = &p.inner {
-                            if c.redirect.is_none() {
+                            if c.redirect.is_some() {
+                                if let CommandInner::Simple(s) = &c.inner {
+                                    if !s.env_vars.is_empty() {
+                                        return Err(
+                                            "session command combines inline `KEY=VAL` env assignments with shell redirection (not supported by cmd.exe fallback); pass env vars without redirection (stdout/stderr are already captured by session)"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                            } else {
                                 if let CommandInner::Simple(s) = &c.inner {
                                     if s.args.is_empty() {
                                         if !s.env_vars.is_empty() {
@@ -1193,7 +1263,16 @@ impl Drop for DoctorTempFixture {
                 workspace_cache::global().invalidate_tree(&canon);
             }
         }
-        let _ = std::fs::remove_dir_all(&self.path);
+        for attempt in 0..10 {
+            match std::fs::remove_dir_all(&self.path) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) if attempt + 1 < 10 => {
+                    std::thread::sleep(Duration::from_millis(10 * (attempt + 1)));
+                }
+                Err(_) => break,
+            }
+        }
     }
 }
 
@@ -1281,21 +1360,24 @@ pub async fn run_doctor() -> String {
     let rg_cold = shell::run_batch(rg_jobs.clone(), None).await;
     let rg_warm = shell::run_batch(rg_jobs, None).await;
 
-    // 3. External native spawn latency (5 runs)
+    let temp_cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let temp_cwd_ref = Some(temp_cwd.as_str());
+
+    // 3. External native spawn latency (5 runs — run in temp_dir so child CWD handles never lock `fixture`)
     let mut ext_samples = Vec::with_capacity(5);
     for _ in 0..5 {
         let t = Instant::now();
-        let _ = shell::run_command("cmd /c exit 0", probe_cwd_ref, None).await;
+        let _ = shell::run_command("cmd /c exit 0", temp_cwd_ref, None).await;
         ext_samples.push(t.elapsed().as_secs_f64() * 1000.0);
     }
     ext_samples.sort_by(|a, b| a.total_cmp(b));
     let ext_med = ext_samples[2];
 
-    // 4. PowerShell 5.1 baseline (1 run)
+    // 4. PowerShell 5.1 baseline (1 run — run in temp_dir so powershell/conhost handles never lock `fixture`)
     let ps_t = Instant::now();
     let ps_res = shell::run_command(
         "powershell -NoProfile -NonInteractive -Command exit 0",
-        probe_cwd_ref,
+        temp_cwd_ref,
         Some(5000),
     )
     .await;
@@ -1870,7 +1952,7 @@ mod tests {
         });
 
         let spec = parse_wait_for("^ANCHORED$").unwrap();
-        let (out, _, _, matched) = wait_for_session_condition(&shared, &spec, 2000);
+        let (out, _, _, matched) = wait_for_session_condition(&shared, &spec, 2000, None, None);
         writer.join().unwrap();
         assert!(matched, "expected ^ANCHORED$ to match on its own line");
         assert!(out.contains("x".repeat(100).as_str()));
@@ -1902,5 +1984,53 @@ mod tests {
             leftover.is_empty(),
             "doctor left behind temp fixture(s): {leftover:?}"
         );
+    }
+
+    #[test]
+    fn wait_for_respects_start_cursor_and_cancel_and_rejects_env_with_redirect() {
+        let shared = Arc::new((
+            Mutex::new(SessionOutputState {
+                buf: VecDeque::new(),
+                base_offset: 0,
+                exited: false,
+                exit_code: None,
+                stdout_eof: false,
+                stderr_eof: false,
+                generation: 0,
+            }),
+            Condvar::new(),
+        ));
+        {
+            let mut st = lock_unpoisoned(&shared.0);
+            st.push_bytes(b"READY\n");
+        }
+        let cursor_after_old = lock_unpoisoned(&shared.0).end_offset();
+
+        // Pre-existing "READY" before start_cursor must NOT match, and cancel unblocks promptly.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let bg = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            cancel_bg.store(true, Ordering::Relaxed);
+        });
+        let spec = parse_wait_for("READY").unwrap();
+        let t0 = Instant::now();
+        let (_, _, _, matched) =
+            wait_for_session_condition(&shared, &spec, 5000, Some(cursor_after_old), Some(&cancel));
+        bg.join().unwrap();
+        assert!(!matched, "stale pre-cursor READY must not match");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "cancellation should exit wait_for well before 5s cap"
+        );
+
+        // Inline KEY=VAL + shell redirect returns a clear error instead of silent cmd.exe failure.
+        let env = runner_win::cached_process_env();
+        let err = match resolve_session_command("FOO=1 echo hi > out.txt", &std::env::temp_dir(), &env)
+        {
+            Err(e) => e,
+            Ok(_) => panic!("KEY=VAL with redirect must error cleanly"),
+        };
+        assert!(err.contains("KEY=VAL"), "got: {err}");
     }
 }

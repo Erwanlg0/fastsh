@@ -47,11 +47,11 @@ fn push_version_string(buf: &mut Vec<u8>, key: &str, value: &str) {
     patch_u16_len(buf, start);
 }
 
-fn build_manifest(major: u16, minor: u16, patch: u16) -> Vec<u8> {
+fn build_manifest(major: u16, minor: u16, patch: u16, manifest_arch: &str) -> Vec<u8> {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
 <assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\" xmlns:asmv3=\"urn:schemas-microsoft-com:asm.v3\">\n\
-  <assemblyIdentity version=\"{major}.{minor}.{patch}.0\" processorArchitecture=\"amd64\" name=\"fastsh\" type=\"win32\"/>\n\
+  <assemblyIdentity version=\"{major}.{minor}.{patch}.0\" processorArchitecture=\"{manifest_arch}\" name=\"fastsh\" type=\"win32\"/>\n\
   <trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\">\n\
     <security>\n\
       <requestedPrivileges>\n\
@@ -245,7 +245,13 @@ fn main() {
         .unwrap_or_else(|_| "Fast native Windows 10/11 command runner, web distiller, and MCP server".to_string());
 
     // RT_MANIFEST = 24, resource ID = 1
-    let manifest = build_manifest(major, minor, patch);
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let manifest_arch = match target_arch.as_str() {
+        "aarch64" => "arm64",
+        "x86" => "x86",
+        _ => "amd64",
+    };
+    let manifest = build_manifest(major, minor, patch, manifest_arch);
     push_res_header(&mut res, 24, 1, manifest.len() as u32);
     res.extend_from_slice(&manifest);
     pad4(&mut res);
@@ -260,4 +266,7 @@ fn main() {
     let res_path = out_dir.join("fastsh.res");
     fs::write(&res_path, res).expect("failed to write fastsh.res");
     println!("cargo:rustc-link-arg-bins={}", res_path.display());
+    // Reserve an 8 MiB stack on the Windows main thread (default is 1 MiB; committed lazily
+    // by the OS) so CLI runs match the Tokio worker stack budget.
+    println!("cargo:rustc-link-arg-bins=/STACK:8388608");
 }

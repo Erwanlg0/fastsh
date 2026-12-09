@@ -13,8 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, SetHandleInformation, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT,
-    INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    CloseHandle, GetLastError, SetHandleInformation, ERROR_INVALID_PARAMETER, GENERIC_WRITE,
+    HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -58,7 +58,18 @@ const IOCP_KEY_STDOUT: usize = 2;
 const IOCP_KEY_STDERR: usize = 3;
 const IOCP_KEY_ABORT: usize = 4;
 
-const MAX_PIPE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_PIPE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+
+/// When a bounded pipe capture truncates a valid UTF-8 stream mid-codepoint,
+/// drop the trailing incomplete 1-3 byte sequence so `decode_vec_smart` stays
+/// in UTF-8 mode instead of triggering whole-buffer legacy-fallback mojibake.
+pub(crate) fn trim_truncated_utf8_tail(buf: &mut Vec<u8>) {
+    if let Err(err) = std::str::from_utf8(buf) {
+        if err.error_len().is_none() {
+            buf.truncate(err.valid_up_to());
+        }
+    }
+}
 const MAX_WIN32_CMDLINE_UTF16: usize = 32_767;
 const MAX_CMD_EXE_CHARS: usize = 8_191;
 
@@ -511,7 +522,8 @@ fn append_cmd_batch_arg(out: &mut String, arg: &OsStr) -> Result<(), String> {
     let s = arg.to_string_lossy();
     if s.contains(['"', '\r', '\n', '\0']) {
         return Err(
-            "batch script argument contains unsupported quote, newline, or NUL".to_string(),
+            "batch (.cmd/.bat) script shim argument contains unsupported quote, newline, or NUL; invoke the underlying .exe directly or avoid embedded quotes"
+                .to_string(),
         );
     }
     let has_cmd_meta = s
@@ -1111,7 +1123,13 @@ impl PipeSink {
 
     pub(crate) fn take_bytes(&mut self) -> Vec<u8> {
         match self {
-            Self::Capped { buf, .. } => std::mem::take(buf),
+            Self::Capped { buf, truncated, .. } => {
+                let mut out = std::mem::take(buf);
+                if *truncated {
+                    trim_truncated_utf8_tail(&mut out);
+                }
+                out
+            }
             Self::Stream(_) => Vec::new(),
         }
     }
@@ -1715,10 +1733,13 @@ fn read_primary_exit_code(process: &OwnedHandle) -> i32 {
     }
 }
 
-fn is_console_host_pid(pid: u32) -> bool {
+fn is_ignored_or_exited_helper_pid(pid: u32) -> bool {
     let h_raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if h_raw.is_null() {
-        return false;
+        // When a short-lived helper (e.g. conhost.exe) finishes tearing down before its
+        // JOB_OBJECT_MSG_EXIT_PROCESS packet is popped from the IOCP, OpenProcess fails with
+        // ERROR_INVALID_PARAMETER because the PID no longer exists.
+        return unsafe { GetLastError() } == ERROR_INVALID_PARAMETER;
     }
     let proc_h = OwnedHandle(h_raw);
     let mut exit_code: u32 = 0;
@@ -1727,7 +1748,7 @@ fn is_console_host_pid(pid: u32) -> bool {
     {
         return true; // Already exited; don't count as a surviving helper.
     }
-    let mut img_buf = [0u16; 260];
+    let mut img_buf = [0u16; 1024];
     let mut img_len = img_buf.len() as u32;
     if unsafe { QueryFullProcessImageNameW(proc_h.raw(), 0, img_buf.as_mut_ptr(), &mut img_len) }
         != 0
@@ -1741,6 +1762,10 @@ fn is_console_host_pid(pid: u32) -> bool {
         if base == "conhost.exe" || base == "openconsole.exe" {
             return true;
         }
+    } else if unsafe { GetExitCodeProcess(proc_h.raw(), &mut exit_code) } == 0
+        || exit_code != STILL_ACTIVE as u32
+    {
+        return true; // Exited between the first check and image-name query.
     }
     false
 }
@@ -1748,7 +1773,7 @@ fn is_console_host_pid(pid: u32) -> bool {
 fn count_non_console_helpers(helper_pids: &HashSet<u32>) -> usize {
     helper_pids
         .iter()
-        .filter(|&&pid| !is_console_host_pid(pid))
+        .filter(|&&pid| !is_ignored_or_exited_helper_pid(pid))
         .count()
 }
 
@@ -2107,6 +2132,19 @@ mod tests {
     }
 
     #[test]
+    fn count_non_console_helpers_ignores_exited_pids_and_counts_live_non_console_pids() {
+        let mut set = HashSet::new();
+        // Invalid/exited PID (not a multiple of 4, guaranteed absent on Windows) -> OpenProcess
+        // returns ERROR_INVALID_PARAMETER and must NOT be counted as a surviving helper.
+        set.insert(u32::MAX - 1);
+        assert_eq!(count_non_console_helpers(&set), 0);
+
+        // Current test binary is a live non-console process -> must be counted.
+        set.insert(std::process::id());
+        assert_eq!(count_non_console_helpers(&set), 1);
+    }
+
+    #[test]
     fn read_pipe_to_end_caps_buffer_and_drains_excess_cleanly() {
         let (read_h, write_h) = create_pipe_pair().unwrap();
         let writer = thread::spawn(move || {
@@ -2279,6 +2317,12 @@ mod tests {
         sink.push(b"67890");
         assert!(sink.was_truncated());
         assert_eq!(sink.take_bytes(), b"12345678");
+
+        // External PipeSink also trims an incomplete trailing UTF-8 sequence when truncated.
+        let mut utf8_sink = PipeSink::capped(3);
+        utf8_sink.push("a日".as_bytes());
+        assert!(utf8_sink.was_truncated());
+        assert_eq!(utf8_sink.take_bytes(), b"a");
     }
 
     #[test]

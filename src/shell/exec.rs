@@ -3,7 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -37,8 +37,8 @@ use crate::web;
 use crate::workspace_cache;
 
 use super::fence::{
-    blocked_root_err, canonicalize_clean, check_path_within_root_access, normalize_windows_path,
-    resolve_arg_path, resolve_cwd, ExecCtx, PathAccess,
+    blocked_root_err, canonicalize_clean, check_path_within_root_access, is_reparse_or_symlink,
+    normalize_windows_path, resolve_arg_path, resolve_cwd, ExecCtx, PathAccess,
 };
 use super::fs_ops::{
     arg_strings, run_cat_sync, run_cp_sync, run_head_or_tail_sync, run_ls_sync, run_mkdir_sync,
@@ -48,11 +48,11 @@ use super::fs_ops::{
 };
 use super::preprocess::{
     collect_ast_commands, decode_hex, eval_arith_expr, is_param_subst_list, literal_simple_command,
-    param_glob_strip, parse_param_spec, preprocess_arithmetic, preprocess_command,
-    preprocess_param_expansions, rewrite_dynamic_commands, rewrite_shell_words,
-    rewrite_shell_words_into, uppercase_var_names, AstWalkInfo, FetchPipeSpec, ParamOp,
-    RewriteEntry, RewriteTable, ARITH_EXEC_INTERNAL, DYN_EXEC_INTERNAL, PARAM_EXEC_INTERNAL,
-    WORD_EXEC_INTERNAL, WORD_SETVAR_INTERNAL,
+    literal_word_text, param_glob_strip, parse_param_spec, preprocess_arithmetic,
+    preprocess_command, preprocess_param_expansions, rewrite_dynamic_commands, rewrite_shell_words,
+    rewrite_shell_words_into, uppercase_var_names, validate_shell_complexity, AstWalkInfo,
+    FetchPipeSpec, ParamOp, RewriteEntry, RewriteTable, ARITH_EXEC_INTERNAL, DYN_EXEC_INTERNAL,
+    MAX_SHELL_NEST_DEPTH, PARAM_EXEC_INTERNAL, WORD_EXEC_INTERNAL, WORD_SETVAR_INTERNAL,
 };
 use super::search::{
     run_fd_sync, run_find_sync, run_search_sync, FdCommand, FindCommand, SearchCommand,
@@ -950,7 +950,7 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     ),
     BuiltinSpec::full(
         "test",
-        Some(|c, _, _| c.root.as_ref().map(|_| Rc::new(GuardedTestCommand { ctx: c.clone() }) as Rc<dyn ShellCommand>)),
+        Some(|c, _, _| Some(Rc::new(GuardedTestCommand { ctx: c.clone() }) as Rc<dyn ShellCommand>)),
         d_test,
         DirectTier::None,
         false,
@@ -986,7 +986,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 pub(super) fn is_control_flow_builtin(name: &str, has_root: bool) -> bool {
     match lookup_builtin(name) {
         Some(spec) => {
-            if matches!(spec.name, "export" | "test") {
+            if spec.name == "export" {
                 !has_root
             } else {
                 spec.deno_factory.is_none()
@@ -1252,21 +1252,47 @@ fn bytes_to_os_string(data: Vec<u8>) -> OsString {
     }
 }
 
-fn expand_word_braces(parts: Vec<WordPart>) -> Vec<Vec<WordPart>> {
+const MAX_WORD_BRACE_EXPANSIONS: usize = 4096;
+
+fn expand_word_braces(parts: Vec<WordPart>) -> Result<Vec<Vec<WordPart>>, String> {
+    expand_word_braces_depth(parts, 0)
+}
+
+fn expand_word_braces_depth(
+    parts: Vec<WordPart>,
+    depth: usize,
+) -> Result<Vec<Vec<WordPart>>, String> {
+    if depth > MAX_SHELL_NEST_DEPTH {
+        return Err(format!(
+            "shell parse error: brace expansion nesting exceeds maximum depth ({MAX_SHELL_NEST_DEPTH})"
+        ));
+    }
     let mut results: Vec<Vec<WordPart>> = vec![Vec::new()];
     for part in parts {
         match part {
             WordPart::Brace(alternatives) => {
-                let expanded: Vec<Vec<WordPart>> = alternatives
-                    .into_iter()
-                    .flat_map(|w| expand_word_braces(w.into_parts()))
-                    .collect();
+                let mut expanded: Vec<Vec<WordPart>> = Vec::new();
+                for w in alternatives {
+                    let sub = expand_word_braces_depth(w.into_parts(), depth + 1)?;
+                    let remaining = MAX_WORD_BRACE_EXPANSIONS.saturating_sub(expanded.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    expanded.extend(sub.into_iter().take(remaining));
+                }
                 if expanded.is_empty() {
                     continue;
                 }
-                let mut next = Vec::with_capacity(results.len() * expanded.len());
-                for prefix in &results {
+                let cap = results
+                    .len()
+                    .saturating_mul(expanded.len())
+                    .min(MAX_WORD_BRACE_EXPANSIONS);
+                let mut next = Vec::with_capacity(cap);
+                'outer: for prefix in &results {
                     for alt in &expanded {
+                        if next.len() >= MAX_WORD_BRACE_EXPANSIONS {
+                            break 'outer;
+                        }
                         let mut combined = Vec::with_capacity(prefix.len() + alt.len());
                         combined.extend(prefix.iter().cloned());
                         combined.extend(alt.iter().cloned());
@@ -1282,7 +1308,7 @@ fn expand_word_braces(parts: Vec<WordPart>) -> Vec<Vec<WordPart>> {
             }
         }
     }
-    results
+    Ok(results)
 }
 
 fn split_ifs_fields(raw: &str) -> (Vec<String>, bool, bool) {
@@ -1373,6 +1399,17 @@ fn expand_unquoted_glob(
     } else {
         current_text.clone()
     };
+    let mut has_glob_seg = false;
+    let mut all_glob_segs_dot = true;
+    for seg in pattern_text.split(['/', '\\']) {
+        if seg.chars().any(|c| matches!(c, '?' | '*' | '[')) {
+            has_glob_seg = true;
+            if !seg.starts_with('.') {
+                all_glob_segs_dot = false;
+                break;
+            }
+        }
+    }
     let pattern = if is_abs {
         pattern_text
     } else {
@@ -1381,7 +1418,10 @@ fn expand_unquoted_glob(
     let opts = glob::MatchOptions {
         case_sensitive: false,
         require_literal_separator: true,
-        require_literal_leading_dot: true,
+        // `glob 0.3.4` drops all dotfiles whenever `require_literal_leading_dot` is true, even for
+        // patterns that explicitly start with `.` (like `.*` or `.g*`). Disable it only when every
+        // glob segment explicitly begins with `.`.
+        require_literal_leading_dot: !(has_glob_seg && all_glob_segs_dot),
     };
     match glob::glob_with(&pattern, opts) {
         Ok(paths) => {
@@ -1401,7 +1441,13 @@ fn expand_unquoted_glob(
                     .into_iter()
                     .map(|p| {
                         p.strip_prefix(cwd)
-                            .map(|rel| rel.to_path_buf().into_os_string())
+                            .map(|rel| {
+                                if rel.as_os_str().is_empty() {
+                                    OsString::from(".")
+                                } else {
+                                    rel.to_path_buf().into_os_string()
+                                }
+                            })
                             .unwrap_or_else(|_| p.into_os_string())
                     })
                     .collect())
@@ -1428,6 +1474,7 @@ fn execute_sub_raw<'a>(
 ) -> LocalBoxFuture<'a, Result<OsString, String>> {
     Box::pin(async move {
         let mut list = sub;
+        uppercase_var_names(&mut list);
         rewrite_shell_words_into(&mut list, table);
         rewrite_dynamic_commands(&mut list);
         let (stdout_r, stdout_w) = pipe();
@@ -1442,6 +1489,7 @@ fn execute_sub_raw<'a>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_param_word_str<'a>(
     word: &'a str,
     preserve_glob_escapes: bool,
@@ -1450,8 +1498,14 @@ fn eval_param_word_str<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    depth: usize,
 ) -> LocalBoxFuture<'a, Result<String, String>> {
     Box::pin(async move {
+        if depth > MAX_SHELL_NEST_DEPTH {
+            return Err(format!(
+                "shell parse error: parameter expansion nesting exceeds maximum depth ({MAX_SHELL_NEST_DEPTH})"
+            ));
+        }
         if word.is_empty() {
             return Ok(String::new());
         }
@@ -1463,6 +1517,7 @@ fn eval_param_word_str<'a>(
         if !has_magic && (preserve_glob_escapes || !word.contains('\\')) {
             return Ok(word.to_string());
         }
+        validate_shell_complexity(word)?;
         let p1 = preprocess_command(word);
         let p2 = preprocess_param_expansions(&p1)?;
         let p3 = preprocess_arithmetic(&p2)?;
@@ -1471,6 +1526,7 @@ fn eval_param_word_str<'a>(
         } else {
             format!("__w {p3}")
         };
+        validate_shell_complexity(&dummy)?;
         let mut parsed =
             parser::parse(&dummy).map_err(|e| format!("shell parse error: {e}"))?;
         uppercase_var_names(&mut parsed);
@@ -1500,6 +1556,7 @@ fn eval_param_word_str<'a>(
                 stdin.clone(),
                 stderr.clone(),
                 table,
+                depth + 1,
             )
             .await?;
             for item in evaluated {
@@ -1517,8 +1574,14 @@ fn eval_param_body<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    depth: usize,
 ) -> LocalBoxFuture<'a, Result<OsString, String>> {
     Box::pin(async move {
+        if depth > MAX_SHELL_NEST_DEPTH {
+            return Err(format!(
+                "shell parse error: parameter expansion nesting exceeds maximum depth ({MAX_SHELL_NEST_DEPTH})"
+            ));
+        }
         let spec = parse_param_spec(body)?;
         let raw_val = state
             .get_var(OsStr::new(spec.var))
@@ -1534,16 +1597,34 @@ fn eval_param_body<'a>(
                 if is_set(colon) {
                     raw_val.unwrap_or_default()
                 } else {
-                    eval_param_word_str(word, false, state, changes, stdin, stderr, table).await?
+                    eval_param_word_str(
+                        word,
+                        false,
+                        state,
+                        changes,
+                        stdin,
+                        stderr,
+                        table,
+                        depth + 1,
+                    )
+                    .await?
                 }
             }
             ParamOp::Assign { colon, word } => {
                 if is_set(colon) {
                     raw_val.unwrap_or_default()
                 } else {
-                    let val =
-                        eval_param_word_str(word, false, state, changes, stdin, stderr, table)
-                            .await?;
+                    let val = eval_param_word_str(
+                        word,
+                        false,
+                        state,
+                        changes,
+                        stdin,
+                        stderr,
+                        table,
+                        depth + 1,
+                    )
+                    .await?;
                     let ch = EnvChange::SetShellVar(
                         canon_var_name(spec.var),
                         OsString::from(&val),
@@ -1555,7 +1636,17 @@ fn eval_param_body<'a>(
             }
             ParamOp::Alternate { colon, word } => {
                 if is_set(colon) {
-                    eval_param_word_str(word, false, state, changes, stdin, stderr, table).await?
+                    eval_param_word_str(
+                        word,
+                        false,
+                        state,
+                        changes,
+                        stdin,
+                        stderr,
+                        table,
+                        depth + 1,
+                    )
+                    .await?
                 } else {
                     String::new()
                 }
@@ -1567,22 +1658,49 @@ fn eval_param_body<'a>(
                     let msg = if word.is_empty() {
                         "parameter null or not set".to_string()
                     } else {
-                        eval_param_word_str(word, false, state, changes, stdin, stderr, table)
-                            .await?
+                        eval_param_word_str(
+                            word,
+                            false,
+                            state,
+                            changes,
+                            stdin,
+                            stderr,
+                            table,
+                            depth + 1,
+                        )
+                        .await?
                     };
                     return Err(format!("{}: {msg}", spec.var));
                 }
             }
             ParamOp::StripPrefix { longest, pat } => {
                 let val = raw_val.unwrap_or_default();
-                let pat_val =
-                    eval_param_word_str(pat, true, state, changes, stdin, stderr, table).await?;
+                let pat_val = eval_param_word_str(
+                    pat,
+                    true,
+                    state,
+                    changes,
+                    stdin,
+                    stderr,
+                    table,
+                    depth + 1,
+                )
+                .await?;
                 param_glob_strip(&val, &pat_val, true, longest)
             }
             ParamOp::StripSuffix { longest, pat } => {
                 let val = raw_val.unwrap_or_default();
-                let pat_val =
-                    eval_param_word_str(pat, true, state, changes, stdin, stderr, table).await?;
+                let pat_val = eval_param_word_str(
+                    pat,
+                    true,
+                    state,
+                    changes,
+                    stdin,
+                    stderr,
+                    table,
+                    depth + 1,
+                )
+                .await?;
                 param_glob_strip(&val, &pat_val, false, longest)
             }
         };
@@ -1601,8 +1719,14 @@ fn eval_word_parts_inner_bash<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    depth: usize,
 ) -> LocalBoxFuture<'a, Result<Vec<OsString>, String>> {
     Box::pin(async move {
+        if depth > MAX_SHELL_NEST_DEPTH {
+            return Err(format!(
+                "shell parse error: word expansion nesting exceeds maximum depth ({MAX_SHELL_NEST_DEPTH})"
+            ));
+        }
         let mut result: Vec<OsString> = Vec::new();
         let mut current_text: Vec<EvalTextPart> = Vec::new();
         for part in parts {
@@ -1636,6 +1760,7 @@ fn eval_word_parts_inner_bash<'a>(
                             stdin.clone(),
                             stderr.clone(),
                             table,
+                            depth + 1,
                         )
                         .await?
                     } else {
@@ -1654,6 +1779,7 @@ fn eval_word_parts_inner_bash<'a>(
                         stdin.clone(),
                         stderr.clone(),
                         table,
+                        depth + 1,
                     )
                     .await?;
                     let mut combined = OsString::new();
@@ -1739,10 +1865,16 @@ fn eval_word_parts_bash<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    depth: usize,
 ) -> LocalBoxFuture<'a, Result<Vec<OsString>, String>> {
     Box::pin(async move {
+        if depth > MAX_SHELL_NEST_DEPTH {
+            return Err(format!(
+                "shell parse error: word expansion nesting exceeds maximum depth ({MAX_SHELL_NEST_DEPTH})"
+            ));
+        }
         let mut all = Vec::new();
-        for branch in expand_word_braces(parts) {
+        for branch in expand_word_braces(parts)? {
             let res = eval_word_parts_inner_bash(
                 branch,
                 false,
@@ -1753,6 +1885,7 @@ fn eval_word_parts_bash<'a>(
                 stdin.clone(),
                 stderr.clone(),
                 table,
+                depth,
             )
             .await?;
             if is_assignment {
@@ -1799,6 +1932,7 @@ impl ShellCommand for ParamCommand {
                 context.stdin,
                 context.stderr.clone(),
                 &table,
+                0,
             )
             .await
             {
@@ -1846,6 +1980,7 @@ impl ShellCommand for SetVarCommand {
                 context.stdin,
                 context.stderr.clone(),
                 &table,
+                0,
             )
             .await
             {
@@ -1898,6 +2033,7 @@ impl ShellCommand for WordExecCommand {
                     context.stdin.clone(),
                     context.stderr.clone(),
                     &table,
+                    0,
                 )
                 .await
                 {
@@ -1909,6 +2045,17 @@ impl ShellCommand for WordExecCommand {
                 }
             }
 
+            // LIFO drop order guarantees `run_stdout`/`run_stderr` file handles close
+            // BEFORE `redirect_guard` invalidates WorkspaceCache on every exit path.
+            struct RedirectCacheGuard(Vec<PathBuf>);
+            impl Drop for RedirectCacheGuard {
+                fn drop(&mut self) {
+                    for path in &self.0 {
+                        workspace_cache::global().invalidate_file_mutation(path, true);
+                    }
+                }
+            }
+            let mut redirect_guard = RedirectCacheGuard(Vec::new());
             let mut run_stdin = context.stdin.clone();
             let mut run_stdout = context.stdout.clone();
             let mut run_stderr = context.stderr.clone();
@@ -1925,6 +2072,7 @@ impl ShellCommand for WordExecCommand {
                             context.stdin.clone(),
                             context.stderr.clone(),
                             &table,
+                            0,
                         )
                         .await
                         {
@@ -1999,6 +2147,7 @@ impl ShellCommand for WordExecCommand {
                                         }
                                     }
                                     workspace_cache::global().invalidate_file_mutation(&resolved, true);
+                                    redirect_guard.0.push(resolved.clone());
                                     let is_append = *op == RedirectOpOutput::Append;
                                     match std::fs::OpenOptions::new()
                                         .write(true)
@@ -2059,6 +2208,7 @@ impl ShellCommand for WordExecCommand {
                     context.stdin.clone(),
                     context.stderr.clone(),
                     &table,
+                    0,
                 )
                 .await
                 {
@@ -2085,7 +2235,11 @@ impl ShellCommand for WordExecCommand {
             }
             if matches!(
                 cmd_str.as_str(),
-                DYN_EXEC_INTERNAL | WORD_EXEC_INTERNAL | WORD_SETVAR_INTERNAL | PARAM_EXEC_INTERNAL
+                DYN_EXEC_INTERNAL
+                    | WORD_EXEC_INTERNAL
+                    | WORD_SETVAR_INTERNAL
+                    | PARAM_EXEC_INTERNAL
+                    | FG_DONE_INTERNAL
             ) {
                 let _ = run_stderr.write_line(&format!("{cmd_str}: command not found"));
                 return ExecuteResult::Continue(127, changes, Vec::new());
@@ -2233,6 +2387,170 @@ fn build_custom_commands(
     map
 }
 
+const BG_ASYNC_GRACE_MS: u64 = 150;
+const BG_ABORT_GRACE_MS: u64 = 20;
+const FG_DONE_INTERNAL: &str = "__fastsh_fg_done";
+const FG_EXIT_INTERNAL: &str = "__fastsh_fg_exit";
+const BG_SESSION_HINT: &str = "use session(action=\"start\") for persistent servers";
+
+struct FgAsyncTracker {
+    done_notify: tokio::sync::Notify,
+    done_recorded: AtomicBool,
+    exit_code: AtomicI32,
+}
+
+impl FgAsyncTracker {
+    fn new() -> Self {
+        Self {
+            done_notify: tokio::sync::Notify::new(),
+            done_recorded: AtomicBool::new(false),
+            exit_code: AtomicI32::new(0),
+        }
+    }
+
+    fn record(&self, code: i32) {
+        self.exit_code.store(code, Ordering::SeqCst);
+        self.done_recorded.store(true, Ordering::SeqCst);
+        self.done_notify.notify_one();
+    }
+}
+
+struct FgDoneCommand {
+    tracker: Arc<FgAsyncTracker>,
+}
+
+impl ShellCommand for FgDoneCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        let prev = context
+            .state
+            .get_var(OsStr::new("?"))
+            .and_then(|v| v.to_str())
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0);
+        self.tracker.record(prev);
+        Box::pin(futures::future::ready(ExecuteResult::Continue(
+            prev,
+            Vec::new(),
+            Vec::new(),
+        )))
+    }
+}
+
+struct FgExitCommand {
+    tracker: Arc<FgAsyncTracker>,
+}
+
+impl ShellCommand for FgExitCommand {
+    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        let res = match context.args.len() {
+            0 => {
+                let code = context
+                    .state
+                    .get_var(OsStr::new("?"))
+                    .and_then(|v| v.to_str())
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .unwrap_or(0);
+                ExecuteResult::Exit(code, Vec::new())
+            }
+            1 => {
+                let raw = context.args[0].to_string_lossy();
+                match raw.parse::<i32>() {
+                    Ok(n) => ExecuteResult::Exit(n.rem_euclid(256), Vec::new()),
+                    Err(_) => {
+                        let _ = context.stderr.write_line("exit: numeric argument required.");
+                        ExecuteResult::Exit(2, Vec::new())
+                    }
+                }
+            }
+            _ => {
+                let _ = context.stderr.write_line("exit: too many arguments");
+                ExecuteResult::Exit(2, Vec::new())
+            }
+        };
+        if let ExecuteResult::Exit(code, _) = &res {
+            self.tracker.record(*code);
+        }
+        Box::pin(futures::future::ready(res))
+    }
+}
+
+fn sequential_list_has_async(list: &SequentialList) -> bool {
+    list.items
+        .iter()
+        .any(|item| item.is_async || sequence_has_async(&item.sequence))
+}
+
+fn sequence_has_async(seq: &parser::Sequence) -> bool {
+    match seq {
+        parser::Sequence::ShellVar(_) => false,
+        parser::Sequence::Pipeline(p) => pipeline_has_async(&p.inner),
+        parser::Sequence::BooleanList(b) => {
+            sequence_has_async(&b.current) || sequence_has_async(&b.next)
+        }
+    }
+}
+
+fn pipeline_has_async(inner: &parser::PipelineInner) -> bool {
+    match inner {
+        parser::PipelineInner::Command(c) => match &c.inner {
+            parser::CommandInner::Simple(_) => false,
+            parser::CommandInner::Subshell(sub) => sequential_list_has_async(sub),
+        },
+        parser::PipelineInner::PipeSequence(ps) => {
+            let cur = match &ps.current.inner {
+                parser::CommandInner::Simple(_) => false,
+                parser::CommandInner::Subshell(sub) => sequential_list_has_async(sub),
+            };
+            cur || pipeline_has_async(&ps.next)
+        }
+    }
+}
+
+fn rewrite_top_level_exit(list: &mut SequentialList) {
+    for item in &mut list.items {
+        if !item.is_async {
+            rewrite_top_level_exit_seq(&mut item.sequence);
+        }
+    }
+}
+
+fn rewrite_top_level_exit_seq(seq: &mut parser::Sequence) {
+    match seq {
+        parser::Sequence::ShellVar(_) => {}
+        parser::Sequence::BooleanList(b) => {
+            rewrite_top_level_exit_seq(&mut b.current);
+            rewrite_top_level_exit_seq(&mut b.next);
+        }
+        parser::Sequence::Pipeline(p) => {
+            if let parser::PipelineInner::Command(c) = &mut p.inner {
+                if let parser::CommandInner::Simple(simple) = &mut c.inner {
+                    if simple
+                        .args
+                        .first()
+                        .and_then(literal_word_text)
+                        .as_deref()
+                        == Some("exit")
+                    {
+                        simple.args[0] = parser::Word::new_word(FG_EXIT_INTERNAL);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn append_fg_done_sentinel(list: &mut SequentialList) {
+    let cmd = parser::Command::from(parser::SimpleCommand {
+        env_vars: Vec::new(),
+        args: vec![parser::Word::new_word(FG_DONE_INTERNAL)],
+    });
+    list.items.push(parser::SequentialListItem {
+        is_async: false,
+        ends_line: true,
+        sequence: cmd.into(),
+    });
+}
+
 // ============================================================================
 // Shell Control & Guarded Built-ins (`export`, `test`, `[`, `unset`, `fetch`, `websearch`)
 // ============================================================================
@@ -2284,7 +2602,13 @@ fn eval_test_unary(op: &str, arg: &str, cwd: &Path, ctx: &ExecCtx) -> Result<boo
     match op {
         "-n" => Ok(!arg.is_empty()),
         "-z" => Ok(arg.is_empty()),
-        "-e" | "-f" | "-d" | "-s" => {
+        "-L" | "-h" => {
+            // Use `Unlink` so `--root` checks the link's parent without dereferencing the final link.
+            let resolved = ctx.resolve_path(cwd, arg, PathAccess::Unlink)?;
+            let meta = std::fs::symlink_metadata(&resolved).ok();
+            Ok(meta.is_some_and(|m| is_reparse_or_symlink(&m)))
+        }
+        "-e" | "-f" | "-d" | "-s" | "-r" | "-w" | "-x" => {
             let resolved = ctx.resolve_path(cwd, arg, PathAccess::Read)?;
             let meta = std::fs::metadata(&resolved).ok();
             Ok(match op {
@@ -2292,6 +2616,22 @@ fn eval_test_unary(op: &str, arg: &str, cwd: &Path, ctx: &ExecCtx) -> Result<boo
                 "-f" => meta.is_some_and(|m| m.is_file()),
                 "-d" => meta.is_some_and(|m| m.is_dir()),
                 "-s" => meta.is_some_and(|m| m.len() > 0),
+                "-r" => meta.is_some(),
+                "-w" => meta.is_some_and(|m| m.is_dir() || !m.permissions().readonly()),
+                "-x" => meta.is_some_and(|m| {
+                    if m.is_dir() {
+                        return true;
+                    }
+                    resolved
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| {
+                            matches!(
+                                e.to_ascii_lowercase().as_str(),
+                                "exe" | "cmd" | "bat" | "com" | "ps1" | "sh"
+                            )
+                        })
+                }),
                 _ => unreachable!(),
             })
         }
@@ -2301,7 +2641,7 @@ fn eval_test_unary(op: &str, arg: &str, cwd: &Path, ctx: &ExecCtx) -> Result<boo
 
 fn eval_test_binary(lhs: &str, op: &str, rhs: &str) -> Result<bool, String> {
     match op {
-        "=" => Ok(lhs == rhs),
+        "=" | "==" => Ok(lhs == rhs),
         "!=" => Ok(lhs != rhs),
         "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
             let l: i64 = lhs
@@ -2422,7 +2762,10 @@ impl ShellCommand for DynExecCommand {
             let _ = context.stderr.write_line("command name was empty");
             return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)));
         }
-        if cmd_str == DYN_EXEC_INTERNAL {
+        if matches!(
+            cmd_str.as_str(),
+            DYN_EXEC_INTERNAL | FG_DONE_INTERNAL | FG_EXIT_INTERNAL
+        ) {
             let _ = context.stderr.write_line(&format!("{cmd_str}: command not found"));
             return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(127)));
         }
@@ -3220,6 +3563,7 @@ fn quick_error_output(start: Instant, msg: &str, exit_code: i32) -> RunOutput {
     let elapsed = start.elapsed();
     RunOutput {
         stdout: String::new(),
+        raw_stdout_bytes: None,
         stderr: if msg.ends_with('\n') {
             msg.to_string()
         } else {
@@ -3286,6 +3630,7 @@ fn direct_run_output(
     let elapsed = start.elapsed();
     RunOutput {
         stdout,
+        raw_stdout_bytes: stats.raw_stdout_bytes.lock().ok().and_then(|mut g| g.take()),
         stderr,
         exit_code,
         elapsed_ms: elapsed.as_millis(),
@@ -3345,6 +3690,7 @@ async fn try_direct_external(
     simple: &(String, Vec<String>),
     cwd: &Path,
     root: Option<&Path>,
+    ephemeral: bool,
     start: Instant,
     timeout_ms: Option<u64>,
     cancel: Option<&CancelHandle>,
@@ -3440,7 +3786,15 @@ async fn try_direct_external(
                     stats_for_ext.timed_out.store(true, Ordering::Relaxed);
                 }
                 let pref = crate::encoding::fallback_preference_from_env_map(None);
-                let dec_out = crate::encoding::decode_vec_smart(ext.stdout, pref, true);
+                let (dec_out, raw_bin) = crate::encoding::decode_vec_smart_preserving_binary(
+                    ext.stdout,
+                    pref,
+                    true,
+                    ephemeral,
+                );
+                if let Ok(mut g) = stats_for_ext.raw_stdout_bytes.lock() {
+                    *g = raw_bin;
+                }
                 let dec_err = crate::encoding::decode_vec_smart(ext.stderr, pref, true);
                 let lost = dec_out.invalid_sequences + dec_err.invalid_sequences;
                 if lost > 0 {
@@ -3670,6 +4024,8 @@ async fn try_direct_builtin(
         if let Some(exe) = resolve_safe_external_fallback(&lower, cwd, &proc_env, &ctx) {
             let reason = stderr.lines().next().unwrap_or("unsupported flag").trim().to_string();
             let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+            let readonly_ext = is_readonly_external(&lower, &os_args);
+            let invalidate_root = ctx.root.as_deref().unwrap_or(cwd).to_path_buf();
             let cwd_owned = cwd.to_path_buf();
             let ctx_ext = ctx.clone();
             let lower_owned = lower.clone();
@@ -3688,6 +4044,9 @@ async fn try_direct_builtin(
             })
             .await
             .map_err(|e| anyhow::anyhow!("direct external fallback failed: {e}"))?;
+            if !readonly_ext {
+                workspace_cache::global().invalidate_tree(&invalidate_root);
+            }
             stats.used_builtin.store(false, Ordering::Relaxed);
             used_external = true;
             match ext_res {
@@ -3799,7 +4158,16 @@ async fn run_command_with_root_env_and_files_cancel_opts(
             let candidate = super::fence::resolve_arg_path(r, raw);
             match check_path_within_root_access(r, &candidate, PathAccess::Read) {
                 Ok(ok_path) => ok_path,
-                Err(msg) => return Ok(quick_error_output(start, &msg, 1)),
+                Err(_) => {
+                    return Ok(quick_error_output(
+                        start,
+                        &format!(
+                            "[blocked by --root: cwd '{raw}' escapes allowed root '{}']",
+                            r.display()
+                        ),
+                        1,
+                    ));
+                }
             }
         }
         (None, _) => resolve_cwd(cwd)?,
@@ -3812,6 +4180,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         ));
     }
 
+    validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
     let normalized_cmd = preprocess_command(cmd);
     let param_cmd =
         preprocess_param_expansions(&normalized_cmd).map_err(anyhow::Error::msg)?;
@@ -3852,6 +4221,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                 &simple,
                 &resolved_cwd,
                 root_owned.as_deref(),
+                ephemeral_direct,
                 start,
                 timeout_ms,
                 cancel.as_ref(),
@@ -3863,8 +4233,15 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         }
     }
     uppercase_var_names(&mut list);
+    let has_async = sequential_list_has_async(&list);
+    if has_async {
+        rewrite_top_level_exit(&mut list);
+    }
     let rewrite_table = rewrite_shell_words(&mut list);
     rewrite_dynamic_commands(&mut list);
+    if has_async {
+        append_fg_done_sentinel(&mut list);
+    }
 
     let stats = Arc::new(ExecStats::default());
     if ast_info.has_builtin {
@@ -3925,7 +4302,26 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         tokio::task::spawn_blocking(move || -> anyhow::Result<(i32, Vec<u8>, Vec<u8>)> {
             let local = tokio::task::LocalSet::new();
             handle.block_on(local.run_until(async move {
-                let custom_commands = build_custom_commands(&ctx, &ast_info, deadline, &rewrite_table);
+                let mut custom_commands =
+                    build_custom_commands(&ctx, &ast_info, deadline, &rewrite_table);
+                let fg_tracker = if has_async {
+                    let tracker = Arc::new(FgAsyncTracker::new());
+                    custom_commands.insert(
+                        FG_DONE_INTERNAL.to_string(),
+                        Rc::new(FgDoneCommand {
+                            tracker: tracker.clone(),
+                        }),
+                    );
+                    custom_commands.insert(
+                        FG_EXIT_INTERNAL.to_string(),
+                        Rc::new(FgExitCommand {
+                            tracker: tracker.clone(),
+                        }),
+                    );
+                    Some(tracker)
+                } else {
+                    None
+                };
                 let kill_signal = KillSignal::default();
                 let state = ShellState::new(
                     env_vars,
@@ -3945,15 +4341,38 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                 let (stdout_r, stdout_w) = pipe();
                 let (stderr_r, stderr_w) = pipe();
 
-                let stdout_handle = tokio::task::spawn_blocking(move || {
-                    let mut buf = Vec::new();
-                    let _ = stdout_r.pipe_to(&mut buf);
-                    buf
-                });
-                let stderr_handle = tokio::task::spawn_blocking(move || {
-                    let mut buf = Vec::new();
-                    let _ = stderr_r.pipe_to(&mut buf);
-                    buf
+                let stdout_handle =
+                    pipe_to_capped_vec_handle(stdout_r, runner_win::MAX_PIPE_CAPTURE_BYTES);
+                let stderr_handle =
+                    pipe_to_capped_vec_handle(stderr_r, runner_win::MAX_PIPE_CAPTURE_BYTES);
+
+                let user_timed_out = Arc::new(AtomicBool::new(false));
+                let user_cancelled = Arc::new(AtomicBool::new(false));
+                let bg_reaped = Arc::new(AtomicBool::new(false));
+                let bg_grace_task = fg_tracker.as_ref().map(|tracker| {
+                    let tracker = tracker.clone();
+                    let stats_bg = stats_for_thread.clone();
+                    let kill_bg = kill_signal.clone();
+                    let ev_bg = abort_event.clone();
+                    let uto = user_timed_out.clone();
+                    let uc = user_cancelled.clone();
+                    let reaped = bg_reaped.clone();
+                    tokio::task::spawn_local(async move {
+                        let grace_ms = tokio::select! {
+                            _ = tracker.done_notify.notified() => BG_ASYNC_GRACE_MS,
+                            _ = kill_bg.wait_aborted() => BG_ABORT_GRACE_MS,
+                        };
+                        tokio::time::sleep(Duration::from_millis(grace_ms)).await;
+                        if uto.load(Ordering::SeqCst) || uc.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        reaped.store(true, Ordering::SeqCst);
+                        stats_bg.abort_flag.store(true, Ordering::Relaxed);
+                        if let Some(ref ev) = ev_bg {
+                            runner_win::signal_event(ev);
+                        }
+                        kill_bg.send(SignalKind::SIGKILL);
+                    })
                 });
 
                 let exec_fut = execute_with_pipes(list, state, stdin, stdout_w, stderr_w);
@@ -3962,8 +4381,10 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                     let stats_c = stats_for_thread.clone();
                     let kill_c = kill_signal.clone();
                     let ev_c = abort_event.clone();
+                    let uc = user_cancelled.clone();
                     tokio::task::spawn_local(async move {
                         c.cancelled().await;
+                        uc.store(true, Ordering::SeqCst);
                         stats_c.abort_flag.store(true, Ordering::Relaxed);
                         if let Some(ref ev) = ev_c {
                             runner_win::signal_event(ev);
@@ -3972,12 +4393,14 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                     })
                 });
 
-                let exit_code = if let Some(ms) = timeout_ms {
+                let raw_exit_code = if let Some(ms) = timeout_ms {
                     let stats_timer = stats_for_thread.clone();
                     let kill_timer = kill_signal.clone();
                     let ev_timer = abort_event.clone();
+                    let uto = user_timed_out.clone();
                     let timer_handle = tokio::task::spawn_local(async move {
                         tokio::time::sleep(Duration::from_millis(ms)).await;
+                        uto.store(true, Ordering::SeqCst);
                         stats_timer.timed_out.store(true, Ordering::Relaxed);
                         stats_timer.abort_flag.store(true, Ordering::Relaxed);
                         if let Some(ref ev) = ev_timer {
@@ -3991,16 +4414,9 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                     )
                     .await
                     {
-                        Ok(code) => {
-                            if stats_for_thread.timed_out.load(Ordering::Relaxed)
-                                || stats_for_thread.abort_flag.load(Ordering::Relaxed)
-                            {
-                                124
-                            } else {
-                                code
-                            }
-                        }
+                        Ok(code) => code,
                         Err(_) => {
+                            user_timed_out.store(true, Ordering::SeqCst);
                             stats_for_thread.timed_out.store(true, Ordering::Relaxed);
                             stats_for_thread.abort_flag.store(true, Ordering::Relaxed);
                             if let Some(ref ev) = abort_event {
@@ -4015,14 +4431,9 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                 } else if let Some(ref c) = cancel {
                     tokio::pin!(exec_fut);
                     tokio::select! {
-                        code = &mut exec_fut => {
-                            if stats_for_thread.abort_flag.load(Ordering::Relaxed) {
-                                124
-                            } else {
-                                code
-                            }
-                        }
+                        code = &mut exec_fut => code,
                         _ = c.cancelled() => {
+                            user_cancelled.store(true, Ordering::SeqCst);
                             stats_for_thread.abort_flag.store(true, Ordering::Relaxed);
                             if let Some(ref ev) = abort_event {
                                 runner_win::signal_event(ev);
@@ -4036,12 +4447,49 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                 } else {
                     exec_fut.await
                 };
+                if let Some(bt) = bg_grace_task {
+                    bt.abort();
+                }
                 if let Some(ct) = cancel_task {
                     ct.abort();
                 }
 
-                let aborted = stats_for_thread.timed_out.load(Ordering::Relaxed)
-                    || stats_for_thread.abort_flag.load(Ordering::Relaxed);
+                let is_user_timeout = user_timed_out.load(Ordering::SeqCst);
+                let is_user_cancel = user_cancelled.load(Ordering::SeqCst);
+                let reaped_async =
+                    bg_reaped.load(Ordering::SeqCst) && !is_user_timeout && !is_user_cancel;
+                let exit_code = if reaped_async {
+                    stats_for_thread.timed_out.store(false, Ordering::Relaxed);
+                    stats_for_thread.abort_flag.store(false, Ordering::Relaxed);
+                    if stats_for_thread.reaped_helpers.load(Ordering::Relaxed) == 0 {
+                        stats_for_thread.reaped_helpers.store(1, Ordering::Relaxed);
+                    }
+                    if let Ok(mut h) = stats_for_thread.hint.lock() {
+                        if h.is_none() {
+                            *h = Some(BG_SESSION_HINT.to_string());
+                        }
+                    }
+                    match fg_tracker.as_ref() {
+                        Some(t) if t.done_recorded.load(Ordering::SeqCst) => {
+                            t.exit_code.load(Ordering::SeqCst)
+                        }
+                        _ => raw_exit_code,
+                    }
+                } else if is_user_timeout
+                    || is_user_cancel
+                    || stats_for_thread.timed_out.load(Ordering::Relaxed)
+                    || stats_for_thread.abort_flag.load(Ordering::Relaxed)
+                {
+                    124
+                } else {
+                    raw_exit_code
+                };
+
+                let aborted = !reaped_async
+                    && (is_user_timeout
+                        || is_user_cancel
+                        || stats_for_thread.timed_out.load(Ordering::Relaxed)
+                        || stats_for_thread.abort_flag.load(Ordering::Relaxed));
                 let (stdout, stderr) = if aborted {
                     let mut stdout_handle = stdout_handle;
                     let mut stderr_handle = stderr_handle;
@@ -4082,7 +4530,12 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         .await??;
 
     let final_pref = ctx_for_decode.fallback_preference();
-    let dec_out = crate::encoding::decode_vec_smart(stdout_bytes, final_pref, true);
+    let (dec_out, raw_stdout_bytes) = crate::encoding::decode_vec_smart_preserving_binary(
+        stdout_bytes,
+        final_pref,
+        true,
+        ephemeral_direct,
+    );
     let dec_err = crate::encoding::decode_vec_smart(stderr_bytes, final_pref, true);
     ctx_for_decode
         .record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
@@ -4114,6 +4567,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     let source_ref = stats.source_ref.lock().ok().and_then(|g| g.clone());
     Ok(RunOutput {
         stdout,
+        raw_stdout_bytes,
         stderr,
         exit_code,
         elapsed_ms,
@@ -4144,6 +4598,63 @@ fn sync_live_env_var(env_vars: &mut HashMap<OsString, OsString>, name: &str) {
     }
 }
 
+/// Bounded capture writer mirroring `runner_win::PipeSink::capped`: retains the
+/// first `cap` bytes and silently discards the rest, always reporting full
+/// consumption so `pipe_to` keeps draining the OS pipe to EOF (no writer
+/// deadlock, no spurious `BrokenPipe`).
+struct CappedWriter {
+    buf: Vec<u8>,
+    cap: usize,
+    truncated: bool,
+}
+
+impl CappedWriter {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            cap,
+            truncated: false,
+        }
+    }
+
+    fn into_vec(mut self) -> Vec<u8> {
+        if self.truncated {
+            runner_win::trim_truncated_utf8_tail(&mut self.buf);
+        }
+        self.buf
+    }
+}
+
+impl std::io::Write for CappedWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let take = if self.buf.len() < self.cap {
+            data.len().min(self.cap - self.buf.len())
+        } else {
+            0
+        };
+        if take < data.len() {
+            self.truncated = true;
+        }
+        self.buf.extend_from_slice(&data[..take]);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn pipe_to_capped_vec_handle(
+    reader: ShellPipeReader,
+    cap: usize,
+) -> tokio::task::JoinHandle<Vec<u8>> {
+    tokio::task::spawn_blocking(move || {
+        let mut writer = CappedWriter::new(cap);
+        let _ = reader.pipe_to(&mut writer);
+        writer.into_vec()
+    })
+}
+
 fn run_with_captured_pipes<F>(
     ctx: &ExecCtx,
     stdin_opt: Option<ShellPipeReader>,
@@ -4168,14 +4679,14 @@ where
 
     std::thread::scope(|s| {
         let t_out = s.spawn(move || {
-            let mut v = Vec::new();
-            let _ = out_r.pipe_to(&mut v);
-            v
+            let mut writer = CappedWriter::new(runner_win::MAX_PIPE_CAPTURE_BYTES);
+            let _ = out_r.pipe_to(&mut writer);
+            writer.into_vec()
         });
         let t_err = s.spawn(move || {
-            let mut v = Vec::new();
-            let _ = err_r.pipe_to(&mut v);
-            v
+            let mut writer = CappedWriter::new(runner_win::MAX_PIPE_CAPTURE_BYTES);
+            let _ = err_r.pipe_to(&mut writer);
+            writer.into_vec()
         });
         let code = f(stdin, &mut out_w, &mut err_w);
         drop(out_w);
@@ -4183,7 +4694,15 @@ where
         let out_bytes = t_out.join().unwrap_or_default();
         let err_bytes = t_err.join().unwrap_or_default();
         let pref = ctx.fallback_preference();
-        let dec_out = crate::encoding::decode_vec_smart(out_bytes, pref, true);
+        let (dec_out, raw_bin) = crate::encoding::decode_vec_smart_preserving_binary(
+            out_bytes,
+            pref,
+            true,
+            ctx.stats.ephemeral,
+        );
+        if let Ok(mut g) = ctx.stats.raw_stdout_bytes.lock() {
+            *g = raw_bin;
+        }
         let dec_err = crate::encoding::decode_vec_smart(err_bytes, pref, true);
         ctx.record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
         (code, dec_out.text, dec_err.text)
@@ -4256,5 +4775,63 @@ pub(crate) fn dispatch_subcommand(
             (ext.exit_code, dec_out.text, dec_err.text, true)
         }
         Err(msg) => (1, String::new(), format!("{msg}\n"), true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    fn capped_bytes(cap: usize, chunks: &[&[u8]]) -> (Vec<u8>, Vec<usize>) {
+        let mut writer = CappedWriter::new(cap);
+        let mut written = Vec::new();
+        for chunk in chunks {
+            written.push(writer.write(chunk).unwrap());
+        }
+        (writer.into_vec(), written)
+    }
+
+    #[test]
+    fn capped_writer_exact_cap_and_bytes_intact() {
+        let (bytes, written) = capped_bytes(8, &[b"1234", b"5678"]);
+        assert_eq!(bytes.as_slice(), b"12345678");
+        assert_eq!(written, [4, 4]);
+
+        let (bytes, _) = capped_bytes(16, &["héllo".as_bytes()]);
+        assert_eq!(bytes.as_slice(), "héllo".as_bytes());
+    }
+
+    #[test]
+    fn capped_writer_discards_excess_but_always_reports_full_consumption() {
+        let (bytes, written) = capped_bytes(8, &[b"1234567890ab", b"cd", b"ef"]);
+        assert_eq!(bytes.as_slice(), b"12345678");
+        assert_eq!(written, [12, 2, 2]);
+
+        let (bytes, written) = capped_bytes(0, &[b"abc"]);
+        assert!(bytes.is_empty());
+        assert_eq!(written, [3]);
+    }
+
+    #[test]
+    fn capped_writer_trims_incomplete_utf8_tail_only_when_truncated() {
+        let (bytes, _) = capped_bytes(3, &["a日".as_bytes()]);
+        assert_eq!(bytes.as_slice(), b"a");
+        let decoded = crate::encoding::decode_vec_smart(
+            bytes,
+            crate::encoding::FallbackPreference::Explicit(encoding_rs::SHIFT_JIS),
+            true,
+        );
+        assert_eq!(decoded.text, "a");
+        assert_eq!(decoded.invalid_sequences, 0);
+
+        let (bytes, _) = capped_bytes(16, &[&[b'a', 0xE6, 0x97]]);
+        assert_eq!(bytes.as_slice(), [b'a', 0xE6, 0x97].as_slice());
+
+        let (bytes, _) = capped_bytes(2, &[&[0x8A, 0x6D, 0xFF]]);
+        assert_eq!(bytes.as_slice(), [0x8A, 0x6D].as_slice());
+
+        let (bytes, _) = capped_bytes(16, &[&[0xFF, b'a']]);
+        assert_eq!(bytes.as_slice(), [0xFF, b'a'].as_slice());
     }
 }

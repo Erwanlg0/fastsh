@@ -14,6 +14,8 @@ param(
 
     [string]$CheckTag = '',
 
+    [string]$ExpectedArch = '',
+
     [int]$TimeoutMs = 15000
 )
 
@@ -166,6 +168,7 @@ function Inspect-PeBinary {
     }
 
     $coffOffset = $peOffset + 4
+    $machine = [System.BitConverter]::ToUInt16($bytes, $coffOffset)
     $numSections = [int][System.BitConverter]::ToUInt16($bytes, $coffOffset + 2)
     $optSize = [int][System.BitConverter]::ToUInt16($bytes, $coffOffset + 16)
     $optOffset = $coffOffset + 20
@@ -231,9 +234,10 @@ function Inspect-PeBinary {
     $groupIconBytes = Get-PeResourceBytesById -Bytes $bytes -Sections $sections -RsrcBaseOffset $rsrcOff -TypeId 14 -NameId 1
 
     return [PSCustomObject]@{
-        Imports       = @($imports.ToArray())
-        ManifestBytes = $manifestBytes
-        VersionBytes  = $versionBytes
+        Machine        = $machine
+        Imports        = @($imports.ToArray())
+        ManifestBytes  = $manifestBytes
+        VersionBytes   = $versionBytes
         GroupIconBytes = $groupIconBytes
     }
 }
@@ -346,8 +350,27 @@ if ($targetVersion) {
 }
 Write-Host "[OK] --version: $verOut"
 
-# 3. Verify PE +crt-static imports, RT_MANIFEST (longPathAware), and RT_VERSION
+# 3. Verify PE architecture, +crt-static imports, RT_MANIFEST (longPathAware), and RT_VERSION
 $pe = Inspect-PeBinary -BinaryPath $resolvedExe
+$peArch = switch ($pe.Machine) {
+    0x8664 { 'amd64' }
+    0xAA64 { 'arm64' }
+    default { throw ("Unexpected PE COFF Machine 0x{0:X4} (expected 0x8664 amd64 or 0xAA64 arm64)" -f $pe.Machine) }
+}
+if ($ExpectedArch) {
+    $normExpected = switch ($ExpectedArch.Trim().ToLowerInvariant()) {
+        'x86_64' { 'amd64' }
+        'amd64'  { 'amd64' }
+        'aarch64' { 'arm64' }
+        'arm64'  { 'arm64' }
+        default  { throw "Unsupported -ExpectedArch '$ExpectedArch' (expected amd64/x86_64 or arm64/aarch64)" }
+    }
+    if ($peArch -ne $normExpected) {
+        throw "PE architecture mismatch: binary is '$peArch' (Machine 0x$($pe.Machine.ToString('X4'))), expected '$normExpected'"
+    }
+}
+Write-Host "[OK] PE32+ architecture verified ($peArch, Machine=0x$($pe.Machine.ToString('X4')))"
+
 if ($pe.Imports.Count -eq 0) {
     throw "PE import parser returned 0 DLLs (invalid PE or parser failure)"
 }
@@ -373,7 +396,10 @@ if ($manifestXml -notmatch '<longPathAware>\s*true\s*</longPathAware>') {
 if ($manifestXml -notmatch 'requestedExecutionLevel[^>]*level\s*=\s*"asInvoker"') {
     throw "Embedded RT_MANIFEST missing asInvoker requestedExecutionLevel"
 }
-Write-Host "[OK] Embedded RT_MANIFEST verified (longPathAware=true, asInvoker)"
+if ($manifestXml -notmatch ('processorArchitecture\s*=\s*"' + [regex]::Escape($peArch) + '"')) {
+    throw "Embedded RT_MANIFEST processorArchitecture does not match PE architecture '$peArch'"
+}
+Write-Host "[OK] Embedded RT_MANIFEST verified (arch=$peArch, longPathAware=true, asInvoker)"
 
 if ($null -eq $pe.VersionBytes -or $pe.VersionBytes.Length -lt 52) {
     throw "Embedded RT_VERSION (16/1) missing or truncated in PE resources"

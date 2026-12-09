@@ -735,7 +735,20 @@ impl<'a> BudgetFrame<'a> {
             || ((out.contains("```") || out.contains("~~~"))
                 && scan_unclosed_fence(&out).is_some())
         {
-            fit_utf8_fence_safe(&out, max_bytes, CutMode::Head)
+            let safe_body = fit_utf8_fence_safe(&fitted_body, body_budget, CutMode::Head);
+            let mut rebuilt =
+                String::with_capacity(self.header.len() + safe_body.len() + self.footer.len());
+            rebuilt.push_str(self.header);
+            rebuilt.push_str(&safe_body);
+            rebuilt.push_str(self.footer);
+            if rebuilt.len() <= max_bytes
+                && (!(rebuilt.contains("```") || rebuilt.contains("~~~"))
+                    || scan_unclosed_fence(&rebuilt).is_none())
+            {
+                rebuilt
+            } else {
+                fit_utf8_fence_safe(&rebuilt, max_bytes, CutMode::Head)
+            }
         } else {
             out
         }
@@ -1677,6 +1690,7 @@ mod tests {
     fn mk_run(stdout: &str) -> RunOutput {
         RunOutput {
             stdout: stdout.to_string(),
+            raw_stdout_bytes: None,
             stderr: String::new(),
             exit_code: 0,
             elapsed_ms: 5,

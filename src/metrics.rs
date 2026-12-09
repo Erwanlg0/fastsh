@@ -2429,6 +2429,7 @@ mod tests {
     fn mk_run_out(stdout: &str, used_ext: bool, exit_code: i32, web_raw: usize, cached: usize) -> RunOutput {
         RunOutput {
             stdout: stdout.to_string(),
+            raw_stdout_bytes: None,
             stderr: String::new(),
             exit_code,
             elapsed_ms: 8,
