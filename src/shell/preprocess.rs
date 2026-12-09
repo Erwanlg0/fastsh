@@ -1004,6 +1004,11 @@ fn tokenize_arith(expr: &str, allow_subst_placeholders: bool) -> Result<Vec<Arit
                 i = k + 1;
                 continue;
             }
+            if bytes.get(i + 1) == Some(&b'?') {
+                toks.push(ArithTok::SubstPlaceholder);
+                i += 2;
+                continue;
+            }
             if bytes.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') {
                 let mut k = i + 2;
                 while k < bytes.len() && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
@@ -2348,12 +2353,6 @@ fn collect_sequence_inner(
                 );
             }
             if ev.name.bytes().any(|b| b.is_ascii_lowercase()) {
-                if info.subst_depth > 0 {
-                    return Err(format!(
-                        "lowercase assignment `{}=` inside $(...) is not supported: use an UPPERCASE name",
-                        ev.name
-                    ));
-                }
                 let upper = ev.name.to_ascii_uppercase();
                 if upper == "PWD"
                     || std::env::var_os(&ev.name).is_some()
@@ -2654,6 +2653,36 @@ fn uppercase_pipeline(inner: &mut PipelineInner) {
     }
 }
 
+fn list_has_lowercase_shell_var(list: &SequentialList) -> bool {
+    list.items.iter().any(|item| seq_has_lowercase_shell_var(&item.sequence))
+}
+
+fn seq_has_lowercase_shell_var(seq: &Sequence) -> bool {
+    match seq {
+        Sequence::ShellVar(ev) => ev.name.bytes().any(|b| b.is_ascii_lowercase()),
+        Sequence::Pipeline(p) => pipeline_has_lowercase_shell_var(&p.inner),
+        Sequence::BooleanList(b) => {
+            seq_has_lowercase_shell_var(&b.current) || seq_has_lowercase_shell_var(&b.next)
+        }
+    }
+}
+
+fn pipeline_has_lowercase_shell_var(inner: &PipelineInner) -> bool {
+    match inner {
+        PipelineInner::Command(c) => match &c.inner {
+            CommandInner::Subshell(sub) => list_has_lowercase_shell_var(sub),
+            CommandInner::Simple(_) => false,
+        },
+        PipelineInner::PipeSequence(ps) => {
+            let cur = match &ps.current.inner {
+                CommandInner::Subshell(sub) => list_has_lowercase_shell_var(sub),
+                CommandInner::Simple(_) => false,
+            };
+            cur || pipeline_has_lowercase_shell_var(&ps.next)
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum RewriteEntry {
     SetVar(parser::EnvVar),
@@ -2730,7 +2759,7 @@ fn parts_contain_expansion(parts: &[WordPart]) -> bool {
 
 fn parts_have_nested_bash_rewrite(parts: &[WordPart]) -> bool {
     parts.iter().any(|p| match p {
-        WordPart::Command(sub) => list_needs_bash_rewrite(sub),
+        WordPart::Command(sub) => list_needs_bash_rewrite(sub) || list_has_lowercase_shell_var(sub),
         WordPart::Quoted(inner) => parts_have_nested_bash_rewrite(inner),
         WordPart::Brace(words) => words
             .iter()
@@ -2742,7 +2771,11 @@ fn parts_have_nested_bash_rewrite(parts: &[WordPart]) -> bool {
 fn word_needs_bash_eval(w: &parser::Word) -> bool {
     w.parts().iter().any(|p| match p {
         WordPart::Quoted(inner) => parts_contain_expansion(inner),
-        WordPart::Command(sub) => is_param_subst_list(sub).is_some() || list_needs_bash_rewrite(sub),
+        WordPart::Command(sub) => {
+            is_param_subst_list(sub).is_some()
+                || list_needs_bash_rewrite(sub)
+                || list_has_lowercase_shell_var(sub)
+        }
         WordPart::Brace(words) => words.iter().any(word_needs_bash_eval),
         _ => false,
     }) || parts_have_nested_bash_rewrite(w.parts())
