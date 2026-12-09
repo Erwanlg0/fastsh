@@ -1,6 +1,6 @@
 mod batch;
 mod exec;
-mod fence;
+pub(crate) mod fence;
 mod fs_ops;
 mod preprocess;
 pub(crate) mod search;

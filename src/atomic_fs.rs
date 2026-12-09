@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -49,6 +49,7 @@ impl SafeAtomicFile {
                 format!("target '{}' is a directory", dst.display()),
             ));
         }
+        validate_safe_path_components(dst)?;
 
         let resolved_dst = match root {
             Some(r) => {
@@ -142,10 +143,25 @@ impl SafeAtomicFile {
     /// Flushes buffered data, closes the file handle, atomically renames temp -> dst
     /// with transient Windows sharing/AV lock backoff, and optionally invalidates
     /// `workspace_cache::global()`. Returns the resolved destination path.
-    pub(crate) fn commit(mut self) -> io::Result<PathBuf> {
+    pub(crate) fn commit(self) -> io::Result<PathBuf> {
+        self.commit_inner(false)
+    }
+
+    /// Durable variant of `commit`: calls `File::sync_all()` (`FlushFileBuffers` on
+    /// Windows) after flushing the `BufWriter` and before closing/renaming.
+    pub(crate) fn commit_durable(self) -> io::Result<PathBuf> {
+        self.commit_inner(true)
+    }
+
+    fn commit_inner(mut self, durable: bool) -> io::Result<PathBuf> {
         if let Some(mut writer) = self.writer.take() {
             writer.flush()?;
-            drop(writer);
+            if durable {
+                let file = writer.into_inner().map_err(|e| e.into_error())?;
+                file.sync_all()?;
+            } else {
+                drop(writer);
+            }
         }
         rename_with_backoff(&self.tmp_path, &self.dst_path)?;
         self.committed = true;
@@ -187,6 +203,71 @@ pub(crate) fn write_atomic_safe(
     let mut file = SafeAtomicFile::create(dst, root, invalidate_cache)?;
     file.write_all(bytes)?;
     file.commit()
+}
+
+/// Durable full-buffer atomic write helper built on `SafeAtomicFile::create` + `write_all` + `commit_durable`.
+pub(crate) fn write_atomic_durable(
+    dst: &Path,
+    bytes: &[u8],
+    root: Option<&Path>,
+    invalidate_cache: bool,
+) -> io::Result<PathBuf> {
+    let mut file = SafeAtomicFile::create(dst, root, invalidate_cache)?;
+    file.write_all(bytes)?;
+    file.commit_durable()
+}
+
+fn validate_safe_path_components(path: &Path) -> io::Result<()> {
+    for comp in path.components() {
+        if let Component::Normal(seg) = comp {
+            let s = seg.to_string_lossy();
+            if s.contains(':') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("NTFS alternate data stream not allowed in '{}'", path.display()),
+                ));
+            }
+            let stem = s.split('.').next().unwrap_or("").trim_end_matches(' ');
+            if is_windows_reserved_device_name(stem) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Windows reserved device name not allowed in '{}'",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 pub(crate) fn is_raw_dir_target(raw: &str) -> bool {
@@ -231,12 +312,35 @@ fn is_transient_win_lock(err: &io::Error) -> bool {
     matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
+#[cfg(windows)]
+fn is_readonly_file(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_READONLY: u32 = 0x0001;
+    fs::symlink_metadata(path)
+        .is_ok_and(|m| (m.file_attributes() & FILE_ATTRIBUTE_READONLY) != 0)
+}
+
 fn rename_with_backoff(tmp_path: &Path, dst_path: &Path) -> io::Result<()> {
     let mut attempt = 0usize;
     loop {
+        if let Ok(meta) = fs::symlink_metadata(dst_path) {
+            if crate::shell::fence::is_reparse_or_symlink(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing atomic rename onto symlink/reparse point '{}'",
+                        dst_path.display()
+                    ),
+                ));
+            }
+        }
         match fs::rename(tmp_path, dst_path) {
             Ok(()) => return Ok(()),
             Err(err) if is_transient_win_lock(&err) && attempt < RENAME_BACKOFF_MS.len() => {
+                #[cfg(windows)]
+                if err.raw_os_error() == Some(5) && is_readonly_file(dst_path) {
+                    return Err(err);
+                }
                 std::thread::sleep(Duration::from_millis(RENAME_BACKOFF_MS[attempt]));
                 attempt += 1;
             }
@@ -441,5 +545,93 @@ mod tests {
         assert_eq!(&*v2, b"cached_v2\n");
 
         cache.unwatch_root(&canon_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn readonly_destination_fails_immediately_without_backoff() {
+        let dir = TempTestDir::new("readonly_fast_fail");
+        let target = dir.path.join("readonly.txt");
+        fs::write(&target, b"locked").unwrap();
+        let mut perms = fs::metadata(&target).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&target, perms).unwrap();
+
+        let started = std::time::Instant::now();
+        let err = write_atomic_safe(&target, b"new", None, false)
+            .expect_err("readonly target must fail");
+        let elapsed = started.elapsed();
+
+        let mut perms = fs::metadata(&target).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(&target, perms);
+
+        assert_eq!(err.raw_os_error(), Some(5));
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "readonly rename took {elapsed:?}, expected < 50ms"
+        );
+        assert_eq!(count_tmp_files(&dir.path), 0);
+    }
+
+    #[test]
+    fn rejects_ads_and_windows_reserved_device_names() {
+        let dir = TempTestDir::new("ads_reserved");
+
+        for bad in ["file.txt:ads", "dir:stream\\out.txt", "CON.txt", "CON", "NUL", "com1.log", "LPT9"] {
+            let candidate = dir.path.join(bad);
+            let err = SafeAtomicFile::create(&candidate, None, false)
+                .err()
+                .unwrap_or_else(|| panic!("expected InvalidInput for '{bad}'"));
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "for '{bad}'");
+        }
+        assert_eq!(count_tmp_files(&dir.path), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canonicalize_clean_preserves_verbatim_prefix_over_240_utf16() {
+        let dir = TempTestDir::new("long_canon");
+        let canon_base = crate::shell::canonicalize_clean(&dir.path).unwrap();
+        let base_str = canon_base.to_string_lossy().to_string();
+        let verbatim_base = if base_str.starts_with(r"\\?\") {
+            base_str
+        } else {
+            format!(r"\\?\{base_str}")
+        };
+
+        let seg = "a".repeat(60);
+        let long_dir = PathBuf::from(format!(r"{verbatim_base}\{seg}\{seg}\{seg}\{seg}"));
+        fs::create_dir_all(&long_dir).expect("create long dir with verbatim prefix");
+        let long_file = long_dir.join("target.txt");
+        fs::write(&long_file, b"ok").expect("write long file");
+
+        let cleaned = crate::shell::canonicalize_clean(&long_file).expect("canonicalize_clean");
+        let cleaned_str = cleaned.to_string_lossy();
+        assert!(
+            cleaned_str.starts_with(r"\\?\"),
+            "expected verbatim prefix to be preserved, got '{cleaned_str}'"
+        );
+        let stripped = cleaned_str.strip_prefix(r"\\?\").unwrap();
+        assert!(stripped.encode_utf16().count() > 240);
+
+        let _ = fs::remove_dir_all(PathBuf::from(verbatim_base));
+    }
+
+    #[test]
+    fn write_atomic_durable_creates_and_overwrites_without_temp_files() {
+        let dir = TempTestDir::new("durable_write");
+        let target = dir.path.join("nested").join("config.json");
+
+        let p1 = write_atomic_durable(&target, b"{\"v\":1}\n", Some(&dir.path), false)
+            .expect("durable create should succeed");
+        assert_eq!(fs::read(&p1).unwrap(), b"{\"v\":1}\n");
+        assert_eq!(count_tmp_files(&dir.path), 0);
+
+        let p2 = write_atomic_durable(&target, b"{\"v\":2}\n", Some(&dir.path), false)
+            .expect("durable overwrite should succeed");
+        assert_eq!(fs::read(&p2).unwrap(), b"{\"v\":2}\n");
+        assert_eq!(count_tmp_files(&dir.path), 0);
     }
 }

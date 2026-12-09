@@ -21,7 +21,7 @@ pub(crate) fn env_flag_enabled(name: &str) -> bool {
 }
 
 fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
-    crate::atomic_fs::write_atomic_safe(path, content.as_bytes(), None, false)
+    crate::atomic_fs::write_atomic_durable(path, content.as_bytes(), None, false)
         .map(|_| ())
         .map_err(|e| format!("write error: {e}"))
 }

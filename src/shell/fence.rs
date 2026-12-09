@@ -109,14 +109,24 @@ pub fn normalize_windows_path(raw: &str) -> PathBuf {
     PathBuf::from(trimmed.replace('/', "\\"))
 }
 
-/// Canonicalizes an existing path and strips the Windows `\\?\` verbatim prefix.
+/// Canonicalizes an existing path and strips the Windows `\\?\` verbatim prefix
+/// when the resulting path fits safely within legacy `MAX_PATH` (<= 240 UTF-16 units).
 pub fn canonicalize_clean(path: &Path) -> io::Result<PathBuf> {
     let canon = fs::canonicalize(path)?;
     let s = canon.to_string_lossy();
     if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
-        Ok(PathBuf::from(format!(r"\\{stripped}")))
+        let unc = format!(r"\\{stripped}");
+        if unc.encode_utf16().count() > 240 {
+            Ok(canon)
+        } else {
+            Ok(PathBuf::from(unc))
+        }
     } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
-        Ok(PathBuf::from(stripped))
+        if stripped.encode_utf16().count() > 240 {
+            Ok(canon)
+        } else {
+            Ok(PathBuf::from(stripped))
+        }
     } else {
         Ok(canon)
     }
@@ -259,6 +269,21 @@ pub fn resolve_cwd(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
     };
     let abs = std::path::absolute(&target)?;
     Ok(canonicalize_clean(&abs).unwrap_or_else(|_| normalize_lexical_components(&abs)))
+}
+
+pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn resolve_arg_path(cwd: &Path, raw: &str) -> PathBuf {

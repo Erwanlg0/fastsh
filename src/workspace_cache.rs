@@ -18,10 +18,11 @@ use windows_sys::Win32::Foundation::{
     WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadDirectoryChangesW, FILE_ACTION_MODIFIED, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME,
-    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, ReadDirectoryChangesW, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
+    FILE_ACTION_RENAMED_OLD_NAME, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
+    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Threading::{ResetEvent, WaitForMultipleObjects, INFINITE};
@@ -1666,7 +1667,7 @@ impl WorkspaceCache {
         if !self.is_enabled() || items.is_empty() {
             return;
         }
-        let watchers_snap: Vec<(String, String, Arc<DirWatcher>)> = {
+        let watchers_snap: Vec<(String, String, Arc<DirWatcher>, u64)> = {
             let watchers = self.watchers.read();
             watchers
                 .iter()
@@ -1674,7 +1675,15 @@ impl WorkspaceCache {
                     wr.watcher.active.load(Ordering::Acquire)
                         && !wr.watcher.stop.load(Ordering::Acquire)
                 })
-                .map(|wr| (wr.lkey.clone(), wr.lkey_slash.clone(), wr.watcher.clone()))
+                .map(|wr| {
+                    let ep = wr.watcher.content_epoch.load(Ordering::Acquire);
+                    (
+                        wr.lkey.clone(),
+                        wr.lkey_slash.clone(),
+                        wr.watcher.clone(),
+                        ep,
+                    )
+                })
                 .collect()
         };
         if watchers_snap.is_empty() {
@@ -1721,19 +1730,18 @@ impl WorkspaceCache {
             }
             let key = lru_key(&canon);
             let key_clean = key.trim_end_matches('\\');
-            let mut best_dw: Option<(usize, &Arc<DirWatcher>)> = None;
-            for (root_lkey, root_slash, dw) in &watchers_snap {
+            let mut best_dw: Option<(usize, &Arc<DirWatcher>, u64)> = None;
+            for (root_lkey, root_slash, dw, ep) in &watchers_snap {
                 if lkey_is_under(key_clean, root_lkey, root_slash) {
                     let plen = root_lkey.len();
-                    if best_dw.as_ref().is_none_or(|(bl, _)| plen > *bl) {
-                        best_dw = Some((plen, dw));
+                    if best_dw.as_ref().is_none_or(|(bl, _, _)| plen > *bl) {
+                        best_dw = Some((plen, dw, *ep));
                     }
                 }
             }
-            let Some((_, dw)) = best_dw else {
+            let Some((_, dw, ep_before)) = best_dw else {
                 continue;
             };
-            let ep_before = dw.content_epoch.load(Ordering::Acquire);
             if !dw.active.load(Ordering::Acquire)
                 || dw.content_epoch.load(Ordering::Acquire) != ep_before
             {
@@ -1873,7 +1881,7 @@ impl WorkspaceCache {
         if !self.is_enabled() || items.is_empty() {
             return;
         }
-        let watchers_snap: Vec<(String, String, Arc<DirWatcher>)> = {
+        let watchers_snap: Vec<(String, String, Arc<DirWatcher>, u64)> = {
             let watchers = self.watchers.read();
             watchers
                 .iter()
@@ -1881,7 +1889,15 @@ impl WorkspaceCache {
                     wr.watcher.active.load(Ordering::Acquire)
                         && !wr.watcher.stop.load(Ordering::Acquire)
                 })
-                .map(|wr| (wr.lkey.clone(), wr.lkey_slash.clone(), wr.watcher.clone()))
+                .map(|wr| {
+                    let ep = wr.watcher.content_epoch.load(Ordering::Acquire);
+                    (
+                        wr.lkey.clone(),
+                        wr.lkey_slash.clone(),
+                        wr.watcher.clone(),
+                        ep,
+                    )
+                })
                 .collect()
         };
         if watchers_snap.is_empty() {
@@ -1924,19 +1940,18 @@ impl WorkspaceCache {
             }
             let key = lru_key(&canon);
             let key_clean = key.trim_end_matches('\\');
-            let mut best_dw: Option<(usize, &Arc<DirWatcher>)> = None;
-            for (root_lkey, root_slash, dw) in &watchers_snap {
+            let mut best_dw: Option<(usize, &Arc<DirWatcher>, u64)> = None;
+            for (root_lkey, root_slash, dw, ep) in &watchers_snap {
                 if lkey_is_under(key_clean, root_lkey, root_slash) {
                     let plen = root_lkey.len();
-                    if best_dw.as_ref().is_none_or(|(bl, _)| plen > *bl) {
-                        best_dw = Some((plen, dw));
+                    if best_dw.as_ref().is_none_or(|(bl, _, _)| plen > *bl) {
+                        best_dw = Some((plen, dw, *ep));
                     }
                 }
             }
-            let Some((_, dw)) = best_dw else {
+            let Some((_, dw, ep_before)) = best_dw else {
                 continue;
             };
-            let ep_before = dw.content_epoch.load(Ordering::Acquire);
             if !dw.active.load(Ordering::Acquire)
                 || dw.content_epoch.load(Ordering::Acquire) != ep_before
             {
@@ -2205,6 +2220,7 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
             let mut structural_change = false;
             let mut modified_keys: Vec<String> = Vec::new();
             let mut prefix_keys: Vec<String> = Vec::new();
+            let mut wide_name: Vec<u16> = Vec::with_capacity(256);
             loop {
                 if offset.saturating_add(12) > ret_len {
                     break;
@@ -2221,23 +2237,27 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
                 if name_end > ret_len {
                     break;
                 }
-                let mut wide_name = Vec::with_capacity(name_len / 2);
+                wide_name.clear();
                 for chunk in buf_bytes[name_start..name_end].as_chunks::<2>().0 {
                     wide_name.push(u16::from_le_bytes([chunk[0], chunk[1]]));
                 }
                 let rel = OsString::from_wide(&wide_name);
                 let full_changed = root_t.join(&rel);
                 let raw_key = lru_key(&full_changed);
-                let canon_key = lru_key(&canonical_key(&full_changed));
-                if action == FILE_ACTION_MODIFIED {
-                    modified_keys.push(raw_key.clone());
-                    if canon_key != raw_key {
-                        modified_keys.push(canon_key);
-                    }
+                if action == FILE_ACTION_REMOVED || action == FILE_ACTION_RENAMED_OLD_NAME {
+                    prefix_keys.push(raw_key);
                 } else {
-                    prefix_keys.push(raw_key.clone());
-                    if canon_key != raw_key {
-                        prefix_keys.push(canon_key);
+                    let canon_key = lru_key(&canonical_key(&full_changed));
+                    if action == FILE_ACTION_MODIFIED {
+                        modified_keys.push(raw_key.clone());
+                        if canon_key != raw_key {
+                            modified_keys.push(canon_key);
+                        }
+                    } else {
+                        prefix_keys.push(raw_key.clone());
+                        if canon_key != raw_key {
+                            prefix_keys.push(canon_key);
+                        }
                     }
                 }
 
