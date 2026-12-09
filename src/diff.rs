@@ -10,11 +10,18 @@ pub enum DiffOp {
     Insert(usize),
 }
 
-pub fn normalize_diff_line(s: &str, ignore_case: bool, ignore_ws: bool) -> String {
-    let mut res = if ignore_ws {
-        s.split_whitespace().collect::<Vec<_>>().join(" ")
-    } else {
-        s.to_string()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhitespaceMode {
+    Exact,
+    IgnoreSpaceChange,
+    IgnoreAllSpace,
+}
+
+pub fn normalize_diff_line_with_mode(s: &str, ignore_case: bool, ws_mode: WhitespaceMode) -> String {
+    let mut res = match ws_mode {
+        WhitespaceMode::Exact => s.to_string(),
+        WhitespaceMode::IgnoreSpaceChange => s.split_whitespace().collect::<Vec<_>>().join(" "),
+        WhitespaceMode::IgnoreAllSpace => s.chars().filter(|c| !c.is_whitespace()).collect(),
     };
     if ignore_case {
         res.make_ascii_lowercase();
@@ -25,13 +32,13 @@ pub fn normalize_diff_line(s: &str, ignore_case: bool, ignore_ws: bool) -> Strin
 fn intern_lines<'a>(
     lines: &'a [String],
     ignore_case: bool,
-    ignore_ws: bool,
+    ws_mode: WhitespaceMode,
     map: &mut HashMap<Cow<'a, str>, u32>,
 ) -> Vec<u32> {
     let mut out = Vec::with_capacity(lines.len());
     for line in lines {
-        let key = if ignore_case || ignore_ws {
-            Cow::Owned(normalize_diff_line(line, ignore_case, ignore_ws))
+        let key = if ignore_case || ws_mode != WhitespaceMode::Exact {
+            Cow::Owned(normalize_diff_line_with_mode(line, ignore_case, ws_mode))
         } else {
             Cow::Borrowed(line.as_str())
         };
@@ -41,15 +48,30 @@ fn intern_lines<'a>(
     out
 }
 
+#[cfg(test)]
 pub fn compute_diff_ops(
     a: &[String],
     b: &[String],
     ignore_case: bool,
     ignore_ws: bool,
 ) -> Vec<DiffOp> {
+    let ws_mode = if ignore_ws {
+        WhitespaceMode::IgnoreSpaceChange
+    } else {
+        WhitespaceMode::Exact
+    };
+    compute_diff_ops_with_mode(a, b, ignore_case, ws_mode)
+}
+
+pub fn compute_diff_ops_with_mode(
+    a: &[String],
+    b: &[String],
+    ignore_case: bool,
+    ws_mode: WhitespaceMode,
+) -> Vec<DiffOp> {
     let mut ids: HashMap<Cow<'_, str>, u32> = HashMap::new();
-    let na = intern_lines(a, ignore_case, ignore_ws, &mut ids);
-    let nb = intern_lines(b, ignore_case, ignore_ws, &mut ids);
+    let na = intern_lines(a, ignore_case, ws_mode, &mut ids);
+    let nb = intern_lines(b, ignore_case, ws_mode, &mut ids);
 
     let mut prefix = 0usize;
     while prefix < na.len() && prefix < nb.len() && na[prefix] == nb[prefix] {
@@ -576,5 +598,15 @@ mod tests {
             .collect();
         assert_eq!(dels, vec![50]);
         assert_eq!(ins, vec![50]);
+    }
+
+    #[test]
+    fn diff_whitespace_modes_distinguish_b_and_w() {
+        let a = vec!["a+b".to_string()];
+        let b = vec!["a + b".to_string()];
+        let ops_b = compute_diff_ops_with_mode(&a, &b, false, WhitespaceMode::IgnoreSpaceChange);
+        assert!(ops_b.iter().any(|op| !matches!(op, DiffOp::Equal(_, _))));
+        let ops_w = compute_diff_ops_with_mode(&a, &b, false, WhitespaceMode::IgnoreAllSpace);
+        assert!(ops_w.iter().all(|op| matches!(op, DiffOp::Equal(_, _))));
     }
 }

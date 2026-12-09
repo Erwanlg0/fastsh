@@ -821,7 +821,7 @@ pub(super) const GREP_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("no_ignore", Some('u'), Some("no-ignore")).with_aliases(&["no-ignore-vcs"]),
     FlagSpec::flag("with_filename", Some('H'), Some("with-filename")),
     FlagSpec::flag("no_filename", Some('h'), Some("no-filename")),
-    FlagSpec::flag("no_filename", Some('I'), None),
+    FlagSpec::flag("ignore_binary", Some('I'), None),
     FlagSpec::flag("text", Some('a'), Some("text")),
     FlagSpec::flag("recursive", Some('r'), Some("recursive")),
     FlagSpec::flag("recursive", Some('R'), None),
@@ -2597,26 +2597,57 @@ pub(super) fn run_find_sync(
         let mut all_out = String::new();
         let mut all_err = String::new();
         if batch_plus {
-            let mut full_args = Vec::new();
-            let mut substituted = false;
-            for t in &tpl {
-                if t == "{}" {
-                    full_args.extend(list.iter().cloned());
-                    substituted = true;
-                } else {
-                    full_args.push(t.clone());
+            const FIND_BATCH_CMD_BUDGET: usize = 16_384;
+            let tpl_fixed_bytes: usize = tpl
+                .iter()
+                .filter(|t| t.as_str() != "{}")
+                .map(|t| t.len() + 3)
+                .sum::<usize>()
+                + prog.len()
+                + 16;
+            let has_placeholder = tpl.iter().any(|t| t == "{}");
+            let mut offset = 0usize;
+            while offset < list.len() {
+                if stats.abort_flag.load(Ordering::Relaxed) {
+                    return Ok((124, all_out, all_err));
                 }
+                let mut used_bytes = tpl_fixed_bytes;
+                let mut end = offset;
+                while end < list.len() {
+                    let arg_cost = list[end].len() + 3;
+                    if end > offset && used_bytes.saturating_add(arg_cost) > FIND_BATCH_CMD_BUDGET {
+                        break;
+                    }
+                    used_bytes = used_bytes.saturating_add(arg_cost);
+                    end += 1;
+                }
+                let chunk = &list[offset..end];
+                offset = end;
+
+                let mut full_args = Vec::with_capacity(tpl.len() + chunk.len());
+                if has_placeholder {
+                    for t in &tpl {
+                        if t == "{}" {
+                            full_args.extend(chunk.iter().cloned());
+                        } else {
+                            full_args.push(t.clone());
+                        }
+                    }
+                } else {
+                    full_args.extend(tpl.iter().cloned());
+                    full_args.extend(chunk.iter().cloned());
+                }
+                let (code, o, e, used_ext) =
+                    dispatch_subcommand(&prog, &full_args, cwd, env, ctx, None);
+                if used_ext {
+                    stats.used_external.store(true, Ordering::Relaxed);
+                }
+                if code != 0 {
+                    overall_code = code;
+                }
+                all_out.push_str(&o);
+                all_err.push_str(&e);
             }
-            if !substituted {
-                full_args.extend(list.iter().cloned());
-            }
-            let (code, o, e, used_ext) = dispatch_subcommand(&prog, &full_args, cwd, env, ctx, None);
-            if used_ext {
-                stats.used_external.store(true, Ordering::Relaxed);
-            }
-            overall_code = code;
-            all_out.push_str(&o);
-            all_err.push_str(&e);
         } else {
             for item in list.iter() {
                 if stats.abort_flag.load(Ordering::Relaxed) {

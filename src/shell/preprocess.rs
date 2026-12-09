@@ -636,6 +636,15 @@ pub fn preprocess_command(cmd: &str) -> String {
                         continue;
                     }
                 }
+                if bytes[i..].starts_with(b"$(") {
+                    if let Some(end) = find_cmd_subst_close(cmd, i + 1) {
+                        out.push_str("$(");
+                        out.push_str(&preprocess_command(&cmd[i + 2..end - 1]));
+                        out.push(')');
+                        i = end;
+                        continue;
+                    }
+                }
                 let at_dq_boundary = bytes[i - 1] == b'"'
                     || matches!(bytes[i - 1], b' ' | b'\t' | b'=' | b',' | b';');
 
@@ -730,6 +739,7 @@ pub fn preprocess_command(cmd: &str) -> String {
             && i + 2 < bytes.len()
             && bytes[i + 1].is_ascii_alphabetic()
             && bytes[i + 2] == b'/'
+            && (!is_option_value_equals(bytes, i) || msys_drive_exists(bytes[i + 1]))
         {
             let drive = (bytes[i + 1] as char).to_ascii_uppercase();
             out.push(drive);
@@ -779,6 +789,34 @@ pub fn preprocess_command(cmd: &str) -> String {
 // ============================================================================
 
 const MAX_ARITH_DEPTH: usize = 64;
+
+fn is_option_value_equals(bytes: &[u8], i: usize) -> bool {
+    if i == 0 || bytes[i - 1] != b'=' {
+        return false;
+    }
+    let mut j = i - 1;
+    while j > 0 && !is_shell_op_byte(bytes[j - 1]) {
+        j -= 1;
+    }
+    bytes.get(j) == Some(&b'-')
+}
+
+fn msys_drive_exists(letter: u8) -> bool {
+    let idx = letter.to_ascii_uppercase().wrapping_sub(b'A');
+    if idx >= 26 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        // SAFETY: GetLogicalDrives takes no parameters and returns a bitmask of available drives.
+        let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+        mask == 0 || (mask & (1u32 << idx)) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
 
 fn find_cmd_subst_close(cmd: &str, start_paren: usize) -> Option<usize> {
     // `start_paren` points at `(` of `$(`
@@ -1496,6 +1534,15 @@ pub(super) fn preprocess_arithmetic(cmd: &str) -> Result<String, String> {
             }
             continue;
         }
+        if in_dq && bytes[i..].starts_with(b"$(") && !bytes[i..].starts_with(b"$((") {
+            if let Some(end) = find_cmd_subst_close(cmd, i + 1) {
+                out.push_str("$(");
+                out.push_str(&preprocess_arithmetic(&cmd[i + 2..end - 1])?);
+                out.push(')');
+                i = end;
+                continue;
+            }
+        }
         if bytes[i..].starts_with(b"$((") {
             let end = find_arith_close(cmd, i).ok_or_else(|| {
                 "shell parse error: unclosed arithmetic expansion `$(()`".to_string()
@@ -1771,6 +1818,15 @@ pub(super) fn preprocess_param_expansions(cmd: &str) -> Result<String, String> {
                 i += ch.len_utf8();
             }
             continue;
+        }
+        if in_dq && bytes[i..].starts_with(b"$(") && !bytes[i..].starts_with(b"$((") {
+            if let Some(end) = find_cmd_subst_close(cmd, i + 1) {
+                out.push_str("$(");
+                out.push_str(&preprocess_param_expansions(&cmd[i + 2..end - 1])?);
+                out.push(')');
+                i = end;
+                continue;
+            }
         }
         if bytes[i..].starts_with(b"${") {
             let close = find_param_close(cmd, i)
@@ -2744,7 +2800,21 @@ fn word_needs_assign_eval(w: &parser::Word) -> bool {
 }
 
 fn redirect_needs_bash_eval(redir: &parser::Redirect) -> bool {
-    matches!(&redir.io_file, IoFile::Word(w) if word_needs_bash_eval(w) || word_needs_assign_eval(w))
+    if let IoFile::Word(w) = &redir.io_file {
+        if word_needs_bash_eval(w) || word_needs_assign_eval(w) {
+            return true;
+        }
+        if matches!(redir.op, parser::RedirectOp::Output(_)) {
+            let is_null = match w.parts().as_slice() {
+                [parser::WordPart::Text(s)] => {
+                    s == "/dev/null" || s.eq_ignore_ascii_case("NUL")
+                }
+                _ => false,
+            };
+            return !is_null;
+        }
+    }
+    false
 }
 
 fn list_needs_bash_rewrite(list: &SequentialList) -> bool {

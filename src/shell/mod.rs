@@ -3481,4 +3481,48 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[tokio::test]
+    async fn axe3_grep_dash_i_preserves_filenames_and_nested_cmd_subst_quotes() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh-axe3-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("sample.txt"), "needle_old\n").unwrap();
+        let cwd = base.to_string_lossy().to_string();
+
+        let r_grep = run_command("grep -rnI needle_old .", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_grep.exit_code, 0, "stderr={}", r_grep.stderr);
+        assert!(
+            r_grep.stdout.contains("sample.txt"),
+            "grep -I must keep filenames, got: {}",
+            r_grep.stdout
+        );
+
+        let r_chain = run_command(
+            "rg needle_old . && echo needle_new > sample.txt && rg needle_new .",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_chain.exit_code, 0, "stderr={}", r_chain.stderr);
+        assert!(r_chain.stdout.contains("needle_new"));
+
+        let r_nested = run_command(
+            r#"echo "$(echo "don't")" $((1+1))"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_nested.exit_code, 0, "stderr={}", r_nested.stderr);
+        assert_eq!(r_nested.stdout.trim(), "don't 2");
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
