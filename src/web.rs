@@ -1040,19 +1040,25 @@ async fn fetch_url_internal(
             };
         }
     }
-    let mime = resp
+    let content_type_raw = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let mime = content_type_raw
+        .as_deref()
         .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
         .unwrap_or_else(|| "application/octet-stream".to_string());
+    let charset = content_type_raw
+        .as_deref()
+        .and_then(extract_content_type_charset);
 
     if !status.is_success() {
         if opts.out_file.is_none() && !is_binary_mime(&mime) {
             if let Ok((raw_bytes, truncated_err)) = read_bounded_text_body(&mut resp).await {
                 let has_nul = memchr::memchr(0, &raw_bytes[..raw_bytes.len().min(8192)]).is_some();
                 if !has_nul {
-                    let mut raw_text = String::from_utf8_lossy(&raw_bytes).into_owned();
+                    let mut raw_text = decode_http_text(&raw_bytes, charset.as_deref());
                     let is_json_err = !looks_like_html(&raw_text)
                         && ((is_json_mime(&mime)
                             && raw_text
@@ -1227,7 +1233,7 @@ async fn fetch_url_internal(
         };
     }
 
-    let raw_text = String::from_utf8_lossy(&raw_bytes).into_owned();
+    let raw_text = decode_http_text(&raw_bytes, charset.as_deref());
     let is_html = is_html_mime(&mime) || looks_like_html(&raw_text);
     let is_json = mime == "application/json" || mime.ends_with("+json");
     let final_url_str = cur_url.as_str().to_string();
@@ -1447,6 +1453,34 @@ fn is_block_status(status: StatusCode) -> bool {
         status.as_u16(),
         401 | 403 | 429 | 503
     )
+}
+
+fn extract_content_type_charset(content_type: &str) -> Option<String> {
+    for param in content_type.split(';').skip(1) {
+        let trimmed = param.trim();
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("charset") {
+            let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn decode_http_text(raw_bytes: &[u8], charset: Option<&str>) -> String {
+    if let Some(label) = charset {
+        if let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+            if enc != encoding_rs::UTF_8 {
+                let (decoded, _, _) = enc.decode(raw_bytes);
+                return decoded.into_owned();
+            }
+        }
+    }
+    String::from_utf8_lossy(raw_bytes).into_owned()
 }
 
 fn is_binary_mime(mime: &str) -> bool {
@@ -3978,5 +4012,16 @@ mod tests {
         assert!(bot.stdout.contains("use a real browser"));
 
         srv.abort();
+    }
+
+    #[test]
+    fn decode_http_text_honors_content_type_charset() {
+        assert_eq!(
+            extract_content_type_charset("text/html; charset=\"Shift_JIS\"").as_deref(),
+            Some("Shift_JIS")
+        );
+        // "日本語" in Shift_JIS
+        let sjis = [0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
+        assert_eq!(decode_http_text(&sjis, Some("shift_jis")), "日本語");
     }
 }
