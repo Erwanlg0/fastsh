@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1016,16 +1015,91 @@ fn jq_num_eq(x: &Number, y: &Number) -> bool {
     }
 }
 
+fn jq_type_rank(v: &Value) -> u8 {
+    match v {
+        Value::Null => 0,
+        Value::Bool(_) => 1,
+        Value::Number(_) => 2,
+        Value::String(_) => 3,
+        Value::Array(_) => 4,
+        Value::Object(_) => 5,
+    }
+}
+
 fn jq_val_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
+    let rank_ord = jq_type_rank(a).cmp(&jq_type_rank(b));
+    if rank_ord != std::cmp::Ordering::Equal {
+        return rank_ord;
+    }
     match (a, b) {
+        (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         (Value::Number(x), Value::Number(y)) => jq_num_cmp(x, y),
         (Value::String(x), Value::String(y)) => x.cmp(y),
-        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
-        _ => serde_json::to_string(a)
-            .unwrap_or_default()
-            .cmp(&serde_json::to_string(b).unwrap_or_default()),
+        (Value::Array(ax), Value::Array(ay)) => {
+            for (x, y) in ax.iter().zip(ay.iter()) {
+                let ord = jq_val_cmp(x, y);
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            ax.len().cmp(&ay.len())
+        }
+        (Value::Object(ox), Value::Object(oy)) => {
+            let mut kx: Vec<&str> = ox.keys().map(String::as_str).collect();
+            let mut ky: Vec<&str> = oy.keys().map(String::as_str).collect();
+            kx.sort_unstable();
+            ky.sort_unstable();
+            let key_ord = kx.cmp(&ky);
+            if key_ord != std::cmp::Ordering::Equal {
+                return key_ord;
+            }
+            for k in kx {
+                let ord = jq_val_cmp(&ox[k], &oy[k]);
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            std::cmp::Ordering::Equal
+        }
+        _ => std::cmp::Ordering::Equal,
     }
+}
+
+fn jq_get_or_compile_regex(pat: &str) -> Option<std::sync::Arc<grep_regex::RegexMatcher>> {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    const MAX_JQ_REGEX_CACHE: usize = 64;
+    thread_local! {
+        static JQ_REGEX_CACHE: RefCell<VecDeque<(String, Arc<grep_regex::RegexMatcher>)>> =
+            const { RefCell::new(VecDeque::new()) };
+    }
+
+    if let Some(hit) = JQ_REGEX_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(pos) = cache.iter().position(|(k, _)| k == pat) {
+            let entry = cache.remove(pos)?;
+            let rm = Arc::clone(&entry.1);
+            cache.push_back(entry);
+            Some(rm)
+        } else {
+            None
+        }
+    }) {
+        return Some(hit);
+    }
+
+    let compiled = Arc::new(RegexMatcherBuilder::new().build(pat).ok()?);
+    JQ_REGEX_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= MAX_JQ_REGEX_CACHE {
+            cache.pop_front();
+        }
+        cache.push_back((pat.to_string(), Arc::clone(&compiled)));
+    });
+    Some(compiled)
 }
 
 fn jq_eq(a: &Value, b: &Value) -> bool {
@@ -1683,7 +1757,7 @@ fn eval_jq_depth(
                 let Value::Array(arr) = input else {
                     return Err("jq: group_by requires array".into());
                 };
-                let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+                let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(arr.len());
                 for item in arr {
                     if abort.load(Ordering::Relaxed) {
                         return Err("jq: aborted".into());
@@ -1692,10 +1766,27 @@ fn eval_jq_depth(
                         .into_iter()
                         .next()
                         .unwrap_or(Value::Null);
-                    let key_s = serde_json::to_string(&k).unwrap_or_default();
-                    groups.entry(key_s).or_default().push(item.clone());
+                    keyed.push((k, item.clone()));
                 }
-                Ok(vec![Value::Array(groups.into_values().map(Value::Array).collect())])
+                keyed.sort_by(|a, b| jq_val_cmp(&a.0, &b.0));
+                let mut groups: Vec<Value> = Vec::new();
+                let mut cur_key: Option<Value> = None;
+                let mut cur_group: Vec<Value> = Vec::new();
+                for (k, item) in keyed {
+                    if cur_key.as_ref().is_some_and(|ck| jq_eq(ck, &k)) {
+                        cur_group.push(item);
+                    } else {
+                        if !cur_group.is_empty() {
+                            groups.push(Value::Array(std::mem::take(&mut cur_group)));
+                        }
+                        cur_key = Some(k);
+                        cur_group.push(item);
+                    }
+                }
+                if !cur_group.is_empty() {
+                    groups.push(Value::Array(cur_group));
+                }
+                Ok(vec![Value::Array(groups)])
             }
             "has" => {
                 let Some(sub) = arg else {
@@ -1732,9 +1823,7 @@ fn eval_jq_depth(
                     let ok = match name.as_str() {
                         "startswith" => hay.starts_with(nd),
                         "endswith" => hay.ends_with(nd),
-                        "test" => RegexMatcherBuilder::new()
-                            .build(nd)
-                            .ok()
+                        "test" => jq_get_or_compile_regex(nd)
                             .and_then(|rm| rm.is_match(hay.as_bytes()).ok())
                             .unwrap_or(false),
                         _ => false,
@@ -2804,5 +2893,68 @@ mod tests {
             );
         }
         drop(deep);
+    }
+
+    #[test]
+    fn jq_test_regex_cache_2k_items_and_structural_order_group_by_unique() {
+        let abort = AtomicBool::new(false);
+
+        // 1. 2,000 items with test("^item_[0-9]+$")
+        let items: Vec<Value> = (0..2000)
+            .map(|i| {
+                if i % 2 == 0 {
+                    Value::String(format!("item_{i}"))
+                } else {
+                    Value::String(format!("other_{i}"))
+                }
+            })
+            .collect();
+        let expr = parse_jq_expr(r#"map(select(test("^item_[0-9]+$"))) | length"#).unwrap();
+        let out = eval_jq_depth(&expr, &Value::Array(items), 0, &abort).unwrap();
+        assert_eq!(out, vec![serde_json::json!(1000)]);
+
+        // 2. Heterogeneous total order: Null < false < true < Number < String < Array < Object
+        let mixed = serde_json::json!([{"a": 1}, [1], "a", 10, 2, true, false, null]);
+        let sort_expr = parse_jq_expr("sort").unwrap();
+        let sorted = eval_jq_depth(&sort_expr, &mixed, 0, &abort).unwrap();
+        assert_eq!(
+            sorted,
+            vec![serde_json::json!([null, false, true, 2, 10, "a", [1], {"a": 1}])]
+        );
+
+        // 3. group_by(.n) on [10, 2, 10, 2] must group 2 before 10 (numeric order, not "10" < "2")
+        let nums = serde_json::json!([
+            {"n": 10, "id": "a"},
+            {"n": 2, "id": "b"},
+            {"n": 10, "id": "c"},
+            {"n": 2, "id": "d"}
+        ]);
+        let grp_expr = parse_jq_expr("group_by(.n)").unwrap();
+        let grouped = eval_jq_depth(&grp_expr, &nums, 0, &abort).unwrap();
+        assert_eq!(
+            grouped,
+            vec![serde_json::json!([
+                [{"n": 2, "id": "b"}, {"n": 2, "id": "d"}],
+                [{"n": 10, "id": "a"}, {"n": 10, "id": "c"}]
+            ])]
+        );
+
+        // 4. unique on arrays of objects
+        let objs = serde_json::json!([
+            {"b": 2, "a": 1},
+            {"a": 1, "b": 3},
+            {"a": 1, "b": 2},
+            {"a": 2}
+        ]);
+        let uniq_expr = parse_jq_expr("unique").unwrap();
+        let uniqued = eval_jq_depth(&uniq_expr, &objs, 0, &abort).unwrap();
+        assert_eq!(
+            uniqued,
+            vec![serde_json::json!([
+                {"a": 2},
+                {"a": 1, "b": 2},
+                {"a": 1, "b": 3}
+            ])]
+        );
     }
 }

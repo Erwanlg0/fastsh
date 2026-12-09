@@ -3376,24 +3376,32 @@ impl AwkVm {
                     self.fields.push(AwkVal::from_input(part.to_string()));
                 }
             }
-        } else if let Ok(rm) = RegexMatcherBuilder::new().build(&self.fs) {
-            if !line.is_empty() {
-                let mut last = 0usize;
-                let _ = rm.find_iter(line.as_bytes(), |m| {
-                    if let Some(seg) = line.get(last..m.start()) {
-                        self.fields.push(AwkVal::from_input(seg.to_string()));
-                        last = m.end();
-                        true
-                    } else {
-                        false
-                    }
-                });
-                self.fields
-                    .push(AwkVal::from_input(line.get(last..).unwrap_or("").to_string()));
+        } else {
+            if !self.regex_cache.contains_key(&self.fs) {
+                let compiled = RegexMatcherBuilder::new()
+                    .build(&self.fs)
+                    .map_err(|e| format!("awk: invalid regex /{}/: {e}", self.fs));
+                self.regex_cache.insert(self.fs.clone(), compiled);
             }
-        } else if !line.is_empty() {
-            for part in line.split(&self.fs) {
-                self.fields.push(AwkVal::from_input(part.to_string()));
+            if let Some(Ok(rm)) = self.regex_cache.get(&self.fs) {
+                if !line.is_empty() {
+                    let mut last = 0usize;
+                    let _ = rm.find_iter(line.as_bytes(), |m| {
+                        if let Some(seg) = line.get(last..m.start()) {
+                            self.fields.push(AwkVal::from_input(seg.to_string()));
+                            last = m.end();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    self.fields
+                        .push(AwkVal::from_input(line.get(last..).unwrap_or("").to_string()));
+                }
+            } else if !line.is_empty() {
+                for part in line.split(&self.fs) {
+                    self.fields.push(AwkVal::from_input(part.to_string()));
+                }
             }
         }
         self.pinned &= !awk_pin("NF");
@@ -3475,7 +3483,7 @@ impl AwkVm {
         self.arrays.entry(name.to_string()).or_default().insert(key, val);
     }
 
-    fn match_regex(&mut self, pat: &str, hay: &str) -> Result<bool, String> {
+    fn get_or_compile_regex(&mut self, pat: &str) -> Result<&grep_regex::RegexMatcher, String> {
         if !self.regex_cache.contains_key(pat) {
             let compiled = RegexMatcherBuilder::new()
                 .build(pat)
@@ -3483,10 +3491,15 @@ impl AwkVm {
             self.regex_cache.insert(pat.to_string(), compiled);
         }
         match self.regex_cache.get(pat) {
-            Some(Ok(rm)) => Ok(rm.is_match(hay.as_bytes()).unwrap_or(false)),
+            Some(Ok(rm)) => Ok(rm),
             Some(Err(e)) => Err(e.clone()),
-            None => Ok(false),
+            None => unreachable!(),
         }
+    }
+
+    fn match_regex(&mut self, pat: &str, hay: &str) -> Result<bool, String> {
+        let rm = self.get_or_compile_regex(pat)?;
+        Ok(rm.is_match(hay.as_bytes()).unwrap_or(false))
     }
 
     fn eval_keys(&mut self, keys: &[AwkExpr], depth: usize) -> Result<String, String> {
@@ -3782,15 +3795,17 @@ impl AwkVm {
                     AwkExpr::Regex(r) => r.clone(),
                     other => self.eval_expr(other, depth + 1)?.to_awk_str().into_owned(),
                 };
-                if let Ok(rm) = RegexMatcherBuilder::new().build(&pat) {
-                    if let Ok(Some(m)) = rm.find(hay.as_bytes()) {
-                        if hay.is_char_boundary(m.start()) && hay.is_char_boundary(m.end()) {
-                            let rstart = hay[..m.start()].chars().count() + 1;
-                            let rlen = hay[m.start()..m.end()].chars().count();
-                            self.vars.insert("RSTART".into(), AwkVal::Num(rstart as f64));
-                            self.vars.insert("RLENGTH".into(), AwkVal::Num(rlen as f64));
-                            return Ok(AwkVal::Num(rstart as f64));
-                        }
+                let found = self
+                    .get_or_compile_regex(&pat)
+                    .ok()
+                    .and_then(|rm| rm.find(hay.as_bytes()).ok().flatten());
+                if let Some(m) = found {
+                    if hay.is_char_boundary(m.start()) && hay.is_char_boundary(m.end()) {
+                        let rstart = hay[..m.start()].chars().count() + 1;
+                        let rlen = hay[m.start()..m.end()].chars().count();
+                        self.vars.insert("RSTART".into(), AwkVal::Num(rstart as f64));
+                        self.vars.insert("RLENGTH".into(), AwkVal::Num(rlen as f64));
+                        return Ok(AwkVal::Num(rstart as f64));
                     }
                 }
                 self.vars.insert("RSTART".into(), AwkVal::Num(0.0));
@@ -3817,7 +3832,7 @@ impl AwkVm {
                 } else if !force_regex && sep.chars().count() == 1 {
                     let delim = sep.chars().next().unwrap();
                     s.split(delim).map(|x| x.to_string()).collect()
-                } else if let Ok(rm) = RegexMatcherBuilder::new().build(&sep) {
+                } else if let Ok(rm) = self.get_or_compile_regex(&sep) {
                     let mut list = Vec::new();
                     let mut last = 0usize;
                     let _ = rm.find_iter(s.as_bytes(), |m| {
@@ -3884,7 +3899,7 @@ impl AwkVm {
 
                 let mut count = 0usize;
                 let mut res = String::new();
-                if let Ok(rm) = RegexMatcherBuilder::new().build(&pat) {
+                if let Ok(rm) = self.get_or_compile_regex(&pat) {
                     let mut last = 0usize;
                     let _ = rm.find_iter(orig.as_bytes(), |m| {
                         let (Some(prefix), Some(matched)) =
@@ -6372,5 +6387,26 @@ mod tests {
             };
         }
         drop(deep_stmt);
+    }
+
+    #[tokio::test]
+    async fn awk_regex_cache_5k_lines_fs_gsub_match_split() {
+        let tmp = std::env::temp_dir().join(format!(
+            "fastsh_awk_regex_5k_{}.txt",
+            std::process::id()
+        ));
+        let mut content = String::with_capacity(5000 * 32);
+        for i in 1..=5000 {
+            content.push_str(&format!("item_{i},foo_alpha;bar_beta,foo_{i}\n"));
+        }
+        std::fs::write(&tmp, &content).unwrap();
+        let path_arg = tmp.to_string_lossy().replace('\\', "/");
+        let cmd = format!(
+            r#"awk -F '[,;]+' '{{ gsub(/foo/, "bar"); k = split($0, a, /[,;]+/); if (match($1, /[0-9]+/)) n++ }} END {{ print n, k, a[2] }}' "{path_arg}""#
+        );
+        let res = crate::shell::run_command(&cmd, None, None).await.unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
+        assert_eq!(res.stdout.trim(), "5000 4 bar_alpha");
     }
 }

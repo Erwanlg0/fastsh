@@ -1028,11 +1028,12 @@ fn expand_sed_replacement(repl: &str, bytes: &[u8], caps: &impl Captures) -> Str
 fn apply_sed_sub(
     line: &str,
     matcher: &grep_regex::RegexMatcher,
+    caps: Option<&mut grep_regex::RegexCaptures>,
     repl: &str,
     global: bool,
     nth: Option<usize>,
 ) -> (String, bool) {
-    let Ok(mut caps) = matcher.new_captures() else {
+    let Some(caps) = caps else {
         return (line.to_string(), false);
     };
     let mut out = Vec::with_capacity(line.len());
@@ -1041,7 +1042,7 @@ fn apply_sed_sub(
     let mut occurrence = 0usize;
     let bytes = line.as_bytes();
 
-    let _ = matcher.captures_iter(bytes, &mut caps, |c| {
+    let _ = matcher.captures_iter(bytes, caps, |c| {
         let Some(full) = c.get(0) else {
             return false;
         };
@@ -1128,6 +1129,13 @@ pub(super) fn run_sed_sync(
         let total = lines.len();
         let mut out = String::new();
         let mut range_active = vec![false; rules.len()];
+        let mut rule_caps: Vec<Option<grep_regex::RegexCaptures>> = rules
+            .iter()
+            .map(|r| match &r.action {
+                SedAction::Sub { matcher, .. } => matcher.new_captures().ok(),
+                _ => None,
+            })
+            .collect();
         for (idx, raw_line) in lines.into_iter().enumerate() {
             let lnum = idx + 1;
             let mut line = raw_line;
@@ -1160,8 +1168,14 @@ pub(super) fn run_sed_sync(
                         nth,
                         print_on_match,
                     } => {
-                        let (new_line, changed) =
-                            apply_sed_sub(&line, matcher, repl, *global, *nth);
+                        let (new_line, changed) = apply_sed_sub(
+                            &line,
+                            matcher,
+                            rule_caps[rule_idx].as_mut(),
+                            repl,
+                            *global,
+                            *nth,
+                        );
                         line = new_line;
                         if changed && *print_on_match {
                             out.push_str(&line);
