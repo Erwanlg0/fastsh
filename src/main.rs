@@ -452,19 +452,31 @@ impl FastshMcp {
         }
         let sessions = self.sessions.clone();
         let root = self.root.clone();
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_watcher = {
+            let ct = ctx.ct.clone();
+            let flag = cancel_flag.clone();
+            tokio::spawn(async move {
+                ct.cancelled().await;
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            })
+        };
+        let cancel_for_blocking = cancel_flag.clone();
         let res = tokio::task::spawn_blocking(move || {
+            let cancel_ref = Some(cancel_for_blocking.as_ref());
             match args.action.as_str() {
                 "start" => {
                     let cmd = args
                         .cmd
                         .as_deref()
                         .ok_or_else(|| "session start requires `cmd`".to_string())?;
-                    sessions.start_with_root_opts(
+                    sessions.start_with_root_opts_cancel(
                         cmd,
                         args.cwd.as_deref(),
                         root.as_deref(),
                         args.wait_for.as_deref(),
                         args.timeout_ms.or(args.wait_ms),
+                        cancel_ref,
                     )
                 }
                 "read" => {
@@ -472,7 +484,13 @@ impl FastshMcp {
                         .id
                         .as_deref()
                         .ok_or_else(|| "session read requires `id`".to_string())?;
-                    sessions.read_opts(id, args.wait_ms, args.wait_for.as_deref(), args.timeout_ms)
+                    sessions.read_opts_cancel(
+                        id,
+                        args.wait_ms,
+                        args.wait_for.as_deref(),
+                        args.timeout_ms,
+                        cancel_ref,
+                    )
                 }
                 "write" => {
                     let id = args
@@ -483,12 +501,13 @@ impl FastshMcp {
                         .input
                         .as_deref()
                         .ok_or_else(|| "session write requires `input`".to_string())?;
-                    sessions.write_opts(
+                    sessions.write_opts_cancel(
                         id,
                         input,
                         args.wait_ms,
                         args.wait_for.as_deref(),
                         args.timeout_ms,
+                        cancel_ref,
                     )
                 }
                 "kill" => {
@@ -505,6 +524,8 @@ impl FastshMcp {
             }
         })
         .await;
+        cancel_watcher.abort();
+        let res = res;
 
         let elapsed_ms = t0.elapsed().as_millis() as u64;
         match res {
