@@ -340,7 +340,14 @@ pub fn now_unix_ms() -> u64 {
 }
 
 pub fn metrics_enabled() -> bool {
-    !crate::install::env_flag_enabled("FASTSH_NO_METRICS")
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        !crate::install::env_flag_enabled("FASTSH_NO_METRICS")
+    }
 }
 
 pub fn metrics_path() -> PathBuf {
@@ -385,7 +392,6 @@ pub struct MetricsWriter {
     handle: Mutex<Option<thread::JoinHandle<()>>>,
     capacity: usize,
     dropped: AtomicU64,
-    #[cfg(test)]
     path_override: Option<PathBuf>,
 }
 
@@ -402,16 +408,9 @@ impl MetricsWriter {
 
     #[cfg(test)]
     pub fn with_path(path: PathBuf) -> Self {
-        Self {
-            channel: RwLock::new(WriterChannel {
-                tx: None,
-                closed: false,
-            }),
-            handle: Mutex::new(None),
-            capacity: METRICS_QUEUE_CAPACITY,
-            dropped: AtomicU64::new(0),
-            path_override: Some(path),
-        }
+        let mut w = Self::with_capacity(METRICS_QUEUE_CAPACITY);
+        w.path_override = Some(path);
+        w
     }
 
     fn with_capacity(capacity: usize) -> Self {
@@ -423,14 +422,12 @@ impl MetricsWriter {
             handle: Mutex::new(None),
             capacity: capacity.max(1),
             dropped: AtomicU64::new(0),
-            #[cfg(test)]
             path_override: None,
         }
     }
 
     pub fn record(&self, event: MetricEvent) -> bool {
-        #[cfg(test)]
-        if let Some(path) = &self.path_override {
+        if let Some(ref path) = self.path_override {
             return self.enqueue_to_path(path.clone(), event);
         }
         if !metrics_enabled() {
@@ -815,6 +812,7 @@ pub fn read_events_from_path(path: &Path) -> Vec<MetricEvent> {
         .collect()
 }
 
+#[cfg(test)]
 pub fn reset_metrics_at_path(path: &Path) -> Result<(), String> {
     let Some(_lock) = acquire_ledger_lock(path, true) else {
         return Err("metrics ledger is busy (lock timed out)".to_string());
@@ -824,6 +822,34 @@ pub fn reset_metrics_at_path(path: &Path) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => fs::write(path, b"").map_err(|e| format!("failed to clear ledger: {e}")),
     }
+}
+
+pub fn alerts_cleared_path(path: &Path) -> PathBuf {
+    path.with_file_name(format!(
+        "{}.alerts-cleared",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("metrics.jsonl")
+    ))
+}
+
+pub fn read_alerts_cleared_ms(path: &Path) -> u64 {
+    let marker = alerts_cleared_path(path);
+    let Ok(raw) = fs::read_to_string(marker) else {
+        return 0;
+    };
+    raw.trim().parse::<u64>().unwrap_or(0)
+}
+
+pub fn clear_alerts_at_path(path: &Path, cleared_ms: u64) -> Result<(), String> {
+    let marker = alerts_cleared_path(path);
+    if let Some(parent) = marker.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let payload = format!("{cleared_ms}\n");
+    crate::atomic_fs::write_atomic_safe(&marker, payload.as_bytes(), None, false)
+        .map(|_| ())
+        .map_err(|e| format!("failed to clear alerts: {e}"))
 }
 
 pub use crate::agents::normalize_client;
@@ -1355,6 +1381,72 @@ pub fn hash_op_sig(project: &str, cmd: &str) -> String {
     format!("{h:016x}")
 }
 
+/// Returns the command verb of the final command segment in `cmd` (including `[`).
+fn last_command_verb(cmd: &str) -> Option<String> {
+    let segs = split_unquoted_commands(cmd);
+    let last_seg = segs.iter().rev().find(|s| !s.trim().is_empty())?;
+    for tok in split_unquoted_tokens(last_seg) {
+        if tok == "!"
+            || tok == "("
+            || tok == ")"
+            || tok == "{"
+            || tok == "}"
+            || tok == "&"
+            || tok == ";;"
+            || is_env_assignment_tok(&tok)
+        {
+            continue;
+        }
+        if matches!(
+            tok.as_str(),
+            "if" | "then"
+                | "else"
+                | "elif"
+                | "fi"
+                | "for"
+                | "while"
+                | "until"
+                | "do"
+                | "done"
+                | "case"
+                | "esac"
+                | "time"
+                | "command"
+                | "exec"
+        ) {
+            continue;
+        }
+        if tok == "[" {
+            return Some("[".to_string());
+        }
+        return clean_verb(&tok);
+    }
+    None
+}
+
+/// Classifies whether a command result is an actual execution failure.
+///
+/// For POSIX search/compare/predicate commands (`rg`, `grep`, `diff`, `test`, `[`), exit code `1`
+/// with empty stderr is a normal non-match/differ/false result (exit `>= 2` or stderr is an error).
+pub(crate) fn is_command_failure(cmd: &str, out: &RunOutput) -> bool {
+    if out.timed_out {
+        return true;
+    }
+    if out.exit_code == 0 {
+        return false;
+    }
+    if out.exit_code == 1
+        && out.stderr.trim().is_empty()
+        && matches!(
+            last_command_verb(cmd).as_deref(),
+            Some("rg" | "grep" | "diff" | "test" | "[")
+        )
+    {
+        return false;
+    }
+    true
+}
+
 pub fn build_run_event(
     client: &str,
     tool: &str,
@@ -1382,7 +1474,7 @@ pub fn build_run_event(
         jobs: 1,
         builtin: u32::from(!out.used_external),
         external: u32::from(out.used_external),
-        failed: u32::from(out.exit_code != 0 || out.timed_out),
+        failed: u32::from(is_command_failure(cmd, out)),
         timed_out: u32::from(out.timed_out),
         reaped: out.reaped_helpers as u32,
         dag: false,
@@ -1441,7 +1533,7 @@ pub fn build_batch_event(
                 } else {
                     builtin += 1;
                 }
-                let is_fail = o.exit_code != 0 || o.timed_out;
+                let is_fail = is_command_failure(&job.cmd, o);
                 if is_fail {
                     failed += 1;
                     if first_fail_sig_src.is_none() {
@@ -1563,6 +1655,7 @@ pub fn build_session_event(
     }
 }
 
+#[cfg(test)]
 pub fn aggregate(
     events: &[MetricEvent],
     window: TimeWindow,
@@ -1570,6 +1663,18 @@ pub fn aggregate(
     project_filter: Option<&str>,
     agents: Vec<AgentStatus>,
     now_ms: u64,
+) -> DashboardSnapshot {
+    aggregate_with_alerts_since(events, window, client_filter, project_filter, agents, now_ms, 0)
+}
+
+pub fn aggregate_with_alerts_since(
+    events: &[MetricEvent],
+    window: TimeWindow,
+    client_filter: Option<&str>,
+    project_filter: Option<&str>,
+    agents: Vec<AgentStatus>,
+    now_ms: u64,
+    alerts_since_ms: u64,
 ) -> DashboardSnapshot {
     let cutoff = match window {
         TimeWindow::H24 => now_ms.saturating_sub(24 * 60 * 60 * 1_000),
@@ -1807,12 +1912,30 @@ pub fn aggregate(
     });
     by_project.truncate(12);
 
+    let alert_filtered: Vec<&MetricEvent> = if alerts_since_ms > 0 {
+        filtered
+            .iter()
+            .copied()
+            .filter(|e| e.ts > alerts_since_ms)
+            .collect()
+    } else {
+        filtered.clone()
+    };
+    let (alert_builtin_jobs, alert_external_jobs) = if alerts_since_ms > 0 {
+        alert_filtered.iter().fold((0u64, 0u64), |(b, x), e| {
+            (b + e.builtin as u64, x + e.external as u64)
+        })
+    } else {
+        (totals.builtin_jobs, totals.external_jobs)
+    };
     let alerts = detect_alerts(
         events,
-        &filtered,
-        &totals,
+        &alert_filtered,
+        alert_builtin_jobs,
+        alert_external_jobs,
         &agents,
         c_filter.is_some() || p_filter.is_some(),
+        alerts_since_ms > 0,
     );
 
     let mut recent: Vec<MetricEvent> = filtered.iter().copied().cloned().collect();
@@ -1901,19 +2024,24 @@ fn build_buckets(events: &[&MetricEvent], window: TimeWindow, now_ms: u64) -> Ve
 fn detect_alerts(
     all_events: &[MetricEvent],
     filtered: &[&MetricEvent],
-    totals: &MeasuredTotals,
+    builtin_jobs: u64,
+    external_jobs: u64,
     agents: &[AgentStatus],
     has_active_filter: bool,
+    alerts_cleared: bool,
 ) -> Vec<DiagnosticAlert> {
     let mut alerts = Vec::new();
 
-    // 1. Failing command retry loops (>= 3 identical failing op_sig within 5 minutes)
+    // 1. Failing command retry loops (>= 3 identical failing op_sig within 5 minutes),
+    //    sorted most-recent first and capped so historical retries never drown out other alerts.
+    const MAX_FAILURE_LOOP_ALERTS: usize = 5;
     let mut fail_groups: HashMap<&str, Vec<&MetricEvent>> = HashMap::new();
     for e in filtered {
         if e.failed > 0 && !e.op_sig.is_empty() {
             fail_groups.entry(&e.op_sig).or_default().push(e);
         }
     }
+    let mut loop_candidates: Vec<(u64, usize, usize, String, DiagnosticAlert)> = Vec::new();
     let mut seen_loop_sigs: HashSet<String> = HashSet::new();
     for (sig, mut list) in fail_groups {
         if list.len() < 3 {
@@ -1934,6 +2062,8 @@ fn detect_alerts(
             }
         }
         if best_streak >= 3 && seen_loop_sigs.insert(sig.to_string()) {
+            let latest_ts = list.last().map(|e| e.ts).unwrap_or(best_sample.ts);
+            let total = list.len();
             let verbs = if best_sample.ops.is_empty() {
                 "command".to_string()
             } else {
@@ -1942,26 +2072,48 @@ fn detect_alerts(
             let sig_short = &sig[..sig.len().min(6)];
             let mut params = serde_json::Map::new();
             params.insert("streak".to_string(), serde_json::json!(best_streak));
-            params.insert("total".to_string(), serde_json::json!(list.len()));
+            params.insert("total".to_string(), serde_json::json!(total));
             params.insert("verbs".to_string(), serde_json::json!(verbs));
             params.insert("client".to_string(), serde_json::json!(best_sample.client));
             params.insert("project".to_string(), serde_json::json!(best_sample.project));
             params.insert("sig".to_string(), serde_json::json!(sig_short));
-            alerts.push(DiagnosticAlert {
-                severity: "error",
-                kind: "failure_loop",
-                title: format!("Repeat failure loop ({best_streak}x in 5m)"),
-                detail: format!(
-                    "{} failed {}x running `{verbs}` in {} (sig {sig_short}).",
-                    client_display_name(&best_sample.client),
-                    list.len(),
+            let client_disp = client_display_name(&best_sample.client);
+            let detail = if total > best_streak {
+                format!(
+                    "{client_disp} failed {best_streak}x in 5m ({total}x total) running `{verbs}` in {} (sig {sig_short}).",
                     best_sample.project,
-                ),
-                client: Some(best_sample.client.clone()),
-                project: Some(best_sample.project.clone()),
-                params,
-            });
+                )
+            } else {
+                format!(
+                    "{client_disp} failed {best_streak}x in 5m running `{verbs}` in {} (sig {sig_short}).",
+                    best_sample.project,
+                )
+            };
+            loop_candidates.push((
+                latest_ts,
+                best_streak,
+                total,
+                sig.to_string(),
+                DiagnosticAlert {
+                    severity: "error",
+                    kind: "failure_loop",
+                    title: format!("Repeat failure loop ({best_streak}x in 5m)"),
+                    detail,
+                    client: Some(best_sample.client.clone()),
+                    project: Some(best_sample.project.clone()),
+                    params,
+                },
+            ));
         }
+    }
+    loop_candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    for (_, _, _, _, alert) in loop_candidates.into_iter().take(MAX_FAILURE_LOOP_ALERTS) {
+        alerts.push(alert);
     }
 
     // 2. Host inline spill risks (>10,000 B for Antigravity; >16,384 B run cap for other hosts)
@@ -1984,8 +2136,8 @@ fn detect_alerts(
     }
 
     // 3. External fallback drag (>35% external spawns with >= 10 commands)
-    let total_mode = totals.builtin_jobs + totals.external_jobs;
-    if total_mode >= 10 && totals.external_jobs * 100 / total_mode > 35 {
+    let total_mode = builtin_jobs + external_jobs;
+    if total_mode >= 10 && external_jobs * 100 / total_mode > 35 {
         let mut ext_ops: HashMap<&str, u64> = HashMap::new();
         for e in filtered {
             if e.external > 0 {
@@ -1999,10 +2151,10 @@ fn detect_alerts(
             .max_by_key(|(_, ms)| *ms)
             .map(|(op, _)| op.to_string())
             .unwrap_or_else(|| "external tools".to_string());
-        let ext_pct = (totals.external_jobs * 100) / total_mode;
+        let ext_pct = (external_jobs * 100) / total_mode;
         let mut params = serde_json::Map::new();
         params.insert("pct".to_string(), serde_json::json!(ext_pct));
-        params.insert("external".to_string(), serde_json::json!(totals.external_jobs));
+        params.insert("external".to_string(), serde_json::json!(external_jobs));
         params.insert("top_op".to_string(), serde_json::json!(top_ext));
         alerts.push(DiagnosticAlert {
             severity: "warn",
@@ -2010,7 +2162,7 @@ fn detect_alerts(
             title: format!("High external process ratio ({ext_pct}%)"),
             detail: format!(
                 "{} external spawns (heaviest: `{top_ext}`). Swap simple searches/reads to built-ins (`rg`, `fd`, `awk`, `jq`, `slice`) where possible.",
-                totals.external_jobs
+                external_jobs
             ),
             client: None,
             project: None,
@@ -2018,8 +2170,8 @@ fn detect_alerts(
         });
     }
 
-    // 4. Configured-but-idle agents (never observed in ledger across all history)
-    if !has_active_filter {
+    // 4. Configured-but-idle agents (never observed in history, unless user cleared alerts)
+    if !has_active_filter && !alerts_cleared {
         let seen_clients: HashSet<&str> = all_events.iter().map(|e| e.client.as_str()).collect();
         for a in agents {
             if a.configured && !seen_clients.contains(a.id) {
@@ -3199,5 +3351,161 @@ mod tests {
         assert!(other.detail.contains("projX"), "{}", other.detail);
         assert!(other.detail.contains("cat"), "{}", other.detail);
         assert!(other.detail.contains("rg"), "{}", other.detail);
+    }
+
+    #[test]
+    fn posix_exit_one_non_errors_are_not_counted_as_failures_and_loops_are_capped() {
+        let fmt = FormattedOutput {
+            text: String::new(),
+            raw_bytes: 0,
+            sent_bytes: 0,
+            spilled: false,
+        };
+        let exit1_clean = mk_run_out("", false, 1, 0, 0);
+        let mut exit1_stderr = mk_run_out("", false, 1, 0, 0);
+        exit1_stderr.stderr = "[blocked by --root]".to_string();
+        let exit2 = mk_run_out("", false, 2, 0, 0);
+
+        // Normal exit-1 outcomes (no match / files differ / predicate false) do NOT count as failures.
+        for cmd in [
+            "rg missing_symbol src/",
+            "cat foo.txt | rg missing_symbol",
+            "grep nope file.txt",
+            "diff a.txt b.txt",
+            "test -f nonexistent",
+            "[ -d nonexistent ]",
+        ] {
+            let ev = build_run_event("cli", "run", cmd, Some("F:\\r\\alpha"), &exit1_clean, &fmt);
+            assert_eq!(ev.failed, 0, "expected exit-1 non-error for `{cmd}`");
+        }
+
+        // Real errors (stderr on exit 1, exit >= 2, or other commands like cargo/echo) STILL count.
+        assert_eq!(
+            build_run_event("cli", "run", "rg x ../outside", Some("F:\\r\\alpha"), &exit1_stderr, &fmt).failed,
+            1
+        );
+        assert_eq!(
+            build_run_event("cli", "run", "diff missing1 missing2", Some("F:\\r\\alpha"), &exit2, &fmt).failed,
+            1
+        );
+        assert_eq!(
+            build_run_event("cli", "run", "cargo check", Some("F:\\r\\alpha"), &exit1_clean, &fmt).failed,
+            1
+        );
+
+        // Failure-loop alerts are capped at 5 (most recent first) and clarify streak vs total.
+        let now = 2_000_000_000_000u64;
+        let mut events = Vec::new();
+        for g in 0..8u64 {
+            let cmd = format!("cargo test case_{g}");
+            let base_ts = now - (8 - g) * 600_000;
+            // Create 3 failures within 5m + 1 earlier failure outside the 5m window (total=4, streak=3)
+            for offset in [400_000u64, 30_000, 20_000, 10_000] {
+                let mut ev = build_run_event("antigravity", "run", &cmd, Some("F:\\r\\alpha"), &exit2, &fmt);
+                ev.ts = base_ts.saturating_sub(offset);
+                events.push(ev);
+            }
+        }
+        let snap = aggregate(&events, TimeWindow::H24, None, None, Vec::new(), now);
+        let loops: Vec<&DiagnosticAlert> = snap
+            .alerts
+            .iter()
+            .filter(|a| a.kind == "failure_loop")
+            .collect();
+        assert_eq!(loops.len(), 5, "failure_loop alerts must be capped at 5");
+        assert!(
+            loops[0].detail.contains("3x in 5m (4x total)"),
+            "expected explicit streak + total detail, got: {}",
+            loops[0].detail
+        );
+    }
+
+    #[test]
+    fn clear_alerts_hides_old_alerts_preserves_totals_and_surfaces_new_alerts() {
+        let tmp = std::env::temp_dir().join(format!(
+            "fastsh-clear-alerts-{}-{}.jsonl",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let marker = alerts_cleared_path(&tmp);
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&marker);
+
+        let now = 2_000_000_000_000u64;
+        let fail_out = mk_run_out("", true, 2, 0, 0);
+        let big_fmt = FormattedOutput {
+            text: "x".repeat(12_000),
+            raw_bytes: 50_000,
+            sent_bytes: 12_000,
+            spilled: false,
+        };
+        let mut events = Vec::new();
+        // 10 external failing/large events before clear -> triggers failure_loop, host_spill_risk, external_drag
+        for i in 0..10u64 {
+            let mut ev = build_run_event("antigravity", "run", "cargo check", Some("F:\\r\\alpha"), &fail_out, &big_fmt);
+            ev.ts = now - 60_000 + i * 1_000;
+            events.push(ev);
+        }
+        let idle_agent = AgentStatus {
+            id: "cursor",
+            name: "Cursor",
+            default_preset: Some("claude"),
+            detected: true,
+            configured: true,
+        };
+
+        let before = aggregate_with_alerts_since(
+            &events,
+            TimeWindow::H24,
+            None,
+            None,
+            vec![idle_agent.clone()],
+            now,
+            0,
+        );
+        assert!(before.alerts.iter().any(|a| a.kind == "failure_loop"));
+        assert!(before.alerts.iter().any(|a| a.kind == "host_spill_risk"));
+        assert!(before.alerts.iter().any(|a| a.kind == "external_drag"));
+        assert!(before.alerts.iter().any(|a| a.kind == "configured_idle"));
+
+        // Persist clear timestamp and verify all prior alerts vanish while totals remain intact.
+        clear_alerts_at_path(&tmp, now).expect("clear_alerts_at_path should succeed");
+        assert_eq!(read_alerts_cleared_ms(&tmp), now);
+
+        let cleared = aggregate_with_alerts_since(
+            &events,
+            TimeWindow::H24,
+            None,
+            None,
+            vec![idle_agent.clone()],
+            now + 5_000,
+            read_alerts_cleared_ms(&tmp),
+        );
+        assert!(cleared.alerts.is_empty(), "expected 0 alerts after clear, got: {:?}", cleared.alerts);
+        assert_eq!(cleared.total_ledger_events, before.total_ledger_events);
+        assert_eq!(cleared.totals.commands, before.totals.commands);
+        assert_eq!(cleared.totals.bytes_saved, before.totals.bytes_saved);
+
+        // New failing loop after clear timestamp must still appear.
+        for i in 1..=3u64 {
+            let mut ev = build_run_event("antigravity", "run", "python train.py", Some("F:\\r\\alpha"), &fail_out, &big_fmt);
+            ev.ts = now + i * 1_000;
+            events.push(ev);
+        }
+        let after_new = aggregate_with_alerts_since(
+            &events,
+            TimeWindow::H24,
+            None,
+            None,
+            vec![idle_agent],
+            now + 10_000,
+            read_alerts_cleared_ms(&tmp),
+        );
+        assert!(after_new.alerts.iter().any(|a| a.kind == "failure_loop"));
+        assert!(after_new.alerts.iter().any(|a| a.kind == "host_spill_risk"));
+        assert!(!after_new.alerts.iter().any(|a| a.kind == "configured_idle"));
+
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&marker);
     }
 }

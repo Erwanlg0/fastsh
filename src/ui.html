@@ -838,6 +838,12 @@
   }
 
   /* Alerts list */
+  .alerts-bar {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    margin-bottom: 0.72rem;
+  }
   .alert-list {
     border-top: 1px solid var(--hair);
   }
@@ -1026,8 +1032,8 @@
       <div class="menu-pop" id="moreMenu">
         <button type="button" class="menu-item" id="menuDiagBtn" data-i18n="menu.runDiag">Run 1s diagnostic</button>
         <button type="button" class="menu-item" id="menuClearBtn" data-i18n="menu.clearFilters">Clear filters</button>
+        <button type="button" class="menu-item" id="menuClearAlertsBtn" data-i18n="menu.clearAlerts">Clear alerts</button>
         <div class="menu-divider"></div>
-        <button type="button" class="menu-item danger" id="menuResetBtn" data-i18n="menu.resetLedger">Reset ledger</button>
         <button type="button" class="menu-item danger" id="menuStopBtn" data-i18n="menu.stopServer">Stop server</button>
       </div>
     </div>
@@ -1042,7 +1048,7 @@
   </div>
 
   <section class="cold-box" id="coldBox">
-    <div class="cold-kicker" data-i18n="cold.kicker">Telemetry Ledger Empty</div>
+    <div class="cold-kicker" data-i18n="cold.kicker">No Activity Yet</div>
     <h1 class="cold-title" data-i18n="cold.title">fastsh · standing by</h1>
     <p class="cold-sub" data-i18n="cold.sub">No runs recorded yet. Connect an AI host or run a 1-second self-diagnostic to verify native built-ins and telemetry capture.</p>
     <div class="cold-hosts" id="coldHosts"></div>
@@ -1212,7 +1218,7 @@
       "hdr.moreActions": "More actions",
       "menu.runDiag": "Run 1s diagnostic",
       "menu.clearFilters": "Clear filters",
-      "menu.resetLedger": "Reset ledger",
+      "menu.clearAlerts": "Clear alerts",
       "menu.stopServer": "Stop server",
       "alert.inspect": "Inspect →",
       "alert.countOne": "1 alert",
@@ -1220,7 +1226,8 @@
       "alert.tabWithCount": "Alerts ({n})",
       "alert.allClear": "All clear — no host blindspots, spill risks, or failing loops detected.",
       "alert.failureLoop.title": "Repeat failure loop ({streak}x in 5m)",
-      "alert.failureLoop.detail": "{client} failed {total}x running `{verbs}` in {project} (sig {sig}).",
+      "alert.failureLoop.detail": "{client} failed {streak}x in 5m running `{verbs}` in {project} (sig {sig}).",
+      "alert.failureLoop.detailTotal": "{client} failed {streak}x in 5m ({total}x total) running `{verbs}` in {project} (sig {sig}).",
       "alert.hostSpillAgy.title": "Antigravity >10 KB spill risk ({count}x)",
       "alert.hostSpillAgy.detail": "Output exceeded 10,000 B (up to {max} in {project}; ops: {ops}). Use `run_batch` (8.8 KB cap) or `--query`/`--lines` to avoid host file spills.",
       "alert.hostSpillOther.title": "Large >16 KB payloads ({count}x)",
@@ -1229,7 +1236,7 @@
       "alert.externalDrag.detail": "{external} external spawns (heaviest: `{topOp}`). Swap simple searches/reads to built-ins (`rg`, `fd`, `awk`, `jq`, `slice`) where possible.",
       "alert.configuredIdle.title": "{name} configured — awaiting first call",
       "alert.configuredIdle.detail": "MCP config detected, zero calls recorded yet. Reload MCP or restart that client if you expected live traffic.",
-      "cold.kicker": "Telemetry Ledger Empty",
+      "cold.kicker": "No Activity Yet",
       "cold.title": "fastsh · standing by",
       "cold.sub": "No runs recorded yet. Connect an AI host or run a 1-second self-diagnostic to verify native built-ins and telemetry capture.",
       "cold.copy": "Copy",
@@ -1333,9 +1340,8 @@
       "toast.diagFail": "Diagnostic failed: {msg}",
       "toast.copiedCmd": "Copied command",
       "toast.copyUnavail": "Copy unavailable in this browser",
-      "toast.resetConfirm": "Reset local fastsh metrics ledger?",
-      "toast.resetOk": "Ledger reset",
-      "toast.resetFail": "Reset failed: {msg}",
+      "toast.alertsCleared": "Alerts cleared",
+      "toast.alertsClearFail": "Failed to clear alerts: {msg}",
       "toast.stopped": "Dashboard server stopped",
       "toast.stopFail": "Stop failed: {msg}",
       "toast.pngCopied": "PNG copied to clipboard",
@@ -1368,7 +1374,7 @@
       "hdr.moreActions": "その他の操作",
       "menu.runDiag": "1秒セルフ診断を実行",
       "menu.clearFilters": "フィルターを解除",
-      "menu.resetLedger": "集計ログをリセット",
+      "menu.clearAlerts": "アラートをクリア",
       "menu.stopServer": "サーバーを停止",
       "alert.inspect": "確認 →",
       "alert.countOne": "アラート 1 件",
@@ -1376,7 +1382,8 @@
       "alert.tabWithCount": "アラート ({n})",
       "alert.allClear": "問題なし — ホスト未検出・出力超過・失敗ループは検出されていません。",
       "alert.failureLoop.title": "連続失敗ループ (5分間に {streak} 回)",
-      "alert.failureLoop.detail": "{client} が {project} で `{verbs}` を {total} 回失敗しました (sig {sig})。",
+      "alert.failureLoop.detail": "{client} が {project} で `{verbs}` を 5分間に {streak} 回失敗しました (sig {sig})。",
+      "alert.failureLoop.detailTotal": "{client} が {project} で `{verbs}` を 5分間に {streak} 回 (合計 {total} 回) 失敗しました (sig {sig})。",
       "alert.hostSpillAgy.title": "Antigravity 10 KB 超スピル警告 ({count} 件)",
       "alert.hostSpillAgy.detail": "出力が 10,000 B を超過 (最大 {max} / {project} / ops: {ops})。`run_batch` (8.8 KB 上限) または `--query`/`--lines` で回避してください。",
       "alert.hostSpillOther.title": "16 KB 超の大型ペイロード ({count} 件)",
@@ -1489,9 +1496,8 @@
       "toast.diagFail": "診断に失敗しました: {msg}",
       "toast.copiedCmd": "コマンドをコピーしました",
       "toast.copyUnavail": "このブラウザではコピーできません",
-      "toast.resetConfirm": "ローカルの fastsh 集計ログをリセットしますか？",
-      "toast.resetOk": "集計ログをリセットしました",
-      "toast.resetFail": "リセット失敗: {msg}",
+      "toast.alertsCleared": "アラートをクリアしました",
+      "toast.alertsClearFail": "アラートのクリアに失敗しました: {msg}",
       "toast.stopped": "ダッシュボードサーバーを停止しました",
       "toast.stopFail": "停止失敗: {msg}",
       "toast.pngCopied": "PNG をクリップボードにコピーしました",
@@ -1518,7 +1524,7 @@
       "hdr.moreActions": "更多操作",
       "menu.runDiag": "运行 1 秒自检",
       "menu.clearFilters": "清除筛选",
-      "menu.resetLedger": "重置统计日志",
+      "menu.clearAlerts": "清除告警",
       "menu.stopServer": "停止服务",
       "alert.inspect": "查看 →",
       "alert.countOne": "1 条告警",
@@ -1526,7 +1532,8 @@
       "alert.tabWithCount": "告警 ({n})",
       "alert.allClear": "一切正常 — 未检测到主机盲区、输出溢出风险或失败循环。",
       "alert.failureLoop.title": "重复失败循环 (5 分钟内 {streak} 次)",
-      "alert.failureLoop.detail": "{client} 在 {project} 执行 `{verbs}` 已失败 {total} 次 (sig {sig})。",
+      "alert.failureLoop.detail": "{client} 在 {project} 执行 `{verbs}` 在 5 分钟内失败 {streak} 次 (sig {sig})。",
+      "alert.failureLoop.detailTotal": "{client} 在 {project} 执行 `{verbs}` 在 5 分钟内失败 {streak} 次 (累计 {total} 次，sig {sig})。",
       "alert.hostSpillAgy.title": "Antigravity >10 KB 溢出风险 ({count} 次)",
       "alert.hostSpillAgy.detail": "输出超过 10,000 B (最大 {max} · {project} · ops: {ops})。请使用 `run_batch` (8.8 KB 上限) 或 `--query`/`--lines` 避免宿主文件溢出。",
       "alert.hostSpillOther.title": "超过 16 KB 的大体积输出 ({count} 次)",
@@ -1639,9 +1646,8 @@
       "toast.diagFail": "自检失败: {msg}",
       "toast.copiedCmd": "已复制命令",
       "toast.copyUnavail": "当前浏览器不支持复制",
-      "toast.resetConfirm": "确定重置本地 fastsh 统计日志吗？",
-      "toast.resetOk": "统计日志已重置",
-      "toast.resetFail": "重置失败: {msg}",
+      "toast.alertsCleared": "告警已清除",
+      "toast.alertsClearFail": "清除告警失败: {msg}",
       "toast.stopped": "仪表盘服务已停止",
       "toast.stopFail": "停止失败: {msg}",
       "toast.pngCopied": "PNG 已复制到剪贴板",
@@ -2379,11 +2385,14 @@
     const p = (a && a.params && typeof a.params === "object") ? a.params : {};
     const kind = a?.kind;
     if (kind === "failure_loop" && p.streak != null) {
+      const total = p.total ?? p.streak;
+      const detailKey = total > p.streak ? "alert.failureLoop.detailTotal" : "alert.failureLoop.detail";
       return {
         title: tr("alert.failureLoop.title", { streak: p.streak }),
-        detail: tr("alert.failureLoop.detail", {
+        detail: tr(detailKey, {
           client: clientLabel(p.client || a.client || "other"),
-          total: p.total ?? p.streak,
+          streak: p.streak,
+          total,
           verbs: p.verbs || "command",
           project: p.project || a.project || "",
           sig: p.sig || ""
@@ -2557,6 +2566,16 @@
     });
   }
 
+  async function clearAlerts() {
+    try {
+      await postApi("/api/alerts/clear");
+      showToast(tr("toast.alertsCleared"));
+      await refresh(true);
+    } catch (err) {
+      showToast(tr("toast.alertsClearFail", { msg: err.message }));
+    }
+  }
+
   function renderAlertsTab(snap) {
     const alerts = snap.alerts || [];
     if (alerts.length === 0) {
@@ -2564,7 +2583,11 @@
       return;
     }
 
-    $("tabAlerts").innerHTML = `<div class="alert-list">${alerts.map(a => {
+    $("tabAlerts").innerHTML = `
+      <div class="alerts-bar">
+        <button type="button" class="hdr-btn" id="clearAlertsTabBtn">${esc(tr("menu.clearAlerts"))}</button>
+      </div>
+      <div class="alert-list">${alerts.map(a => {
       const cls = a.severity === "error" ? "dot-err" : a.severity === "warn" ? "dot-warn" : "dot-muted";
       const msg = formatAlertText(a);
       const meta = [a.client ? clientLabel(a.client) : "", a.project, a.kind].filter(Boolean).join(" · ");
@@ -2579,6 +2602,8 @@
         </div>
       `;
     }).join("")}</div>`;
+    const btn = $("clearAlertsTabBtn");
+    if (btn) btn.addEventListener("click", clearAlerts);
   }
 
   function renderChartLegend() {
@@ -3112,17 +3137,9 @@
       refresh(true);
     });
 
-    $("menuResetBtn").addEventListener("click", async () => {
+    $("menuClearAlertsBtn").addEventListener("click", () => {
       $("moreMenu").classList.remove("open");
-      if (!confirm(tr("toast.resetConfirm"))) return;
-      try {
-        await postApi("/api/reset");
-        st.expandedTrace.clear();
-        showToast(tr("toast.resetOk"));
-        await refresh(true);
-      } catch (err) {
-        showToast(tr("toast.resetFail", { msg: err.message }));
-      }
+      clearAlerts();
     });
 
     $("menuStopBtn").addEventListener("click", async () => {

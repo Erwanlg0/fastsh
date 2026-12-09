@@ -549,7 +549,7 @@ pub struct FetchOptions {
     pub raw: bool,
     pub fresh: bool,
     pub keep_links: bool,
-    pub max_chars: usize,
+    pub max_chars: Option<usize>,
     pub lines: Option<(usize, usize)>,
     pub find: Option<String>,
     pub section: Option<String>,
@@ -779,7 +779,7 @@ fn build_source_ref(
     let filtered = opts.section.is_some()
         || opts.find.is_some()
         || opts.lines.is_some()
-        || opts.max_chars > 0;
+        || opts.max_chars.is_some();
     Some(SourceRef {
         url: opts.url.clone(),
         cache_path: Some(cache_path),
@@ -2357,7 +2357,10 @@ fn format_fetched_body_checked(
             url: opts.url.clone(),
             compact_only: !allow_long_url,
         };
-        let budget = if opts.max_chars > 0 { opts.max_chars } else { 12_000 };
+        let budget = match opts.max_chars {
+            Some(n) if n > 0 => n,
+            _ => 12_000,
+        };
         md = digest::extract_query_chunks(
             &md,
             q,
@@ -2390,7 +2393,7 @@ fn format_fetched_body_checked(
         }
     }
     if opts.query.is_none() {
-        Ok(apply_max_chars(md, opts.max_chars))
+        Ok(apply_max_chars(md, opts.max_chars.unwrap_or(0)))
     } else {
         Ok(md)
     }
@@ -2654,7 +2657,7 @@ pub async fn run_websearch_with_env(
                 raw: false,
                 fresh: opts.fresh,
                 keep_links: false,
-                max_chars: per_page_budget,
+                max_chars: Some(per_page_budget),
                 lines: None,
                 find: None,
                 section: None,
@@ -2945,7 +2948,7 @@ mod tests {
             raw: false,
             fresh: false,
             keep_links: false,
-            max_chars: 24_000,
+            max_chars: Some(24_000),
             lines: None,
             find: None,
             section: Some("Examples".into()),
@@ -3370,7 +3373,7 @@ mod tests {
             raw: false,
             fresh: false,
             keep_links: false,
-            max_chars: 0,
+            max_chars: None,
             lines: None,
             find: None,
             section: None,
@@ -3395,7 +3398,7 @@ mod tests {
             raw: false,
             fresh: true,
             keep_links: false,
-            max_chars: 0,
+            max_chars: None,
             lines: None,
             find: None,
             section: None,
@@ -3468,7 +3471,7 @@ mod tests {
             raw: false,
             fresh: true,
             keep_links: false,
-            max_chars: 0,
+            max_chars: None,
             lines: None,
             find: None,
             section: None,
@@ -3541,7 +3544,7 @@ mod tests {
             raw: false,
             fresh: true,
             keep_links: false,
-            max_chars: 0,
+            max_chars: None,
             lines: None,
             find: None,
             section: None,
@@ -3618,7 +3621,7 @@ mod tests {
                     raw: false,
                     fresh: true,
                     keep_links: false,
-                    max_chars: 0,
+                    max_chars: None,
                     lines: None,
                     find: None,
                     section: None,
@@ -3711,7 +3714,7 @@ mod tests {
                 raw: false,
                 fresh: true,
                 keep_links: false,
-                max_chars: 0,
+                max_chars: None,
                 lines: None,
                 find: None,
                 section: None,
@@ -3736,7 +3739,7 @@ mod tests {
                 raw: false,
                 fresh: true,
                 keep_links: false,
-                max_chars: 0,
+                max_chars: None,
                 lines: None,
                 find: None,
                 section: None,
@@ -3772,7 +3775,7 @@ mod tests {
             raw: false,
             fresh: false,
             keep_links: false,
-            max_chars: 0,
+            max_chars: None,
             lines: Some((1, 2)),
             find: None,
             section: None,
@@ -3973,7 +3976,7 @@ mod tests {
             raw: false,
             fresh: true,
             keep_links: false,
-            max_chars: 0,
+            max_chars: None,
             lines: None,
             find: None,
             section: None,

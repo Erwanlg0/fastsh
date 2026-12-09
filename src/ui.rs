@@ -1009,14 +1009,16 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
             let client = params.get("client").map(String::as_str);
             let project = params.get("project").map(String::as_str);
             let events = read_events_cached(&state.ledger_path, &state.ledger_cache);
+            let alerts_since_ms = metrics::read_alerts_cleared_ms(&state.ledger_path);
             let agents = inspect_agent_status_cached(&state.agent_cache, AGENT_STATUS_TTL);
-            let snap = metrics::aggregate(
+            let snap = metrics::aggregate_with_alerts_since(
                 &events,
                 window,
                 client,
                 project,
                 agents,
                 metrics::now_unix_ms(),
+                alerts_since_ms,
             );
             match serde_json::to_vec(&snap) {
                 Ok(json) => write_response(stream, 200, "OK", "application/json", &json),
@@ -1026,17 +1028,16 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
                 }
             }
         }
-        ("POST", "/api/reset") => {
+        ("POST", "/api/alerts/clear") => {
             state
                 .last_activity_ms
                 .store(metrics::now_unix_ms(), Ordering::Relaxed);
             state.goodbye_ms.store(0, Ordering::Relaxed);
-            match metrics::reset_metrics_at_path(&state.ledger_path) {
+            let cleared_at = metrics::now_unix_ms();
+            match metrics::clear_alerts_at_path(&state.ledger_path, cleared_at) {
                 Ok(()) => {
-                    if let Ok(mut guard) = state.ledger_cache.lock() {
-                        *guard = LedgerCache::default();
-                    }
-                    write_response(stream, 200, "OK", "application/json", br#"{"ok":true}"#);
+                    let body = serde_json::json!({ "ok": true, "cleared_at": cleared_at }).to_string();
+                    write_response(stream, 200, "OK", "application/json", body.as_bytes());
                 }
                 Err(e) => {
                     let body = serde_json::json!({ "ok": false, "error": e }).to_string();
@@ -1262,14 +1263,14 @@ mod tests {
         // POST without X-Fastsh-Token must be 403
         let (code_no_tok, _) = send_raw_http(
             srv.addr,
-            &format!("POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\n\r\n"),
+            &format!("POST /api/alerts/clear HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\n\r\n"),
         );
         assert_eq!(code_no_tok, 403);
 
         // Wrong CSRF token must be 403
         let (code_bad_tok, _) = send_raw_http(
             srv.addr,
-            &format!("POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: wrong\r\nContent-Length: 0\r\n\r\n"),
+            &format!("POST /api/alerts/clear HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: wrong\r\nContent-Length: 0\r\n\r\n"),
         );
         assert_eq!(code_bad_tok, 403);
 
@@ -1314,39 +1315,99 @@ mod tests {
     }
 
     #[test]
-    fn reset_endpoint_requires_token_and_clears_temp_ledger() {
-        let tmp = std::env::temp_dir().join(format!("fastsh-ui-reset-{}.jsonl", std::process::id()));
+    fn clear_alerts_endpoint_clears_alerts_without_wiping_history_and_reset_is_removed() {
+        let tmp = std::env::temp_dir().join(format!("fastsh-ui-clear-alerts-{}.jsonl", std::process::id()));
+        let marker = metrics::alerts_cleared_path(&tmp);
         let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&marker);
 
         let mut srv = start_ui_server_background(0, Some(tmp.clone())).unwrap();
         let port = srv.addr.port();
         let tok = srv.token.clone();
 
-        // Trigger selftest to populate 2 real events in temp ledger
+        // Trigger selftest to populate 2 real events, plus 3 failing events to trigger a failure_loop alert
         let (code_st, body_st) = send_raw_http(
             srv.addr,
             &format!("POST /api/selftest HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: {tok}\r\nContent-Length: 0\r\n\r\n"),
         );
         assert_eq!(code_st, 200, "selftest failed: {body_st}");
-        assert_eq!(metrics::read_events_from_path(&tmp).len(), 2);
+        let base_ts = metrics::now_unix_ms().saturating_sub(5_000);
+        for i in 0..3u64 {
+            metrics::record_event_to_path(
+                &tmp,
+                &metrics::MetricEvent {
+                    v: 2,
+                    ts: base_ts + i * 100,
+                    client: "antigravity".to_string(),
+                    project: "demo".to_string(),
+                    tool: "run".to_string(),
+                    dag: false,
+                    jobs: 1,
+                    builtin: 0,
+                    external: 1,
+                    failed: 1,
+                    timed_out: 0,
+                    reaped: 0,
+                    web_hits: 0,
+                    web_cached: 0,
+                    ops: vec!["cargo".to_string()],
+                    op_sig: "deadbeef1234".to_string(),
+                    effective_raw_b: 512,
+                    web_raw_b: 0,
+                    sent_b: 512,
+                    spilled: false,
+                    host_spill_risk: false,
+                    ms: 50,
+                    slowest_ms: 50,
+                    slowest_op: Some("cargo".to_string()),
+                },
+            );
+        }
+        assert_eq!(metrics::read_events_from_path(&tmp).len(), 5);
 
-        // Snapshot shows 2 events + >= 3 avoided turns from 4-job batch
+        // Snapshot shows 5 events, avoided turns, and at least the failure_loop alert
         let (code_s1, body_s1) = send_raw_http(
             srv.addr,
             &format!("GET /api/snapshot?window=24h HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
         );
         assert_eq!(code_s1, 200);
         let v1: serde_json::Value = serde_json::from_str(&body_s1).unwrap();
-        assert_eq!(v1["total_ledger_events"], 2);
+        assert_eq!(v1["total_ledger_events"], 5);
         assert!(v1["totals"]["turns_avoided"].as_u64().unwrap() >= 3);
+        assert!(
+            v1["alerts"].as_array().unwrap().iter().any(|a| a["kind"] == "failure_loop"),
+            "expected failure_loop alert before clear: {v1}"
+        );
 
-        // Authorized POST /api/reset clears temp ledger
-        let (code_rst, _) = send_raw_http(
+        // Removed /api/reset endpoint must return 404 even with a valid token
+        let (code_old_rst, _) = send_raw_http(
             srv.addr,
             &format!("POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: {tok}\r\nContent-Length: 0\r\n\r\n"),
         );
-        assert_eq!(code_rst, 200);
-        assert_eq!(metrics::read_events_from_path(&tmp).len(), 0);
+        assert_eq!(code_old_rst, 404);
+
+        // Authorized POST /api/alerts/clear clears alerts WITHOUT wiping history
+        let (code_clr, body_clr) = send_raw_http(
+            srv.addr,
+            &format!("POST /api/alerts/clear HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: {tok}\r\nContent-Length: 0\r\n\r\n"),
+        );
+        assert_eq!(code_clr, 200, "clear alerts failed: {body_clr}");
+        assert_eq!(metrics::read_events_from_path(&tmp).len(), 5);
+
+        let (code_s2, body_s2) = send_raw_http(
+            srv.addr,
+            &format!("GET /api/snapshot?window=24h HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(code_s2, 200);
+        let v2: serde_json::Value = serde_json::from_str(&body_s2).unwrap();
+        assert_eq!(v2["total_ledger_events"], 5);
+        assert_eq!(v2["totals"]["turns_avoided"], v1["totals"]["turns_avoided"]);
+        assert_eq!(v2["totals"]["bytes_saved"], v1["totals"]["bytes_saved"]);
+        assert!(
+            v2["alerts"].as_array().unwrap().is_empty(),
+            "expected 0 alerts after clear: {}",
+            v2["alerts"]
+        );
 
         // Authorized POST /api/stop exits cleanly
         let (code_stop, _) = send_raw_http(
@@ -1357,6 +1418,7 @@ mod tests {
 
         srv.stop_and_join();
         let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&marker);
     }
 
     #[test]
@@ -1563,6 +1625,11 @@ mod tests {
         assert!(UI_HTML_TEMPLATE.contains("snap?.agents"));
         assert!(!UI_HTML_TEMPLATE.contains("\"claude-desktop\": \"Claude Desktop\""));
         assert!(!UI_HTML_TEMPLATE.contains("if (cid === \"antigravity\") return \"gemini\""));
+        assert!(UI_HTML_TEMPLATE.contains("/api/alerts/clear"));
+        assert!(UI_HTML_TEMPLATE.contains("menu.clearAlerts"));
+        assert!(!UI_HTML_TEMPLATE.contains("/api/reset"));
+        assert!(!UI_HTML_TEMPLATE.contains("Reset ledger"));
+        assert!(!UI_HTML_TEMPLATE.contains("Telemetry Ledger"));
 
         // Verify FASTSH_NO_DOUBLE_CLICK_UI semantics
         assert!(!is_double_click_ui_disabled_val(""));

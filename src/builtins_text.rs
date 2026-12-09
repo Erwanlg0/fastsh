@@ -729,15 +729,27 @@ impl ShellCommand for XargsCommand {
     }
 }
 
-fn split_xargs_items(bytes: &[u8], null_sep: bool, line_mode: bool) -> Vec<String> {
-    let raw = String::from_utf8_lossy(bytes);
+fn split_xargs_items(
+    bytes: &[u8],
+    null_sep: bool,
+    line_mode: bool,
+    ctx: &ExecCtx,
+) -> Vec<String> {
+    let pref = ctx.fallback_preference();
     if null_sep {
-        return raw
-            .split('\0')
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
+        return bytes
+            .split(|&b| b == 0)
+            .filter(|seg| !seg.is_empty())
+            .map(|seg| {
+                let dec = crate::encoding::decode_bytes_smart(seg, pref, true);
+                ctx.record_lossy_replacements(dec.invalid_sequences);
+                dec.text
+            })
             .collect();
     }
+    let dec = crate::encoding::decode_bytes_smart(bytes, pref, true);
+    ctx.record_lossy_replacements(dec.invalid_sequences);
+    let raw = dec.text;
     if line_mode {
         return raw
             .lines()
@@ -876,7 +888,7 @@ pub(crate) fn run_xargs_sync(
     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
         return 124;
     }
-    let items = split_xargs_items(&data, null_sep, replace_str.is_some());
+    let items = split_xargs_items(&data, null_sep, replace_str.is_some(), ctx);
     let (cmd_name, base_args): (String, Vec<String>) = if let Some(first) = pos.first() {
         (first.clone(), pos[1..].to_vec())
     } else {
@@ -1779,6 +1791,70 @@ fn decode_printf_hex(
     (count > 0).then_some(val)
 }
 
+fn decode_octal_byte(
+    first: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    is_b_spec: bool,
+) -> u32 {
+    let extra = if is_b_spec && first == '0' { 3 } else { 2 };
+    let mut val = (first as u8 - b'0') as u32;
+    for _ in 0..extra {
+        if let Some(&nd @ '0'..='7') = chars.peek() {
+            chars.next();
+            val = val * 8 + (nd as u8 - b'0') as u32;
+        } else {
+            break;
+        }
+    }
+    val & 0xFF
+}
+
+/// Pushes the byte written by a `\xHH` / `\ddd` escape. A run of such escapes that spells
+/// one valid UTF-8 sequence (e.g. `\xc3\xa9` or `\303\251`) becomes that character, matching
+/// POSIX/bash `printf` and `awk`; anything else keeps the one-char-per-byte fallback.
+fn push_byte_escape_run(
+    out: &mut String,
+    first: u32,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    is_b_spec: bool,
+) {
+    let seq_len = match first {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => 1,
+    };
+    if seq_len > 1 {
+        let mut ahead = chars.clone();
+        let mut buf = [first as u8, 0, 0, 0];
+        let mut len = 1;
+        while len < seq_len && ahead.next() == Some('\\') {
+            let byte = match ahead.next() {
+                Some('x') => decode_printf_hex(&mut ahead, 2),
+                Some(d @ '0'..='7') => Some(decode_octal_byte(d, &mut ahead, is_b_spec)),
+                _ => None,
+            };
+            match byte {
+                Some(b @ 0x80..=0xBF) => {
+                    buf[len] = b as u8;
+                    len += 1;
+                }
+                _ => break,
+            }
+        }
+        if len == seq_len {
+            if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+                out.push_str(s);
+                *chars = ahead;
+                return;
+            }
+        }
+    }
+    if let Some(c) = char::from_u32(first) {
+        out.push(c);
+    }
+}
+
 fn push_printf_escape(
     out: &mut String,
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
@@ -1799,9 +1875,7 @@ fn push_printf_escape(
         Some('c') if is_b_spec => return true,
         Some('x') => {
             if let Some(v) = decode_printf_hex(chars, 2) {
-                if let Some(c) = char::from_u32(v) {
-                    out.push(c);
-                }
+                push_byte_escape_run(out, v, chars, is_b_spec);
             } else {
                 out.push_str("\\x");
             }
@@ -1825,19 +1899,8 @@ fn push_printf_escape(
             }
         }
         Some(d @ '0'..='7') => {
-            let extra = if is_b_spec && d == '0' { 3 } else { 2 };
-            let mut val = (d as u8 - b'0') as u32;
-            for _ in 0..extra {
-                if let Some(&nd @ '0'..='7') = chars.peek() {
-                    chars.next();
-                    val = val * 8 + (nd as u8 - b'0') as u32;
-                } else {
-                    break;
-                }
-            }
-            if let Some(c) = char::from_u32(val) {
-                out.push(c);
-            }
+            let val = decode_octal_byte(d, chars, is_b_spec);
+            push_byte_escape_run(out, val, chars, is_b_spec);
         }
         Some(o) => {
             if is_b_spec {
@@ -3143,35 +3206,12 @@ fn unescape_awk_string(raw: &str) -> String {
             Some('\'') => out.push('\''),
             Some('/') => out.push('/'),
             Some(d @ '0'..='7') => {
-                let mut val = (d as u8 - b'0') as u32;
-                for _ in 0..2 {
-                    if let Some(&nd @ '0'..='7') = chars.peek() {
-                        chars.next();
-                        val = val * 8 + (nd as u8 - b'0') as u32;
-                    } else {
-                        break;
-                    }
-                }
-                if let Some(ch) = char::from_u32(val) {
-                    out.push(ch);
-                }
+                let val = decode_octal_byte(d, &mut chars, false);
+                push_byte_escape_run(&mut out, val, &mut chars, false);
             }
             Some('x') => {
-                let mut hex = String::new();
-                for _ in 0..2 {
-                    if let Some(&hc) = chars.peek() {
-                        if hc.is_ascii_hexdigit() {
-                            hex.push(hc);
-                            chars.next();
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                if let Ok(v) = u32::from_str_radix(&hex, 16) {
-                    if let Some(ch) = char::from_u32(v) {
-                        out.push(ch);
-                    }
+                if let Some(v) = decode_printf_hex(&mut chars, 2) {
+                    push_byte_escape_run(&mut out, v, &mut chars, false);
                 } else {
                     out.push('x');
                 }
@@ -5135,8 +5175,10 @@ pub(crate) fn run_awk_sync(
                     return 2;
                 }
             };
-            let raw = String::from_utf8_lossy(&bytes);
-            let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+            let dec_pf =
+                crate::encoding::decode_bytes_smart(&bytes, ctx.fallback_preference(), true);
+            ctx.record_lossy_replacements(dec_pf.invalid_sequences);
+            let clean = dec_pf.text.strip_prefix('\u{feff}').unwrap_or(&dec_pf.text);
             if !combined.is_empty() {
                 combined.push('\n');
             }
@@ -5202,7 +5244,10 @@ pub(crate) fn run_awk_sync(
                     }
                 }
             };
-            let text = String::from_utf8_lossy(&data_arc);
+            let dec_in =
+                crate::encoding::decode_bytes_smart(&data_arc, ctx.fallback_preference(), true);
+            ctx.record_lossy_replacements(dec_in.invalid_sequences);
+            let text = dec_in.text;
             vm.fnr = 0;
             for raw_line in text.lines() {
                 if vm.exit_code.is_some() || vm.aborted() {
@@ -5323,6 +5368,28 @@ mod tests {
         let awk_no_repeat =
             format_printf_inner("%s,", &["a".into(), "b".into(), "c".into()], false, false);
         assert_eq!(awk_no_repeat, "a,");
+    }
+
+    #[test]
+    fn printf_and_awk_byte_escapes_forming_utf8_emit_the_character() {
+        // POSIX `\ddd` and bash `\xHH` write bytes, so a run of escapes that spells a UTF-8
+        // sequence must print that character, not one Latin-1 char per byte.
+        let out = format_printf(r"\303\251|\xc3\xa9|\xC3\xA9|\303\xa9|\xe2\x9c\x93|\xf0\x9f\x98\x80\n", &[]);
+        assert_eq!(out, "é|é|é|é|✓|😀\n");
+
+        let b_arg = format_printf("%b|%b", &[r"\0303\0251".into(), r"\xe2\x82\xac".into()]);
+        assert_eq!(b_arg, "é|€");
+
+        // Bytes that do not form a valid sequence keep the one-char-per-byte fallback without
+        // swallowing a valid sequence that follows, and octal values mask to one byte (& 0xFF).
+        let edge = format_printf(r"\xc3A|\xe9|\x41|\xc3\xc3\xa9|\xc0\x80|\xed\xa0\x80|\777\n", &[]);
+        assert_eq!(edge, "\u{c3}A|\u{e9}|A|\u{c3}é|\u{c0}\u{80}|\u{ed}\u{a0}\u{80}|\u{ff}\n");
+
+        // Sibling `awk` string literal escapes share the same UTF-8 byte-run decoder.
+        assert_eq!(
+            unescape_awk_string(r"\303\251|\xe2\x9c\x93|\xf0\x9f\x98\x80|\xc3A|\xz"),
+            "é|✓|😀|\u{c3}A|xz"
+        );
     }
 
     #[test]

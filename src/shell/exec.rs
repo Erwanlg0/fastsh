@@ -268,8 +268,14 @@ pub(super) fn format_echo_output_bytes(args: &[String]) -> Vec<u8> {
     out
 }
 
-fn format_echo_output(args: &[String]) -> String {
-    String::from_utf8_lossy(&format_echo_output_bytes(args)).into_owned()
+fn format_echo_output(args: &[String], ctx: &ExecCtx) -> String {
+    let decoded = crate::encoding::decode_vec_smart(
+        format_echo_output_bytes(args),
+        ctx.fallback_preference(),
+        true,
+    );
+    ctx.record_lossy_replacements(decoded.invalid_sequences);
+    decoded.text
 }
 
 fn d_echo(
@@ -277,10 +283,10 @@ fn d_echo(
     args: &[String],
     _cwd: &Path,
     _env: &HashMap<OsString, OsString>,
-    _ctx: &ExecCtx,
+    ctx: &ExecCtx,
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    (0, format_echo_output(args), String::new())
+    (0, format_echo_output(args, ctx), String::new())
 }
 
 fn d_true(
@@ -335,7 +341,7 @@ fn d_wc(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(stdin, |st, out, err| run_wc_sync(args, cwd, ctx, st, out, err))
+    run_with_captured_pipes(ctx, stdin, |st, out, err| run_wc_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_search(
@@ -348,7 +354,7 @@ fn d_search(
 ) -> (i32, String, String) {
     let is_rg = name == "rg";
     let has_stdin = stdin.as_ref().is_some_and(stdin_is_connected);
-    run_with_captured_pipes(stdin, |mut st, out, err| {
+    run_with_captured_pipes(ctx, stdin, |mut st, out, err| {
         match run_search_sync(is_rg, args, cwd, has_stdin, &mut st, Some(env), ctx) {
             Ok((code, o, e)) => {
                 if !o.is_empty() {
@@ -429,7 +435,7 @@ fn d_cat(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(stdin, |st, out, err| run_cat_sync(args, cwd, ctx, st, out, err))
+    run_with_captured_pipes(ctx, stdin, |st, out, err| run_cat_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_head_tail(
@@ -441,7 +447,7 @@ fn d_head_tail(
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
     let is_head = name == "head";
-    run_with_captured_pipes(stdin, |st, out, err| {
+    run_with_captured_pipes(ctx, stdin, |st, out, err| {
         run_head_or_tail_sync(is_head, args, cwd, ctx, st, out, err)
     })
 }
@@ -454,7 +460,7 @@ fn d_sort(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(stdin, |st, out, err| run_sort_sync(args, cwd, ctx, st, out, err))
+    run_with_captured_pipes(ctx, stdin, |st, out, err| run_sort_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_uniq(
@@ -465,7 +471,7 @@ fn d_uniq(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(stdin, |st, out, err| run_uniq_sync(args, cwd, ctx, st, out, err))
+    run_with_captured_pipes(ctx, stdin, |st, out, err| run_uniq_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_sed(
@@ -476,7 +482,7 @@ fn d_sed(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(stdin, |st, out, err| run_sed_sync(args, cwd, ctx, st, out, err))
+    run_with_captured_pipes(ctx, stdin, |st, out, err| run_sed_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_diff(
@@ -487,7 +493,7 @@ fn d_diff(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(stdin, |st, out, err| run_diff_sync(args, cwd, ctx, st, out, err))
+    run_with_captured_pipes(ctx, stdin, |st, out, err| run_diff_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_mkdir(
@@ -564,7 +570,7 @@ fn d_jq(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(stdin, |st, out, err| run_jq_sync(args, cwd, ctx, st, out, err))
+    run_with_captured_pipes(ctx, stdin, |st, out, err| run_jq_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_iconv(
@@ -575,7 +581,7 @@ fn d_iconv(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(stdin, |st, out, err| run_iconv_sync(args, cwd, ctx, st, out, err))
+    run_with_captured_pipes(ctx, stdin, |st, out, err| run_iconv_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_cut(
@@ -586,7 +592,7 @@ fn d_cut(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(stdin, |st, out, err| run_cut_sync(args, cwd, ctx, st, out, err))
+    run_with_captured_pipes(ctx, stdin, |st, out, err| run_cut_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_tr(
@@ -594,10 +600,10 @@ fn d_tr(
     args: &[String],
     _cwd: &Path,
     _env: &HashMap<OsString, OsString>,
-    _ctx: &ExecCtx,
+    ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(stdin, |st, out, err| run_tr_sync(args, st, out, err))
+    run_with_captured_pipes(ctx, stdin, |st, out, err| run_tr_sync(args, st, out, err))
 }
 
 fn d_tee(
@@ -608,7 +614,7 @@ fn d_tee(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(stdin, |st, out, err| run_tee_sync(args, cwd, ctx, st, out, err))
+    run_with_captured_pipes(ctx, stdin, |st, out, err| run_tee_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_xargs(
@@ -619,7 +625,7 @@ fn d_xargs(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(stdin, |st, out, err| {
+    run_with_captured_pipes(ctx, stdin, |st, out, err| {
         run_xargs_sync(args, cwd, env, ctx, st, out, err)
     })
 }
@@ -632,7 +638,7 @@ fn d_nl(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(stdin, |st, out, err| run_nl_sync(args, cwd, ctx, st, out, err))
+    run_with_captured_pipes(ctx, stdin, |st, out, err| run_nl_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_stat(
@@ -714,7 +720,7 @@ fn d_fold(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(stdin, |st, out, err| run_fold_sync(args, cwd, ctx, st, out, err))
+    run_with_captured_pipes(ctx, stdin, |st, out, err| run_fold_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_compact(
@@ -725,7 +731,7 @@ fn d_compact(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(stdin, |st, out, err| {
+    run_with_captured_pipes(ctx, stdin, |st, out, err| {
         run_compact_sync(args, cwd, ctx, st, out, err)
     })
 }
@@ -738,7 +744,7 @@ fn d_awk(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(stdin, |st, out, err| run_awk_sync(args, cwd, ctx, st, out, err))
+    run_with_captured_pipes(ctx, stdin, |st, out, err| run_awk_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_env(
@@ -749,7 +755,7 @@ fn d_env(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(stdin, |st, out, err| {
+    run_with_captured_pipes(ctx, stdin, |st, out, err| {
         let s_opt = if stdin_is_connected(&st) {
             Some(st)
         } else {
@@ -779,10 +785,10 @@ fn d_printenv(
     args: &[String],
     _cwd: &Path,
     env: &HashMap<OsString, OsString>,
-    _ctx: &ExecCtx,
+    ctx: &ExecCtx,
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(None, |_st, out, err| run_printenv_sync(args, env, out, err))
+    run_with_captured_pipes(ctx, None, |_st, out, err| run_printenv_sync(args, env, out, err))
 }
 
 fn d_time(
@@ -793,7 +799,7 @@ fn d_time(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(stdin, |st, out, err| {
+    run_with_captured_pipes(ctx, stdin, |st, out, err| {
         let s_opt = if stdin_is_connected(&st) {
             Some(st)
         } else {
@@ -1157,6 +1163,7 @@ fn resolve_safe_external_fallback(
 
 impl ShellCommand for OptOutBuiltinCommand {
     fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.record_fallback_from_env(context.state.env_vars());
         if is_builtin_opted_out_state(self.spec, &context.state) {
             ExternalWinCommand {
                 command_name: self.spec.name.to_string(),
@@ -2169,8 +2176,16 @@ fn build_custom_commands(
     deadline: Option<Instant>,
     table: &RewriteTable,
 ) -> HashMap<String, Rc<dyn ShellCommand>> {
-    let mut map: HashMap<String, Rc<dyn ShellCommand>> = HashMap::new();
+    let cap = if info.has_dynamic_command {
+        BUILTIN_REGISTRY.len() + info.externals.len() + info.builtin_aliases.len() + 5
+    } else {
+        info.used_builtins.len() + info.externals.len() + info.builtin_aliases.len() + 5
+    };
+    let mut map: HashMap<String, Rc<dyn ShellCommand>> = HashMap::with_capacity(cap);
     for spec in BUILTIN_REGISTRY {
+        if !info.has_dynamic_command && !info.used_builtins.contains(spec.name) {
+            continue;
+        }
         if let Some(factory) = spec.deno_factory {
             if let Some(cmd) = factory(ctx, info, deadline) {
                 let wrapped: Rc<dyn ShellCommand> = if spec.control_flow {
@@ -2205,21 +2220,23 @@ fn build_custom_commands(
             table: table.clone(),
         }),
     );
-    map.insert(
-        WORD_SETVAR_INTERNAL.to_string(),
-        Rc::new(SetVarCommand {
-            ctx: ctx.clone(),
-            table: table.clone(),
-        }),
-    );
-    map.insert(
-        WORD_EXEC_INTERNAL.to_string(),
-        Rc::new(WordExecCommand {
-            ctx: ctx.clone(),
-            deadline,
-            table: table.clone(),
-        }),
-    );
+    if !table.is_empty() {
+        map.insert(
+            WORD_SETVAR_INTERNAL.to_string(),
+            Rc::new(SetVarCommand {
+                ctx: ctx.clone(),
+                table: table.clone(),
+            }),
+        );
+        map.insert(
+            WORD_EXEC_INTERNAL.to_string(),
+            Rc::new(WordExecCommand {
+                ctx: ctx.clone(),
+                deadline,
+                table: table.clone(),
+            }),
+        );
+    }
     for alias in &info.builtin_aliases {
         let lower = alias.to_ascii_lowercase();
         if let Some(target) = map.get(&lower).cloned() {
@@ -2513,10 +2530,10 @@ async fn write_pipes_async(
 const FETCH_USAGE: &str = "\
 Usage: fetch <url> [OPTIONS]
 Options:
-  --raw              Print raw response without smart digest
+  --raw              Print raw response without HTML-to-markdown or smart digest
   --fresh            Bypass 1-hour cache
   --links            Preserve markdown links in output
-  --max-chars N      Maximum output characters
+  --max-chars N      Maximum output characters (0 = full markdown without smart digest)
   -n, --lines A-B    Extract line range (or N for 1..=N)
   --find REGEX       Filter lines matching regex
   --section HEADING  Extract matching section
@@ -2682,7 +2699,7 @@ fn parse_fetch_args(
         raw: parsed.has("raw"),
         fresh: parsed.has("fresh"),
         keep_links: parsed.has("links"),
-        max_chars: parsed.last_usize("max_chars").unwrap_or(0),
+        max_chars: parsed.last_usize("max_chars"),
         lines,
         find: parsed.last_str("find").map(str::to_string),
         section: parsed.last_str("section").map(str::to_string),
@@ -2813,13 +2830,18 @@ pub(super) fn is_readonly_external(cmd_name: &str, args: &[OsString]) -> bool {
 
     if matches!(
         stem,
-        "rg" | "where" | "whoami" | "hostname" | "ver" | "systeminfo" | "tasklist"
+        "rg" | "where"
+            | "whoami"
+            | "hostname"
+            | "ver"
+            | "systeminfo"
+            | "tasklist"
+            | "findstr"
+            | "fc"
+            | "ipconfig"
+            | "netstat"
     ) {
         return true;
-    }
-
-    if stem != "git" {
-        return false;
     }
 
     let mut str_args = Vec::with_capacity(args.len());
@@ -2828,6 +2850,160 @@ pub(super) fn is_readonly_external(cmd_name: &str, args: &[OsString]) -> bool {
             return false;
         };
         str_args.push(s);
+    }
+
+    match stem {
+        "rustc" => {
+            return !str_args.is_empty()
+                && (str_args.iter().all(|a| {
+                    matches!(
+                        *a,
+                        "-vV" | "-V" | "--version" | "--help" | "-h" | "--print" | "--explain"
+                    ) || a.starts_with("--print=")
+                        || a.starts_with("--explain=")
+                }) || (str_args.len() == 2 && matches!(str_args[0], "--print" | "--explain")));
+        }
+        "cargo" => {
+            // Walk only known valueless/inline global flags so `-C <dir>` or
+            // `--manifest-path metadata build` cannot masquerade as a read-only subcommand.
+            let mut idx = 0;
+            let mut global_locked = false;
+            while idx < str_args.len() {
+                let a = str_args[idx];
+                if matches!(a, "--locked" | "--frozen") {
+                    global_locked = true;
+                    idx += 1;
+                } else if matches!(
+                    a,
+                    "-q" | "--quiet" | "-v" | "-vv" | "--verbose" | "--offline"
+                ) || a.starts_with("--color=")
+                {
+                    idx += 1;
+                } else if matches!(a, "-V" | "--version" | "-h" | "--help" | "--list")
+                    && idx + 1 == str_args.len()
+                {
+                    return true;
+                } else if a.starts_with('-') {
+                    return false;
+                } else {
+                    break;
+                }
+            }
+            let Some(&sub) = str_args.get(idx) else {
+                return false;
+            };
+            let rest = &str_args[idx + 1..];
+            let has_lock_guard = global_locked
+                || rest.iter().any(|a| matches!(*a, "--locked" | "--frozen"));
+            return match sub {
+                "locate-project" | "verify-project" | "read-manifest" | "version" | "help" => true,
+                "metadata" => {
+                    has_lock_guard || rest.contains(&"--no-deps")
+                }
+                "tree" | "pkgid" => has_lock_guard,
+                _ => false,
+            };
+        }
+        "docker" => {
+            let first = str_args.first().copied();
+            let second = str_args.get(1).copied();
+            return match (first, second) {
+                (Some("ps" | "images" | "inspect" | "logs" | "version" | "info"), _) => true,
+                (Some("network" | "volume"), Some("ls" | "inspect")) => true,
+                (Some("compose"), Some("ps" | "images" | "logs")) => true,
+                (Some("compose"), Some("config")) => !str_args[2..].iter().any(|a| {
+                    matches!(*a, "-o" | "--output")
+                        || a.starts_with("-o=")
+                        || a.starts_with("--output=")
+                }),
+                _ => false,
+            };
+        }
+        "gh" => {
+            let first = str_args.first().copied();
+            let second = str_args.get(1).copied();
+            return matches!(
+                (first, second),
+                (Some("status"), _)
+                    | (Some("auth"), Some("status"))
+                    | (Some("pr"), Some("view" | "list" | "status" | "diff" | "checks"))
+                    | (Some("issue"), Some("view" | "list" | "status"))
+                    | (Some("repo" | "run" | "release"), Some("view" | "list"))
+            );
+        }
+        "kubectl" => {
+            let first = str_args.first().copied();
+            let second = str_args.get(1).copied();
+            return matches!(
+                (first, second),
+                (
+                    Some("get" | "describe" | "logs" | "cluster-info" | "version"),
+                    _
+                ) | (Some("config"), Some("view" | "current-context" | "get-contexts"))
+            );
+        }
+        "npm" | "pnpm" | "yarn" => {
+            let first = str_args.first().copied();
+            let second = str_args.get(1).copied();
+            return matches!(
+                (first, second),
+                (
+                    Some(
+                        "ls" | "list"
+                            | "outdated"
+                            | "view"
+                            | "info"
+                            | "why"
+                            | "root"
+                            | "prefix"
+                            | "bin"
+                    ),
+                    _
+                ) | (Some("config"), Some("get" | "list"))
+            );
+        }
+        "pip" | "pip3" => {
+            return matches!(
+                str_args.first().copied(),
+                Some("list" | "show" | "freeze" | "check")
+            );
+        }
+        "uv" => {
+            let first = str_args.first().copied();
+            let second = str_args.get(1).copied();
+            return matches!(
+                (first, second),
+                (Some("version" | "--version" | "-V"), _)
+                    | (Some("pip"), Some("list" | "show" | "freeze" | "check"))
+                    | (Some("python" | "tool"), Some("list"))
+            );
+        }
+        "go" => {
+            return match str_args.first().copied() {
+                Some("version") => true,
+                Some("env") => !str_args[1..].iter().any(|a| {
+                    matches!(*a, "-w" | "-u")
+                        || a.starts_with("-w=")
+                        || a.starts_with("-u=")
+                }),
+                _ => false,
+            };
+        }
+        "dotnet" => {
+            return str_args.len() == 1
+                && matches!(
+                    str_args[0],
+                    "--info" | "--list-sdks" | "--list-runtimes" | "--version"
+                );
+        }
+        "sc" => {
+            return matches!(
+                str_args.first().copied(),
+                Some("query" | "queryex" | "qc")
+            );
+        }
+        "git" => {}
+        _ => return false,
     }
 
     let mut i = 0;
@@ -2925,6 +3101,7 @@ pub(super) fn is_readonly_external(cmd_name: &str, args: &[OsString]) -> bool {
 impl ShellCommand for ExternalWinCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.stats.used_external.store(true, Ordering::Relaxed);
+        self.ctx.record_fallback_from_env(context.state.env_vars());
         let command_name = self.command_name.clone();
         let ctx = self.ctx.clone();
         let deadline = self.deadline;
@@ -3095,6 +3272,7 @@ thread_local! {
     /// `#[tokio::test]` defaults to a current-thread runtime, so the test body
     /// and the dispatch run on the same thread while parallel tests stay isolated.
     static DIRECT_BUILTIN_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DIRECT_EXTERNAL_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -3107,15 +3285,29 @@ pub(super) fn reset_direct_builtin_hits() {
     DIRECT_BUILTIN_HITS.with(|hits| hits.set(0));
 }
 
+#[cfg(test)]
+pub(super) fn direct_external_hits() -> usize {
+    DIRECT_EXTERNAL_HITS.with(|hits| hits.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_direct_external_hits() {
+    DIRECT_EXTERNAL_HITS.with(|hits| hits.set(0));
+}
+
 /// Assembles a `RunOutput` from the shared stats, matching the deno path's
 /// field population exactly.
 fn direct_run_output(
     start: Instant,
     exit_code: i32,
     stdout: String,
-    stderr: String,
+    mut stderr: String,
     stats: &ExecStats,
 ) -> RunOutput {
+    crate::encoding::append_lossy_encoding_warning(
+        &mut stderr,
+        stats.lossy_replacements.load(Ordering::Relaxed),
+    );
     let elapsed = start.elapsed();
     RunOutput {
         stdout,
@@ -3134,6 +3326,216 @@ fn direct_run_output(
         web_hits: stats.web_hits.load(Ordering::Relaxed),
         web_cached_hits: stats.web_cached_hits.load(Ordering::Relaxed),
     }
+}
+
+fn is_reserved_shell_command(lower: &str) -> bool {
+    matches!(
+        lower,
+        "source"
+            | "."
+            | "eval"
+            | "command"
+            | "builtin"
+            | "type"
+            | "read"
+            | "shift"
+            | "return"
+            | "break"
+            | "continue"
+            | "local"
+            | "declare"
+            | "readonly"
+            | "trap"
+            | "umask"
+            | "jobs"
+            | "fg"
+            | "bg"
+            | "wait"
+            | "kill"
+            | "pushd"
+            | "popd"
+            | "dirs"
+            | "alias"
+            | "unalias"
+            | "ulimit"
+            | "exec"
+            | "let"
+            | "getopts"
+            | "mktemp"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_direct_external(
+    simple: &(String, Vec<String>),
+    cwd: &Path,
+    root: Option<&Path>,
+    start: Instant,
+    timeout_ms: Option<u64>,
+    cancel: Option<&CancelHandle>,
+) -> anyhow::Result<Option<RunOutput>> {
+    let (name, args) = simple;
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let lower = name.to_ascii_lowercase();
+    if is_reserved_shell_command(&lower) {
+        return Ok(None);
+    }
+    if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
+        if spec.control_flow || !is_builtin_opted_out_env(spec, None) {
+            return Ok(None);
+        }
+    }
+    // Preserve live FASTSH_NO_BUILTIN propagation to nested child processes.
+    if std::env::var_os("FASTSH_NO_BUILTIN").is_some() {
+        return Ok(None);
+    }
+
+    let stats = Arc::new(ExecStats::default());
+    stats.used_external.store(true, Ordering::Relaxed);
+    #[cfg(test)]
+    DIRECT_EXTERNAL_HITS.with(|hits| hits.set(hits.get() + 1));
+
+    if cancel.is_some_and(CancelHandle::is_cancelled) {
+        return Ok(Some(direct_run_output(
+            start,
+            124,
+            String::new(),
+            String::new(),
+            &stats,
+        )));
+    }
+    if timeout_ms == Some(0) {
+        stats.timed_out.store(true, Ordering::Release);
+        stats.abort_flag.store(true, Ordering::Release);
+        return Ok(Some(direct_run_output(
+            start,
+            124,
+            String::new(),
+            String::new(),
+            &stats,
+        )));
+    }
+
+    let watch = cancel.is_some() || timeout_ms.is_some();
+    let abort_event = if watch {
+        runner_win::create_manual_reset_event().ok().map(Arc::new)
+    } else {
+        None
+    };
+    let deadline = timeout_ms.map(|ms| start + Duration::from_millis(ms));
+    let name_owned = name.clone();
+    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let cwd_owned = cwd.to_path_buf();
+    let inv_root = root.map(|p| p.to_path_buf()).unwrap_or_else(|| cwd.to_path_buf());
+    let stats_for_ext = stats.clone();
+    let abort_ev_for_ext = abort_event.clone();
+    let proc_env = runner_win::cached_process_env_ref();
+
+    let mut handle = tokio::task::spawn_blocking(move || -> (i32, String, String) {
+        let exe = match runner_win::resolve_executable(OsStr::new(&name_owned), &cwd_owned, proc_env) {
+            Ok(p) => p,
+            Err(msg) => {
+                let code = if msg.contains("command not found") { 127 } else { 1 };
+                return (code, String::new(), format!("{msg}\n"));
+            }
+        };
+        let res = runner_win::run_external::<std::io::Empty>(
+            &exe,
+            &os_args,
+            &cwd_owned,
+            proc_env,
+            None,
+            deadline,
+            &stats_for_ext.abort_flag,
+            abort_ev_for_ext.as_deref(),
+        );
+        if !is_readonly_external(&name_owned, &os_args) {
+            workspace_cache::global().invalidate_tree(&inv_root);
+        }
+        match res {
+            Ok(ext) => {
+                if ext.reaped_helpers > 0 {
+                    stats_for_ext
+                        .reaped_helpers
+                        .fetch_add(ext.reaped_helpers, Ordering::Relaxed);
+                }
+                if ext.timed_out {
+                    stats_for_ext.timed_out.store(true, Ordering::Relaxed);
+                }
+                let pref = crate::encoding::fallback_preference_from_env_map(None);
+                let dec_out = crate::encoding::decode_vec_smart(ext.stdout, pref, true);
+                let dec_err = crate::encoding::decode_vec_smart(ext.stderr, pref, true);
+                let lost = dec_out.invalid_sequences + dec_err.invalid_sequences;
+                if lost > 0 {
+                    stats_for_ext
+                        .lossy_replacements
+                        .fetch_add(lost, Ordering::Relaxed);
+                }
+                (ext.exit_code, dec_out.text, dec_err.text)
+            }
+            Err(msg) => (1, String::new(), format!("{msg}\n")),
+        }
+    });
+
+    let (exit_code, stdout, stderr) = if !watch {
+        handle
+            .await
+            .map_err(|e| anyhow::anyhow!("direct external task failed: {e}"))?
+    } else {
+        enum RaceOutcome {
+            Done(Result<(i32, String, String), tokio::task::JoinError>),
+            Cancelled,
+            TimedOut,
+        }
+        let cancel_fut = async {
+            match cancel {
+                Some(c) => c.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let timeout_fut = async {
+            match timeout_ms {
+                Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let outcome = tokio::select! {
+            res = &mut handle => RaceOutcome::Done(res),
+            _ = cancel_fut => RaceOutcome::Cancelled,
+            _ = timeout_fut => RaceOutcome::TimedOut,
+        };
+        match outcome {
+            RaceOutcome::Done(res) => res
+                .map_err(|e| anyhow::anyhow!("direct external task failed: {e}"))?,
+            aborted @ (RaceOutcome::Cancelled | RaceOutcome::TimedOut) => {
+                if matches!(aborted, RaceOutcome::TimedOut) {
+                    stats.timed_out.store(true, Ordering::Release);
+                }
+                stats.abort_flag.store(true, Ordering::Release);
+                if let Some(ref ev) = abort_event {
+                    runner_win::signal_event(ev);
+                }
+                match tokio::time::timeout(Duration::from_millis(120), &mut handle).await {
+                    Ok(Ok((_, out, err))) => (124, out, err),
+                    Ok(Err(join_err)) => return Err(join_err.into()),
+                    Err(_elapsed) => (124, String::new(), String::new()),
+                }
+            }
+        }
+    };
+
+    let exit_code = if stats.timed_out.load(Ordering::Relaxed)
+        || stats.abort_flag.load(Ordering::Relaxed)
+    {
+        124
+    } else {
+        exit_code
+    };
+    Ok(Some(direct_run_output(
+        start, exit_code, stdout, stderr, &stats,
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3208,11 +3610,14 @@ async fn try_direct_builtin(
         abort_event: abort_event.clone(),
         allowed_read_files: Arc::clone(allowed_read_files),
     };
-    let direct_env = if spec.needs_process_env {
+    let live_fallback_pref = crate::encoding::fallback_preference_from_env_map(None);
+    ctx.set_fallback_pref(live_fallback_pref);
+    let mut direct_env = if spec.needs_process_env {
         runner_win::cached_process_env()
     } else {
         HashMap::new()
     };
+    sync_live_env_var(&mut direct_env, "FASTSH_FALLBACK_ENCODING");
     let (mut exit_code, mut stdout, mut stderr, mut used_external) =
         if spec.direct_tier == DirectTier::Instant {
             dispatch_subcommand(&lower, &args, cwd, &direct_env, &ctx, None)
@@ -3326,8 +3731,21 @@ async fn try_direct_builtin(
                         stats.timed_out.store(true, Ordering::Relaxed);
                     }
                     exit_code = ext.exit_code;
-                    stdout = String::from_utf8_lossy(&ext.stdout).into_owned();
-                    let ext_err = String::from_utf8_lossy(&ext.stderr);
+                    let dec_out = crate::encoding::decode_vec_smart(
+                        ext.stdout,
+                        ctx.fallback_preference(),
+                        true,
+                    );
+                    let dec_err = crate::encoding::decode_vec_smart(
+                        ext.stderr,
+                        ctx.fallback_preference(),
+                        true,
+                    );
+                    ctx.record_lossy_replacements(
+                        dec_out.invalid_sequences + dec_err.invalid_sequences,
+                    );
+                    stdout = dec_out.text;
+                    let ext_err = dec_err.text;
                     stderr = format!(
                         "[fastsh: {reason} — falling back to external '{lower_owned}']\n{ext_err}"
                     );
@@ -3459,6 +3877,20 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         {
             return Ok(out);
         }
+        if let Some(simple) = literal_simple_command(&list) {
+            if let Some(out) = try_direct_external(
+                &simple,
+                &resolved_cwd,
+                root_owned.as_deref(),
+                start,
+                timeout_ms,
+                cancel.as_ref(),
+            )
+            .await?
+            {
+                return Ok(out);
+            }
+        }
     }
     uppercase_var_names(&mut list);
     let rewrite_table = rewrite_shell_words(&mut list);
@@ -3475,20 +3907,10 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     let abort_event = runner_win::create_manual_reset_event().ok().map(Arc::new);
 
     let mut env_vars = runner_win::cached_process_env();
-    if let Some(live_val) = std::env::var_os("FASTSH_NO_BUILTIN") {
-        let stale_key = env_vars
-            .keys()
-            .find(|existing| {
-                existing
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case("FASTSH_NO_BUILTIN")
-            })
-            .cloned();
-        if let Some(sk) = stale_key {
-            env_vars.remove(&sk);
-        }
-        env_vars.insert(OsString::from("FASTSH_NO_BUILTIN"), live_val);
+    if std::env::var_os("FASTSH_NO_BUILTIN").is_some() {
+        sync_live_env_var(&mut env_vars, "FASTSH_NO_BUILTIN");
     }
+    sync_live_env_var(&mut env_vars, "FASTSH_FALLBACK_ENCODING");
     if let Some(extra) = extra_env {
         for (k, v) in extra {
             let stale_key = env_vars
@@ -3526,9 +3948,11 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         abort_event: abort_event.clone(),
         allowed_read_files,
     };
+    ctx.record_fallback_from_env(&env_vars);
+    let ctx_for_decode = ctx.clone();
 
-    let (exit_code, stdout, stderr) =
-        tokio::task::spawn_blocking(move || -> anyhow::Result<(i32, String, String)> {
+    let (exit_code, stdout_bytes, stderr_bytes) =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<(i32, Vec<u8>, Vec<u8>)> {
             let local = tokio::task::LocalSet::new();
             handle.block_on(local.run_until(async move {
                 let custom_commands = build_custom_commands(&ctx, &ast_info, deadline, &rewrite_table);
@@ -3551,8 +3975,16 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                 let (stdout_r, stdout_w) = pipe();
                 let (stderr_r, stderr_w) = pipe();
 
-                let stdout_handle = stdout_r.pipe_to_string_handle();
-                let stderr_handle = stderr_r.pipe_to_string_handle();
+                let stdout_handle = tokio::task::spawn_blocking(move || {
+                    let mut buf = Vec::new();
+                    let _ = stdout_r.pipe_to(&mut buf);
+                    buf
+                });
+                let stderr_handle = tokio::task::spawn_blocking(move || {
+                    let mut buf = Vec::new();
+                    let _ = stderr_r.pipe_to(&mut buf);
+                    buf
+                });
 
                 let exec_fut = execute_with_pipes(list, state, stdin, stdout_w, stderr_w);
                 let cancel_task = cancel.as_ref().map(|c| {
@@ -3643,7 +4075,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                 let (stdout, stderr) = if aborted {
                     let mut stdout_handle = stdout_handle;
                     let mut stderr_handle = stderr_handle;
-                    let out_s = match tokio::time::timeout(
+                    let out_b = match tokio::time::timeout(
                         Duration::from_millis(60),
                         &mut stdout_handle,
                     )
@@ -3652,10 +4084,10 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                         Ok(res) => res.unwrap_or_default(),
                         Err(_) => {
                             stdout_handle.abort();
-                            String::new()
+                            Vec::new()
                         }
                     };
-                    let err_s = match tokio::time::timeout(
+                    let err_b = match tokio::time::timeout(
                         Duration::from_millis(60),
                         &mut stderr_handle,
                     )
@@ -3664,10 +4096,10 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                         Ok(res) => res.unwrap_or_default(),
                         Err(_) => {
                             stderr_handle.abort();
-                            String::new()
+                            Vec::new()
                         }
                     };
-                    (out_s, err_s)
+                    (out_b, err_b)
                 } else {
                     (
                         stdout_handle.await.unwrap_or_default(),
@@ -3678,6 +4110,18 @@ async fn run_command_with_root_env_and_files_cancel_opts(
             }))
         })
         .await??;
+
+    let final_pref = ctx_for_decode.fallback_preference();
+    let dec_out = crate::encoding::decode_vec_smart(stdout_bytes, final_pref, true);
+    let dec_err = crate::encoding::decode_vec_smart(stderr_bytes, final_pref, true);
+    ctx_for_decode
+        .record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
+    let stdout = dec_out.text;
+    let mut stderr = dec_err.text;
+    crate::encoding::append_lossy_encoding_warning(
+        &mut stderr,
+        stats.lossy_replacements.load(Ordering::Relaxed),
+    );
 
     // Post-execution cache invalidation for shell output redirects (`>` / `>>`).
     for p in &output_redirects {
@@ -3717,7 +4161,24 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     })
 }
 
-fn run_with_captured_pipes<F>(stdin_opt: Option<ShellPipeReader>, f: F) -> (i32, String, String)
+fn sync_live_env_var(env_vars: &mut HashMap<OsString, OsString>, name: &str) {
+    let stale_key = env_vars
+        .keys()
+        .find(|existing| existing.to_string_lossy().eq_ignore_ascii_case(name))
+        .cloned();
+    if let Some(sk) = stale_key {
+        env_vars.remove(&sk);
+    }
+    if let Some(live_val) = std::env::var_os(name) {
+        env_vars.insert(OsString::from(name), live_val);
+    }
+}
+
+fn run_with_captured_pipes<F>(
+    ctx: &ExecCtx,
+    stdin_opt: Option<ShellPipeReader>,
+    f: F,
+) -> (i32, String, String)
 where
     F: FnOnce(ShellPipeReader, &mut ShellPipeWriter, &mut ShellPipeWriter) -> i32,
 {
@@ -3751,11 +4212,11 @@ where
         drop(err_w);
         let out_bytes = t_out.join().unwrap_or_default();
         let err_bytes = t_err.join().unwrap_or_default();
-        (
-            code,
-            String::from_utf8_lossy(&out_bytes).into_owned(),
-            String::from_utf8_lossy(&err_bytes).into_owned(),
-        )
+        let pref = ctx.fallback_preference();
+        let dec_out = crate::encoding::decode_vec_smart(out_bytes, pref, true);
+        let dec_err = crate::encoding::decode_vec_smart(err_bytes, pref, true);
+        ctx.record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
+        (code, dec_out.text, dec_err.text)
     })
 }
 
@@ -3817,12 +4278,13 @@ pub(crate) fn dispatch_subcommand(
         workspace_cache::global().invalidate_tree(ctx.root.as_deref().unwrap_or(cwd));
     }
     match res {
-        Ok(ext) => (
-            ext.exit_code,
-            String::from_utf8_lossy(&ext.stdout).into_owned(),
-            String::from_utf8_lossy(&ext.stderr).into_owned(),
-            true,
-        ),
+        Ok(ext) => {
+            let pref = crate::encoding::fallback_preference_from_env_map(Some(env));
+            let dec_out = crate::encoding::decode_vec_smart(ext.stdout, pref, true);
+            let dec_err = crate::encoding::decode_vec_smart(ext.stderr, pref, true);
+            ctx.record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
+            (ext.exit_code, dec_out.text, dec_err.text, true)
+        }
         Err(msg) => (1, String::new(), format!("{msg}\n"), true),
     }
 }

@@ -214,11 +214,14 @@ type PathCacheMap = HashMap<PathCacheKey, CachedPathEntry>;
 static PATH_CACHE: OnceLock<Mutex<PathCacheMap>> = OnceLock::new();
 static ENV_CACHE: OnceLock<HashMap<OsString, OsString>> = OnceLock::new();
 
+/// Returns a borrowed reference to the cached process environment snapshot (zero cloning).
+pub fn cached_process_env_ref() -> &'static HashMap<OsString, OsString> {
+    ENV_CACHE.get_or_init(|| std::env::vars_os().collect())
+}
+
 /// Returns a cached snapshot of the process environment to avoid scanning PEB on every job.
 pub fn cached_process_env() -> HashMap<OsString, OsString> {
-    ENV_CACHE
-        .get_or_init(|| std::env::vars_os().collect())
-        .clone()
+    cached_process_env_ref().clone()
 }
 
 fn hash_os_str(s: &OsStr) -> u64 {
@@ -606,6 +609,12 @@ struct CachedEnvBlock {
 }
 
 fn build_env_block_cached(env: &HashMap<OsString, OsString>) -> Arc<Vec<u16>> {
+    if std::ptr::eq(env, cached_process_env_ref()) {
+        static DEFAULT_ENV_BLOCK: OnceLock<Arc<Vec<u16>>> = OnceLock::new();
+        return DEFAULT_ENV_BLOCK
+            .get_or_init(|| Arc::new(build_env_block(env)))
+            .clone();
+    }
     static ENV_BLOCK_CACHE: OnceLock<parking_lot::Mutex<Option<CachedEnvBlock>>> = OnceLock::new();
     let cache = ENV_BLOCK_CACHE.get_or_init(|| parking_lot::Mutex::new(None));
     {

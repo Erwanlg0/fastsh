@@ -136,7 +136,10 @@ pub(crate) fn run_jq_sync(
                     }
                 }
             };
-            let raw_text = String::from_utf8_lossy(&raw_bytes);
+            let decoded =
+                crate::encoding::decode_vec_smart(raw_bytes, ctx.fallback_preference(), true);
+            ctx.record_lossy_replacements(decoded.invalid_sequences);
+            let raw_text = decoded.text;
             let text = raw_text.strip_prefix('\u{feff}').unwrap_or(&raw_text);
             let de = serde_json::Deserializer::from_str(text).into_iter::<Value>();
             for item in de {
@@ -1814,8 +1817,9 @@ pub(crate) fn run_outline_sync(
         if memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_some() {
             continue;
         }
-        let text_cow = String::from_utf8_lossy(&bytes);
-        let text = text_cow.strip_prefix('\u{feff}').unwrap_or(&text_cow);
+        let decoded = crate::encoding::decode_bytes_smart(&bytes, ctx.fallback_preference(), true);
+        ctx.record_lossy_replacements(decoded.invalid_sequences);
+        let text = decoded.text.strip_prefix('\u{feff}').unwrap_or(&decoded.text);
         let disp = format_path_display(cwd, &file);
         for (idx, line) in text.lines().enumerate() {
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
@@ -1968,7 +1972,10 @@ pub(crate) fn run_slice_sync(
                 if idx > 0 {
                     out.push('\n');
                 }
-                let text = String::from_utf8_lossy(&bytes);
+                let decoded =
+                    crate::encoding::decode_bytes_smart(&bytes, ctx.fallback_preference(), true);
+                ctx.record_lossy_replacements(decoded.invalid_sequences);
+                let text = decoded.text;
                 let lines: Vec<&str> = text.lines().collect();
                 if lines.is_empty() || start_l > lines.len() {
                     out.push_str(&format!(

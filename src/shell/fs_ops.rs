@@ -123,8 +123,9 @@ pub(crate) fn read_text_inputs(
                 }
             }
         };
-        let s = String::from_utf8_lossy(&data);
-        for line in s.lines() {
+        let decoded = crate::encoding::decode_bytes_smart(&data, ctx.fallback_preference(), true);
+        ctx.record_lossy_replacements(decoded.invalid_sequences);
+        for line in decoded.text.lines() {
             lines.push(line.to_string());
         }
     }
@@ -575,29 +576,31 @@ pub(super) fn run_cat_sync(
         };
 
         let mut reader = reader;
-        let mut line = String::new();
+        let mut raw_line = Vec::new();
         loop {
-            line.clear();
-            match reader.read_line(&mut line) {
+            raw_line.clear();
+            match reader.read_until(b'\n', &mut raw_line) {
                 Ok(0) => break,
                 Ok(_) => {
-                    let is_blank = line == "\n" || line == "\r\n";
+                    let is_blank = raw_line == b"\n" || raw_line == b"\r\n";
                     if squeeze_blank && is_blank && prev_blank {
                         continue;
                     }
                     prev_blank = is_blank;
                     if number_nonblank {
                         if is_blank {
-                            let _ = stdout.write_all(line.as_bytes());
+                            let _ = stdout.write_all(&raw_line);
                         } else {
-                            let _ = stdout.write_all(format!("{line_num:6}\t{line}").as_bytes());
+                            let _ = stdout.write_all(format!("{line_num:6}\t").as_bytes());
+                            let _ = stdout.write_all(&raw_line);
                             line_num += 1;
                         }
                     } else if number_all {
-                        let _ = stdout.write_all(format!("{line_num:6}\t{line}").as_bytes());
+                        let _ = stdout.write_all(format!("{line_num:6}\t").as_bytes());
+                        let _ = stdout.write_all(&raw_line);
                         line_num += 1;
                     } else {
-                        let _ = stdout.write_all(line.as_bytes());
+                        let _ = stdout.write_all(&raw_line);
                     }
                 }
                 Err(e) => {

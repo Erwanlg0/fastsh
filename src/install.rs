@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use serde_json::{json, Map, Value};
 
@@ -42,6 +43,127 @@ pub struct HomePaths {
     pub pi_agent_home: PathBuf,
     /// Oh-My-Pi agent directory: `PI_CONFIG_DIR` (default `.omp`) + optional `OMP_PROFILE` -> `.../agent`.
     pub omp_agent_home: PathBuf,
+    /// Optional explicit DSH profile name (`DSH_PROFILE` or `--profile <name>`).
+    pub dsh_profile: Option<String>,
+}
+
+fn validate_dsh_profile_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.ends_with('.')
+        || trimmed.len() > 64
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn dsh_profile_label(profile: &str) -> Cow<'static, str> {
+    match profile.to_ascii_lowercase().as_str() {
+        "web" => Cow::Borrowed("DSH"),
+        "desktop" => Cow::Borrowed("DSH Desktop"),
+        "tui" => Cow::Borrowed("DSH TUI"),
+        "headless" => Cow::Borrowed("DSH Headless"),
+        _ => Cow::Owned(format!("DSH ({profile})")),
+    }
+}
+
+fn dsh_profile_rank(profile: &str) -> u8 {
+    match profile.to_ascii_lowercase().as_str() {
+        "desktop" => 0,
+        "web" => 1,
+        "tui" => 2,
+        "headless" => 3,
+        _ => 4,
+    }
+}
+
+/// Discovers DSH profiles under `<user_profile>/.dsh/profiles/*`.
+///
+/// Precedence:
+/// 1. Explicit `pinned_profile` (`--profile` or `DSH_PROFILE`) when `honor_pinned` is true.
+/// 2. Every profile subdirectory containing `cordis.patch.yml` (sorted most-recently-modified first).
+/// 3. Existing profile subdirectories without `cordis.patch.yml` yet (sorted most-recently-modified first).
+/// 4. Fallback to `web` (`detected = dsh_dir.is_dir()`).
+fn discover_dsh_profiles(
+    dsh_profiles: &Path,
+    dsh_dir: &Path,
+    file_name: &str,
+    pinned_profile: Option<&str>,
+    honor_pinned: bool,
+) -> Vec<(Cow<'static, str>, PathBuf, bool)> {
+    if honor_pinned {
+        if let Some(pinned) = pinned_profile.and_then(validate_dsh_profile_name) {
+            let prof_dir = dsh_profiles.join(&pinned);
+            let path = prof_dir.join(file_name);
+            let detected = path.is_file() || prof_dir.is_dir() || dsh_dir.is_dir();
+            return vec![(dsh_profile_label(&pinned), path, detected)];
+        }
+    }
+
+    let mut with_cfg: Vec<(SystemTime, u8, String, PathBuf)> = Vec::new();
+    let mut dirs_only: Vec<(SystemTime, u8, String, PathBuf)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(dsh_profiles) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let Some(raw_name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Some(profile) = validate_dsh_profile_name(&raw_name) else {
+                continue;
+            };
+            let prof_dir = entry.path();
+            let cfg_path = prof_dir.join(file_name);
+            let rank = dsh_profile_rank(&profile);
+            if cfg_path.is_file() {
+                let mtime = fs::metadata(&cfg_path)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                with_cfg.push((mtime, rank, profile, cfg_path));
+            } else {
+                let mtime = fs::metadata(&prof_dir)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                dirs_only.push((mtime, rank, profile, cfg_path));
+            }
+        }
+    }
+
+    let sort_profiles = |rows: &mut Vec<(SystemTime, u8, String, PathBuf)>| {
+        rows.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.to_ascii_lowercase().cmp(&b.2.to_ascii_lowercase()))
+        });
+    };
+
+    if !with_cfg.is_empty() {
+        sort_profiles(&mut with_cfg);
+        return with_cfg
+            .into_iter()
+            .map(|(_, _, profile, path)| (dsh_profile_label(&profile), path, true))
+            .collect();
+    }
+    if !dirs_only.is_empty() {
+        sort_profiles(&mut dirs_only);
+        return dirs_only
+            .into_iter()
+            .map(|(_, _, profile, path)| (dsh_profile_label(&profile), path, true))
+            .collect();
+    }
+
+    let default_path = dsh_profiles.join("web").join(file_name);
+    vec![(Cow::Borrowed("DSH"), default_path, dsh_dir.is_dir())]
 }
 
 fn resolve_omp_agent_home(
@@ -153,6 +275,9 @@ impl HomePaths {
             pi_config_dir.as_deref(),
             omp_profile.as_deref(),
         );
+        let dsh_profile = std::env::var("DSH_PROFILE")
+            .ok()
+            .and_then(|v| validate_dsh_profile_name(&v));
         Ok(Self {
             user_profile,
             appdata,
@@ -162,6 +287,7 @@ impl HomePaths {
             codex_home,
             pi_agent_home,
             omp_agent_home,
+            dsh_profile,
         })
     }
 
@@ -190,7 +316,7 @@ impl HomePaths {
 struct AgentTarget {
     id: &'static str,
     canonical_name: &'static str,
-    name: &'static str,
+    name: Cow<'static, str>,
     default_preset: Option<&'static str>,
     config_path: PathBuf,
     detected: bool,
@@ -208,6 +334,10 @@ fn resolve_config_file(dir: &Path, file_name: &str, preferred_alt: Option<&str>)
 }
 
 fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
+    detect_targets_with_opts(homes, true)
+}
+
+fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Vec<AgentTarget> {
     let mut targets = Vec::new();
 
     for spec in AGENTS {
@@ -224,7 +354,7 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
                     targets.push(AgentTarget {
                         id: spec.id,
                         canonical_name: spec.display_name,
-                        name: cfg.label,
+                        name: Cow::Borrowed(cfg.label),
                         default_preset: spec.default_preset,
                         config_path: agy_cfg_file,
                         detected: true,
@@ -234,7 +364,7 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
                         targets.push(AgentTarget {
                             id: spec.id,
                             canonical_name: spec.display_name,
-                            name: "Antigravity IDE",
+                            name: Cow::Borrowed("Antigravity IDE"),
                             default_preset: spec.default_preset,
                             config_path: agy_ide_file,
                             detected: true,
@@ -245,7 +375,7 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
                     targets.push(AgentTarget {
                         id: spec.id,
                         canonical_name: spec.display_name,
-                        name: cfg.label,
+                        name: Cow::Borrowed(cfg.label),
                         default_preset: spec.default_preset,
                         config_path: agy_ide_file.clone(),
                         detected: agy_ide_file.is_file() || agy_ide_dir.is_dir(),
@@ -256,24 +386,22 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
             DetectMode::DshProfiles => {
                 let dsh_profiles = homes.join_rel(cfg.base, cfg.rel_dir);
                 let dsh_dir = dsh_profiles.parent().unwrap_or(&homes.user_profile);
-                let dsh_specs = [(cfg.label, "web"), ("DSH TUI", "tui"), ("DSH Headless", "headless")];
-                let any_dsh_cfg = dsh_specs
-                    .iter()
-                    .any(|(_, p)| dsh_profiles.join(p).join(cfg.file_name).is_file());
-                for (name, profile) in dsh_specs {
-                    let path = dsh_profiles.join(profile).join(cfg.file_name);
-                    let detected = path.is_file() || (profile == "web" && dsh_dir.is_dir() && !any_dsh_cfg);
-                    if path.is_file() || profile == "web" {
-                        targets.push(AgentTarget {
-                            id: spec.id,
-                            canonical_name: spec.display_name,
-                            name,
-                            default_preset: spec.default_preset,
-                            config_path: path,
-                            detected,
-                            kind: cfg.kind,
-                        });
-                    }
+                for (name, path, detected) in discover_dsh_profiles(
+                    &dsh_profiles,
+                    dsh_dir,
+                    cfg.file_name,
+                    homes.dsh_profile.as_deref(),
+                    honor_pinned_profile,
+                ) {
+                    targets.push(AgentTarget {
+                        id: spec.id,
+                        canonical_name: spec.display_name,
+                        name,
+                        default_preset: spec.default_preset,
+                        config_path: path,
+                        detected,
+                        kind: cfg.kind,
+                    });
                 }
             }
             DetectMode::FileOnly => {
@@ -282,7 +410,7 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
                 targets.push(AgentTarget {
                     id: spec.id,
                     canonical_name: spec.display_name,
-                    name: cfg.label,
+                    name: Cow::Borrowed(cfg.label),
                     default_preset: spec.default_preset,
                     detected: cfg_path.is_file(),
                     config_path: cfg_path,
@@ -299,7 +427,7 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
                 targets.push(AgentTarget {
                     id: spec.id,
                     canonical_name: spec.display_name,
-                    name: cfg.label,
+                    name: Cow::Borrowed(cfg.label),
                     default_preset: spec.default_preset,
                     detected: cfg_path.is_file() || detect_dir.is_dir(),
                     config_path: cfg_path,
@@ -853,14 +981,9 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool
                 });
             }
             AgentHookKind::DshGuard => {
-                let dsh_profiles = homes.join_rel(hook.base, hook.rel_path);
-                for profile in ["web", "tui", "headless"] {
-                    let cordis_path = dsh_profiles.join(profile).join(spec.config.file_name);
-                    let detected = targets.iter().any(|t| {
-                        t.detected
-                            && t.config_path == cordis_path
-                            && (dry_run || is_target_configured(t))
-                    });
+                for target in targets.iter().filter(|t| t.id == spec.id) {
+                    let cordis_path = target.config_path.clone();
+                    let detected = target.detected && (dry_run || is_target_configured(target));
                     hooks.push(HookTarget::Standalone {
                         agent: spec.id,
                         path: dsh_guard_path(&cordis_path),
@@ -888,7 +1011,7 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool
 
 #[allow(dead_code)]
 pub fn run_install(dry_run: bool, root: Option<&str>) -> Result<String, String> {
-    run_install_opts(dry_run, root, false, false, None)
+    run_install_opts(dry_run, root, false, false, None, None)
 }
 
 pub fn run_install_opts(
@@ -897,8 +1020,14 @@ pub fn run_install_opts(
     with_rules: bool,
     no_hooks: bool,
     only: Option<&[String]>,
+    profile: Option<&str>,
 ) -> Result<String, String> {
-    let homes = HomePaths::from_env()?;
+    let mut homes = HomePaths::from_env()?;
+    if let Some(raw_profile) = profile {
+        let valid = validate_dsh_profile_name(raw_profile)
+            .ok_or_else(|| format!("invalid --profile '{raw_profile}'"))?;
+        homes.dsh_profile = Some(valid);
+    }
     let current_exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
     let resolved_root = match root {
         Some(r) => Some(
@@ -1340,7 +1469,7 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
     }
     out.push_str("================\n\nAgents:\n");
 
-    let targets = detect_targets(homes);
+    let targets = detect_targets_with_opts(homes, false);
     for t in &targets {
         if !t.config_path.is_file() {
             out.push_str(&format!("  - {:<15} not found ({})\n", t.name, t.config_path.display()));
@@ -3566,6 +3695,7 @@ mod tests {
                 hermes_home: loc.join("hermes"),
                 pi_agent_home: loc.join("pi").join("agent"),
                 omp_agent_home: loc.join("omp").join("agent"),
+                dsh_profile: None,
             },
         )
     }
@@ -5230,6 +5360,66 @@ model:
         let after: Value = serde_json::from_str(&fs::read_to_string(&devin_cfg).unwrap()).unwrap();
         assert!(after["mcpServers"].get("fastsh").is_none());
         assert_eq!(after["mcpServers"]["rea"]["command"], "node.exe");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dsh_discovers_desktop_and_custom_profiles_honors_pinned_profile_and_rejects_traversal() {
+        let (base, mut homes) = temp_homes("dsh_desktop_profiles");
+        let dsh_profiles = homes.user_profile.join(".dsh").join("profiles");
+        let web_dir = dsh_profiles.join("web");
+        let desktop_dir = dsh_profiles.join("desktop");
+        let custom_dir = dsh_profiles.join("work");
+        fs::create_dir_all(&web_dir).unwrap();
+        fs::create_dir_all(&desktop_dir).unwrap();
+        fs::create_dir_all(&custom_dir).unwrap();
+
+        let web_cfg = web_dir.join("cordis.patch.yml");
+        let desktop_cfg = desktop_dir.join("cordis.patch.yml");
+        let custom_cfg = custom_dir.join("cordis.patch.yml");
+        fs::write(&web_cfg, "[]\n").unwrap();
+        fs::write(&desktop_cfg, "[]\n").unwrap();
+        fs::write(&custom_cfg, "[]\n").unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+
+        // 1. Dynamic discovery finds web, desktop, and custom profiles + installs hooks for all.
+        let only_dsh = ["dsh".to_string()];
+        let out = run_install_filtered(&homes, &exe, false, None, true, false, Some(&only_dsh))
+            .unwrap();
+        assert!(out.contains("DSH Desktop"), "out: {out}");
+        assert!(out.contains("DSH (work)"), "out: {out}");
+        assert!(dsh_cordis_has_fastsh(&fs::read_to_string(&desktop_cfg).unwrap()));
+        assert!(dsh_cordis_has_fastsh(&fs::read_to_string(&web_cfg).unwrap()));
+        assert!(dsh_cordis_has_fastsh(&fs::read_to_string(&custom_cfg).unwrap()));
+        assert!(dsh_guard_path(&desktop_cfg).is_file());
+        assert!(dsh_guard_path(&custom_cfg).is_file());
+
+        // 2. Uninstall removes fastsh from ALL discovered profiles even when dsh_profile is pinned.
+        homes.dsh_profile = Some("desktop".to_string());
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(!dsh_cordis_has_fastsh(&fs::read_to_string(&desktop_cfg).unwrap()));
+        assert!(!dsh_cordis_has_fastsh(&fs::read_to_string(&web_cfg).unwrap()));
+        assert!(!dsh_cordis_has_fastsh(&fs::read_to_string(&custom_cfg).unwrap()));
+        assert!(!dsh_guard_path(&desktop_cfg).exists());
+        assert!(!dsh_guard_path(&custom_cfg).exists());
+
+        // 3. Pinned profile (`DSH_PROFILE` / `--profile`) narrows install exclusively to `desktop`.
+        let pinned_out = run_install_filtered(&homes, &exe, false, None, false, true, Some(&only_dsh))
+            .unwrap();
+        assert!(pinned_out.contains("DSH Desktop"), "out: {pinned_out}");
+        assert!(dsh_cordis_has_fastsh(&fs::read_to_string(&desktop_cfg).unwrap()));
+        assert!(!dsh_cordis_has_fastsh(&fs::read_to_string(&web_cfg).unwrap()));
+        assert!(!dsh_cordis_has_fastsh(&fs::read_to_string(&custom_cfg).unwrap()));
+
+        // 4. Traversal and illegal profile names are rejected.
+        assert_eq!(validate_dsh_profile_name("../evil"), None);
+        assert_eq!(validate_dsh_profile_name("a/b"), None);
+        assert_eq!(validate_dsh_profile_name("a\\b"), None);
+        assert_eq!(validate_dsh_profile_name(""), None);
+        assert_eq!(validate_dsh_profile_name("desktop"), Some("desktop".to_string()));
+        assert!(run_install_opts(true, None, false, true, None, Some("../evil")).is_err());
+
         let _ = fs::remove_dir_all(&base);
     }
 }

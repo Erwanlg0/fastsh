@@ -152,26 +152,356 @@ pub(crate) fn to_grep_encoding(enc: &'static Encoding) -> Option<GrepEncoding> {
 pub(crate) fn fallback_encoding_from_env_map(
     env: Option<&HashMap<OsString, OsString>>,
 ) -> Option<&'static Encoding> {
-    if let Some(map) = env {
-        fallback_encoding_from_env_with_host(Some(map), None)
-    } else {
-        let host = std::env::var("FASTSH_FALLBACK_ENCODING").ok();
-        fallback_encoding_from_env_with_host(None, host.as_deref())
+    match fallback_preference_from_env_map(env) {
+        FallbackPreference::Explicit(enc) => Some(enc),
+        FallbackPreference::Disabled | FallbackPreference::Unset => None,
     }
 }
 
+/// Tri-state fallback encoding preference resolved from `FASTSH_FALLBACK_ENCODING`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FallbackPreference {
+    /// Explicit non-UTF-8 fallback encoding requested via `FASTSH_FALLBACK_ENCODING`.
+    Explicit(&'static Encoding),
+    /// Explicitly disabled (`none`, `utf-8`, empty, or invalid value in env).
+    Disabled,
+    /// Not set in the effective environment — callers may apply active Windows codepage fallback.
+    Unset,
+}
+
+/// Resolves `FASTSH_FALLBACK_ENCODING` into a tri-state [`FallbackPreference`].
+pub(crate) fn fallback_preference_from_env_map(
+    env: Option<&HashMap<OsString, OsString>>,
+) -> FallbackPreference {
+    if let Some(map) = env {
+        fallback_preference_from_env_with_host(Some(map), None)
+    } else {
+        let host = std::env::var("FASTSH_FALLBACK_ENCODING").ok();
+        fallback_preference_from_env_with_host(None, host.as_deref())
+    }
+}
+
+fn fallback_preference_from_env_with_host(
+    env: Option<&HashMap<OsString, OsString>>,
+    host_fallback: Option<&str>,
+) -> FallbackPreference {
+    let raw = match env {
+        Some(map) => match find_env_var_ci(map, "FASTSH_FALLBACK_ENCODING") {
+            Some(v) => v,
+            None => return FallbackPreference::Unset,
+        },
+        None => match host_fallback {
+            Some(v) => v.to_string(),
+            None => return FallbackPreference::Unset,
+        },
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return FallbackPreference::Disabled;
+    }
+    match resolve_encoding_mode(trimmed) {
+        Ok(EncodingMode::Explicit(enc)) if enc != UTF_8 => FallbackPreference::Explicit(enc),
+        Ok(EncodingMode::Auto) => FallbackPreference::Unset,
+        _ => FallbackPreference::Disabled,
+    }
+}
+
+#[cfg(test)]
 fn fallback_encoding_from_env_with_host(
     env: Option<&HashMap<OsString, OsString>>,
     host_fallback: Option<&str>,
 ) -> Option<&'static Encoding> {
-    let raw = match env {
-        Some(map) => find_env_var_ci(map, "FASTSH_FALLBACK_ENCODING")?,
-        None => host_fallback?.to_string(),
-    };
-    match resolve_encoding_mode(&raw) {
-        Ok(EncodingMode::Explicit(enc)) if enc != UTF_8 => Some(enc),
+    match fallback_preference_from_env_with_host(env, host_fallback) {
+        FallbackPreference::Explicit(enc) => Some(enc),
+        FallbackPreference::Disabled | FallbackPreference::Unset => None,
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetConsoleOutputCP() -> u32;
+    fn GetOEMCP() -> u32;
+    fn GetACP() -> u32;
+}
+
+/// Maps a Windows code page identifier to its corresponding `encoding_rs` encoding.
+pub(crate) fn windows_codepage_to_encoding(cp: u32) -> Option<&'static Encoding> {
+    match cp {
+        866 => Some(encoding_rs::IBM866),
+        874 => Some(encoding_rs::WINDOWS_874),
+        932 => Some(encoding_rs::SHIFT_JIS),
+        936 => Some(encoding_rs::GBK),
+        949 => Some(encoding_rs::EUC_KR),
+        950 => Some(encoding_rs::BIG5),
+        1250 => Some(encoding_rs::WINDOWS_1250),
+        1251 => Some(encoding_rs::WINDOWS_1251),
+        1252 => Some(encoding_rs::WINDOWS_1252),
+        1253 => Some(encoding_rs::WINDOWS_1253),
+        1254 => Some(encoding_rs::WINDOWS_1254),
+        1255 => Some(encoding_rs::WINDOWS_1255),
+        1256 => Some(encoding_rs::WINDOWS_1256),
+        1257 => Some(encoding_rs::WINDOWS_1257),
+        1258 => Some(encoding_rs::WINDOWS_1258),
+        54936 => Some(encoding_rs::GB18030),
         _ => None,
     }
+}
+
+/// Picks an automatic Windows fallback encoding from `(GetConsoleOutputCP, GetOEMCP, GetACP)`.
+///
+/// - Attached non-UTF-8 console code page wins first (e.g. `chcp 936`, `932`, `949`, `950`, `1252`).
+/// - Detached MCP stdio (`console_cp == 0`) or UTF-8 consoles (`65001`) fall back to a mapped
+///   OEM code page (`932`/`936`/`949`/`950`/`866`/`874`) or a CJK MBCS ANSI code page, avoiding
+///   blindly treating invalid UTF-8 as single-byte Windows-1252 on Western CP437/65001 hosts.
+pub(crate) fn detect_windows_codepage_encoding(
+    console_cp: u32,
+    oem_cp: u32,
+    acp: u32,
+) -> Option<&'static Encoding> {
+    if console_cp != 0 && console_cp != 65001 {
+        if let Some(enc) = windows_codepage_to_encoding(console_cp) {
+            return Some(enc);
+        }
+    }
+    if oem_cp != 0 && oem_cp != 65001 {
+        if let Some(enc) = windows_codepage_to_encoding(oem_cp) {
+            return Some(enc);
+        }
+    }
+    if matches!(acp, 932 | 936 | 949 | 950 | 54936) {
+        return windows_codepage_to_encoding(acp);
+    }
+    None
+}
+
+/// Returns the active Windows console/OEM/CJK-ACP fallback encoding, if any.
+pub(crate) fn system_console_encoding() -> Option<&'static Encoding> {
+    #[cfg(windows)]
+    {
+        let (console_cp, oem_cp, acp) = unsafe { (GetConsoleOutputCP(), GetOEMCP(), GetACP()) };
+        detect_windows_codepage_encoding(console_cp, oem_cp, acp)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Decoded UTF-8 text together with lossy-replacement diagnostics.
+pub(crate) struct DecodedText {
+    pub text: String,
+    /// Number of invalid UTF-8 byte sequences replaced with `U+FFFD` (excluding binary NUL streams
+    /// and literal `U+FFFD` sequences already present in the input).
+    pub invalid_sequences: usize,
+}
+
+fn decode_utf8_lossy_counted(bytes: &[u8], report_replacements: bool) -> DecodedText {
+    let mut out = String::with_capacity(bytes.len());
+    let mut rest = bytes;
+    let mut invalid_sequences = 0usize;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                out.push_str(valid);
+                break;
+            }
+            Err(err) => {
+                let (valid, after) = rest.split_at(err.valid_up_to());
+                // SAFETY: `valid_up_to()` is guaranteed to be a valid UTF-8 prefix.
+                out.push_str(unsafe { std::str::from_utf8_unchecked(valid) });
+                out.push('\u{FFFD}');
+                if report_replacements {
+                    invalid_sequences += 1;
+                }
+                match err.error_len() {
+                    Some(len) => rest = &after[len..],
+                    None => break,
+                }
+            }
+        }
+    }
+    DecodedText {
+        text: out,
+        invalid_sequences,
+    }
+}
+
+fn decode_utf16_if_text(body: &[u8], enc: &'static Encoding) -> Option<String> {
+    if !probe_needs_fallback(
+        &body[..body.len().min(FALLBACK_PROBE_BYTES)],
+        body.len() <= FALLBACK_PROBE_BYTES,
+        enc,
+        false,
+    ) {
+        return None;
+    }
+    let (cow, _) = enc.decode_without_bom_handling(body);
+    Some(cow.into_owned())
+}
+
+/// Decodes raw bytes to UTF-8 text strictly first, falling back to UTF-16 BOM, explicit
+/// `FASTSH_FALLBACK_ENCODING`, or an optional system console/OEM/MBCS encoding before
+/// resorting to lossy `U+FFFD` replacement.
+pub(crate) fn decode_bytes_with_system_fallback(
+    bytes: &[u8],
+    pref: FallbackPreference,
+    sys_fallback: Option<&'static Encoding>,
+) -> DecodedText {
+    if bytes.is_empty() {
+        return DecodedText {
+            text: String::new(),
+            invalid_sequences: 0,
+        };
+    }
+
+    // Explicit BOM-less UTF-16 fallback must run before `from_utf8` because ASCII UTF-16
+    // contains NUL bytes that are technically valid UTF-8.
+    if let FallbackPreference::Explicit(enc) = pref {
+        if is_utf16_encoding(enc)
+            && !bytes.starts_with(&[0xFF, 0xFE])
+            && !bytes.starts_with(&[0xFE, 0xFF])
+            && memchr::memchr(0, &bytes[..bytes.len().min(FALLBACK_PROBE_BYTES)]).is_some()
+        {
+            if let Some(decoded) = decode_utf16_if_text(bytes, enc) {
+                return DecodedText {
+                    text: decoded,
+                    invalid_sequences: 0,
+                };
+            }
+        }
+    }
+
+    let err_offset = match std::str::from_utf8(bytes) {
+        Ok(valid) => {
+            return DecodedText {
+                text: valid.to_string(),
+                invalid_sequences: 0,
+            };
+        }
+        Err(err) => err.valid_up_to(),
+    };
+
+    // UTF-16LE / UTF-16BE BOM detection (both BOMs are invalid UTF-8 so zero cost on UTF-8).
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        if let Some(decoded) = decode_utf16_if_text(&bytes[2..], UTF_16LE) {
+            return DecodedText {
+                text: decoded,
+                invalid_sequences: 0,
+            };
+        }
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        if let Some(decoded) = decode_utf16_if_text(&bytes[2..], UTF_16BE) {
+            return DecodedText {
+                text: decoded,
+                invalid_sequences: 0,
+            };
+        }
+    }
+
+    let head_probe = &bytes[..bytes.len().min(FALLBACK_PROBE_BYTES)];
+    let tail_end = err_offset
+        .saturating_add(FALLBACK_PROBE_BYTES)
+        .min(bytes.len());
+    let non_utf8_probe = &bytes[err_offset..tail_end];
+    let has_nul =
+        memchr::memchr(0, head_probe).is_some() || memchr::memchr(0, non_utf8_probe).is_some();
+
+    match pref {
+        FallbackPreference::Explicit(enc) => {
+            if is_utf16_encoding(enc) || !has_nul {
+                let (cow, had_errors) = enc.decode_without_bom_handling(bytes);
+                let invalid = if had_errors && !has_nul { 1 } else { 0 };
+                return DecodedText {
+                    text: cow.into_owned(),
+                    invalid_sequences: invalid,
+                };
+            }
+        }
+        FallbackPreference::Unset => {
+            if !has_nul {
+                if let Some(sys_enc) = sys_fallback {
+                    if probe_needs_fallback(
+                        non_utf8_probe,
+                        tail_end >= bytes.len(),
+                        sys_enc,
+                        false,
+                    ) {
+                        let (cow, _) = sys_enc.decode_without_bom_handling(bytes);
+                        return DecodedText {
+                            text: cow.into_owned(),
+                            invalid_sequences: 0,
+                        };
+                    }
+                }
+            }
+        }
+        FallbackPreference::Disabled => {}
+    }
+
+    let report = !has_nul && !matches!(pref, FallbackPreference::Disabled);
+    decode_utf8_lossy_counted(bytes, report)
+}
+
+/// Decodes raw bytes with `pref` and optional live Windows console/OEM/CJK-ACP fallback.
+pub(crate) fn decode_bytes_smart(
+    bytes: &[u8],
+    pref: FallbackPreference,
+    allow_os_codepage: bool,
+) -> DecodedText {
+    let sys = if allow_os_codepage && matches!(pref, FallbackPreference::Unset) {
+        system_console_encoding()
+    } else {
+        None
+    };
+    decode_bytes_with_system_fallback(bytes, pref, sys)
+}
+
+/// Zero-copy fast path for owned `Vec<u8>` when already valid UTF-8.
+pub(crate) fn decode_vec_smart(
+    bytes: Vec<u8>,
+    pref: FallbackPreference,
+    allow_os_codepage: bool,
+) -> DecodedText {
+    if bytes.is_empty() {
+        return DecodedText {
+            text: String::new(),
+            invalid_sequences: 0,
+        };
+    }
+    let explicit_utf16 = matches!(pref, FallbackPreference::Explicit(enc) if is_utf16_encoding(enc));
+    if !explicit_utf16 {
+        match String::from_utf8(bytes) {
+            Ok(text) => {
+                return DecodedText {
+                    text,
+                    invalid_sequences: 0,
+                };
+            }
+            Err(err) => {
+                let raw = err.into_bytes();
+                return decode_bytes_smart(&raw, pref, allow_os_codepage);
+            }
+        }
+    }
+    decode_bytes_smart(&bytes, pref, allow_os_codepage)
+}
+
+/// Appends a single actionable stderr diagnostic when invalid non-UTF-8 text bytes were
+/// lossily replaced with `U+FFFD` at the command boundary.
+pub(crate) fn append_lossy_encoding_warning(stderr: &mut String, invalid_sequences: usize) {
+    if invalid_sequences == 0 {
+        return;
+    }
+    if !stderr.is_empty() && !stderr.ends_with('\n') {
+        stderr.push('\n');
+    }
+    let hint = system_console_encoding()
+        .map(|e| e.name().to_ascii_lowercase())
+        .unwrap_or_else(|| "gbk".to_string());
+    stderr.push_str(&format!(
+        "[encoding: {invalid_sequences} invalid UTF-8 sequence(s) replaced — set FASTSH_FALLBACK_ENCODING={hint}]\n"
+    ));
 }
 
 fn find_env_var_ci(map: &HashMap<OsString, OsString>, target: &str) -> Option<String> {
@@ -1571,6 +1901,195 @@ mod tests {
         .unwrap();
         assert_eq!(r_bad.exit_code, 2);
         assert!(r_bad.stderr.contains("unsupported flag '--unknown-flag'"));
+
+        crate::workspace_cache::global().unwatch_root(&base);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_codepage_detection_and_smart_decoding_cover_cjk_western_and_large_ascii_prefix() {
+        // CJK consoles, detached MCP stdio (console_cp == 0), and UTF-8 WT consoles on CJK Windows
+        assert_eq!(detect_windows_codepage_encoding(936, 936, 936), Some(encoding_rs::GBK));
+        assert_eq!(detect_windows_codepage_encoding(0, 936, 936), Some(encoding_rs::GBK));
+        assert_eq!(detect_windows_codepage_encoding(65001, 936, 936), Some(encoding_rs::GBK));
+        assert_eq!(detect_windows_codepage_encoding(932, 932, 932), Some(encoding_rs::SHIFT_JIS));
+        assert_eq!(detect_windows_codepage_encoding(0, 949, 949), Some(encoding_rs::EUC_KR));
+        assert_eq!(detect_windows_codepage_encoding(0, 950, 950), Some(encoding_rs::BIG5));
+        assert_eq!(detect_windows_codepage_encoding(0, 866, 1251), Some(encoding_rs::IBM866));
+
+        // Western CP437/65001 hosts do NOT blindly guess Windows-1252 unless console_cp == 1252
+        assert_eq!(detect_windows_codepage_encoding(0, 437, 1252), None);
+        assert_eq!(detect_windows_codepage_encoding(65001, 437, 1252), None);
+        assert_eq!(detect_windows_codepage_encoding(437, 437, 1252), None);
+        assert_eq!(
+            detect_windows_codepage_encoding(1252, 437, 1252),
+            Some(encoding_rs::WINDOWS_1252)
+        );
+
+        let gbk = convert_bytes("中文测试内容\r\n".as_bytes(), UTF_8, encoding_rs::GBK, false)
+            .unwrap();
+        // Simulated CP936 console recovers text with zero replacements.
+        let auto_ok = decode_bytes_with_system_fallback(
+            &gbk,
+            FallbackPreference::Unset,
+            Some(encoding_rs::GBK),
+        );
+        assert_eq!(auto_ok.text, "中文测试内容\r\n");
+        assert_eq!(auto_ok.invalid_sequences, 0);
+
+        // > 64 KiB ASCII prefix followed by GBK still probes the non-UTF-8 region cleanly.
+        let mut big_gbk = vec![b'a'; FALLBACK_PROBE_BYTES + 256];
+        big_gbk.extend_from_slice(&gbk);
+        let big_ok = decode_bytes_with_system_fallback(
+            &big_gbk,
+            FallbackPreference::Unset,
+            Some(encoding_rs::GBK),
+        );
+        assert!(big_ok.text.ends_with("中文测试内容\r\n"));
+        assert_eq!(big_ok.invalid_sequences, 0);
+
+        // Valid UTF-8 stays untouched even on CP936.
+        let utf8_ok = decode_bytes_with_system_fallback(
+            "UTF-8中文\n".as_bytes(),
+            FallbackPreference::Unset,
+            Some(encoding_rs::GBK),
+        );
+        assert_eq!(utf8_ok.text, "UTF-8中文\n");
+        assert_eq!(utf8_ok.invalid_sequences, 0);
+
+        // Explicit `Disabled` suppresses OS fallback AND suppresses lossy replacement counter.
+        let disabled = decode_bytes_with_system_fallback(
+            &gbk,
+            FallbackPreference::Disabled,
+            Some(encoding_rs::GBK),
+        );
+        assert!(disabled.text.contains('\u{FFFD}'));
+        assert_eq!(disabled.invalid_sequences, 0);
+
+        // When no fallback matches non-binary invalid UTF-8, replacements are counted accurately.
+        let lossy = decode_bytes_with_system_fallback(&gbk, FallbackPreference::Unset, None);
+        assert!(lossy.text.contains('\u{FFFD}'));
+        assert!(lossy.invalid_sequences > 0);
+
+        // Binary data with NUL bytes is never decoded as GBK and never triggers text warning.
+        let mut bin = vec![0x89, b'P', b'N', b'G', 0x00];
+        bin.extend_from_slice(&gbk);
+        let bin_dec = decode_bytes_with_system_fallback(
+            &bin,
+            FallbackPreference::Explicit(encoding_rs::GBK),
+            Some(encoding_rs::GBK),
+        );
+        assert_eq!(bin_dec.invalid_sequences, 0);
+    }
+
+    #[tokio::test]
+    async fn gbk_fallback_works_across_builtins_child_stdout_and_preserves_raw_pipes() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_issue37_gbk_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        let gbk_bytes = convert_bytes(
+            "中文测试内容\n第二行GBK\n".as_bytes(),
+            UTF_8,
+            encoding_rs::GBK,
+            false,
+        )
+        .unwrap();
+        let gbk_file = base.join("gbk.txt");
+        std::fs::write(&gbk_file, &gbk_bytes).unwrap();
+
+        // 1. Inline FASTSH_FALLBACK_ENCODING=gbk works for cat, cat -n, head, slice, awk, sed, and child stdout.
+        for cmd in [
+            "FASTSH_FALLBACK_ENCODING=gbk cat gbk.txt",
+            "FASTSH_FALLBACK_ENCODING=gbk cat -n gbk.txt",
+            "FASTSH_FALLBACK_ENCODING=gbk head -n 1 gbk.txt",
+            "FASTSH_FALLBACK_ENCODING=gbk slice gbk.txt:1-2",
+            "FASTSH_FALLBACK_ENCODING=gbk awk '{print $0}' gbk.txt",
+            "FASTSH_FALLBACK_ENCODING=gbk sed 's/测试/通过/' gbk.txt",
+            "FASTSH_FALLBACK_ENCODING=gbk cmd /c type gbk.txt",
+        ] {
+            let res = crate::shell::run_command_with_root(cmd, Some(&cwd_str), Some(5000), Some(&base))
+                .await
+                .unwrap();
+            assert_eq!(res.exit_code, 0, "cmd={cmd} stderr={}", res.stderr);
+            assert!(
+                !res.stdout.contains('\u{FFFD}'),
+                "cmd={cmd} lost characters: {}",
+                res.stdout
+            );
+            assert!(
+                res.stdout.contains("中文"),
+                "cmd={cmd} missing decoded Chinese: {}",
+                res.stdout
+            );
+            assert!(
+                !res.stderr.contains("[encoding:"),
+                "cmd={cmd} unexpected encoding warning: {}",
+                res.stderr
+            );
+        }
+
+        // 2. Redirects and pipes stay byte-transparent (zero double-decoding / corruption).
+        let r_copy = crate::shell::run_command_with_root(
+            "FASTSH_FALLBACK_ENCODING=gbk cat gbk.txt > copy.gbk",
+            Some(&cwd_str),
+            Some(5000),
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_copy.exit_code, 0, "stderr: {}", r_copy.stderr);
+        assert_eq!(std::fs::read(base.join("copy.gbk")).unwrap(), gbk_bytes);
+
+        let r_pipe = crate::shell::run_command_with_root(
+            "FASTSH_FALLBACK_ENCODING=gbk cat gbk.txt | iconv -f gbk -t utf-8",
+            Some(&cwd_str),
+            Some(5000),
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_pipe.exit_code, 0, "stderr: {}", r_pipe.stderr);
+        assert_eq!(r_pipe.stdout, "中文测试内容\n第二行GBK\n");
+
+        // 3. Explicit FASTSH_FALLBACK_ENCODING=none suppresses warning cleanly; unset emits warning
+        //    on non-CP936 hosts when invalid UTF-8 bytes are lossily replaced.
+        let r_none = crate::shell::run_command_with_root(
+            "FASTSH_FALLBACK_ENCODING=none cat gbk.txt",
+            Some(&cwd_str),
+            Some(5000),
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_none.exit_code, 0);
+        assert!(r_none.stdout.contains('\u{FFFD}'));
+        assert!(!r_none.stderr.contains("[encoding:"));
+
+        if system_console_encoding() != Some(encoding_rs::GBK)
+            && system_console_encoding() != Some(encoding_rs::GB18030)
+        {
+            let r_warn = crate::shell::run_command_with_root(
+                "cat gbk.txt",
+                Some(&cwd_str),
+                Some(5000),
+                Some(&base),
+            )
+            .await
+            .unwrap();
+            assert_eq!(r_warn.exit_code, 0);
+            if r_warn.stdout.contains('\u{FFFD}') {
+                assert!(
+                    r_warn.stderr.contains("[encoding:") && r_warn.stderr.contains("FASTSH_FALLBACK_ENCODING="),
+                    "expected actionable encoding warning on stderr, got: {}",
+                    r_warn.stderr
+                );
+            }
+        }
 
         crate::workspace_cache::global().unwatch_root(&base);
         let _ = std::fs::remove_dir_all(&base);

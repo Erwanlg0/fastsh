@@ -84,6 +84,8 @@ pub struct ExecStats {
     pub web_tag: Mutex<Option<String>>,
     pub hint: Mutex<Option<String>>,
     pub source_ref: Mutex<Option<SourceRef>>,
+    pub(crate) fallback_pref: Mutex<Option<crate::encoding::FallbackPreference>>,
+    pub(crate) lossy_replacements: AtomicUsize,
     pub web_raw_bytes: AtomicUsize,
     pub web_hits: AtomicUsize,
     pub web_cached_hits: AtomicUsize,
@@ -3480,6 +3482,109 @@ mod tests {
         assert!(r_root_redir.stderr.contains("blocked by --root"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn direct_external_fast_path_dispatch_cancel_timeout_and_not_found() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_direct_ext_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cwd = base.to_string_lossy().to_string();
+
+        exec::reset_direct_external_hits();
+        let ok = run_command("where.exe cmd.exe", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(ok.exit_code, 0, "stderr: {}", ok.stderr);
+        assert!(ok.used_external);
+        assert!(!ok.used_builtin);
+        assert_eq!(exec::direct_external_hits(), 1);
+
+        let missing = run_command("definitely_nonexistent_fastsh_cmd_xyz", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(missing.exit_code, 127);
+        assert!(missing.stderr.contains("command not found"));
+        assert_eq!(exec::direct_external_hits(), 2);
+
+        let cancel = CancelHandle::new();
+        cancel.cancel();
+        let cancelled = run_command_with_root_cancel(
+            "where.exe cmd.exe",
+            Some(&cwd),
+            Some(0),
+            None,
+            Some(cancel),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cancelled.exit_code, 124);
+        assert!(!cancelled.timed_out);
+        assert_eq!(exec::direct_external_hits(), 3);
+
+        let zero_to = run_command("where.exe cmd.exe", Some(&cwd), Some(0))
+            .await
+            .unwrap();
+        assert_eq!(zero_to.exit_code, 124);
+        assert!(zero_to.timed_out);
+        assert_eq!(exec::direct_external_hits(), 4);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn readonly_external_dev_commands_are_fail_closed() {
+        let os = |items: &[&str]| -> Vec<std::ffi::OsString> {
+            items.iter().map(std::ffi::OsString::from).collect()
+        };
+
+        assert!(exec::is_readonly_external("rustc", &os(&["--print", "sysroot"])));
+        assert!(exec::is_readonly_external("rustc.exe", &os(&["-vV"])));
+        assert!(exec::is_readonly_external("cargo", &os(&["metadata", "--no-deps"])));
+        assert!(exec::is_readonly_external("cargo", &os(&["metadata", "--locked"])));
+        assert!(exec::is_readonly_external("cargo", &os(&["tree", "--locked"])));
+        assert!(exec::is_readonly_external("cargo", &os(&["--locked", "tree"])));
+        assert!(exec::is_readonly_external("cargo", &os(&["locate-project"])));
+        assert!(exec::is_readonly_external("docker", &os(&["ps", "-a"])));
+        assert!(exec::is_readonly_external("docker", &os(&["compose", "ps"])));
+        assert!(exec::is_readonly_external("docker", &os(&["compose", "config"])));
+        assert!(exec::is_readonly_external("gh", &os(&["pr", "view", "20"])));
+        assert!(exec::is_readonly_external("kubectl", &os(&["get", "pods"])));
+        assert!(exec::is_readonly_external("npm", &os(&["list", "--depth=0"])));
+        assert!(exec::is_readonly_external("pip", &os(&["list"])));
+        assert!(exec::is_readonly_external("uv", &os(&["pip", "list"])));
+        assert!(exec::is_readonly_external("go", &os(&["version"])));
+        assert!(exec::is_readonly_external("go", &os(&["env", "GOPATH"])));
+        assert!(exec::is_readonly_external("dotnet", &os(&["--info"])));
+        assert!(exec::is_readonly_external("sc", &os(&["query", "wuauserv"])));
+
+        // Fail-closed: mutating commands and flag-value tricks must NOT be classified read-only.
+        assert!(!exec::is_readonly_external("rustc", &os(&["main.rs"])));
+        assert!(!exec::is_readonly_external("cargo", &os(&["build"])));
+        assert!(!exec::is_readonly_external("cargo", &os(&["test"])));
+        assert!(!exec::is_readonly_external("cargo", &os(&["metadata"])));
+        assert!(!exec::is_readonly_external("cargo", &os(&["tree"])));
+        assert!(!exec::is_readonly_external(
+            "cargo",
+            &os(&["--manifest-path", "metadata", "build"])
+        ));
+        assert!(!exec::is_readonly_external("docker", &os(&["run", "alpine"])));
+        assert!(!exec::is_readonly_external(
+            "docker",
+            &os(&["compose", "config", "-o", "out.yml"])
+        ));
+        assert!(!exec::is_readonly_external("gh", &os(&["pr", "merge", "20"])));
+        assert!(!exec::is_readonly_external("kubectl", &os(&["apply", "-f", "x.yaml"])));
+        assert!(!exec::is_readonly_external("npm", &os(&["install"])));
+        assert!(!exec::is_readonly_external("pip", &os(&["install", "pytest"])));
+        assert!(!exec::is_readonly_external("uv", &os(&["sync"])));
+        assert!(!exec::is_readonly_external("go", &os(&["build"])));
+        assert!(!exec::is_readonly_external("go", &os(&["env", "-w", "GOPROXY=direct"])));
+        assert!(!exec::is_readonly_external("go", &os(&["env", "-u", "GOPROXY"])));
+        assert!(!exec::is_readonly_external("dotnet", &os(&["build"])));
     }
 
     #[tokio::test]

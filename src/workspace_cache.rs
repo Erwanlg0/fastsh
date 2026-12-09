@@ -1363,24 +1363,54 @@ impl WorkspaceCache {
         if !self.is_enabled() {
             return fs::read(path).map(Arc::new);
         }
-        let raw_is_link = is_symlink_or_reparse(path);
+        if let Some(hit) = self.probe_raw_watched_bytes(path) {
+            return Ok(hit);
+        }
+        let raw_meta = fs::symlink_metadata(path)?;
+        let raw_is_link = raw_meta.file_type().is_symlink()
+            || (raw_meta.file_attributes() & 0x0400) != 0;
+        if !raw_is_link && raw_meta.is_file() {
+            let (raw_size, raw_mtime_ns) = metadata_sig(&raw_meta);
+            if raw_size <= MAX_SINGLE_CACHED_FILE_BYTES as u64 {
+                if let Some(hit) = with_lru_key(path, |k| {
+                    let shard = self.content_shard(k);
+                    let hit = shard.lru.read().get_if_matching(k, raw_size, raw_mtime_ns)?;
+                    shard.hits.fetch_add(1, Ordering::Relaxed);
+                    Some(hit)
+                }) {
+                    return Ok(hit);
+                }
+            }
+        }
         let canon = canonical_key(path);
-        if raw_is_link || is_symlink_or_reparse(&canon) {
+        if raw_is_link {
             return fs::read(&canon).map(Arc::new);
         }
-        let meta = fs::metadata(&canon)?;
+        let meta = if canon == path {
+            raw_meta
+        } else {
+            let canon_meta = fs::symlink_metadata(&canon)?;
+            if canon_meta.file_type().is_symlink()
+                || (canon_meta.file_attributes() & 0x0400) != 0
+            {
+                return fs::read(&canon).map(Arc::new);
+            }
+            canon_meta
+        };
         let (size, mtime_ns) = metadata_sig(&meta);
         if size > MAX_SINGLE_CACHED_FILE_BYTES as u64 {
             with_lru_key(&canon, |k| self.remove_content_key_if_present(k));
             return fs::read(&canon).map(Arc::new);
         }
-        if let Some(hit) = with_lru_key(&canon, |k| {
-            let shard = self.content_shard(k);
-            let hit = shard.lru.read().get_if_matching(k, size, mtime_ns)?;
-            shard.hits.fetch_add(1, Ordering::Relaxed);
-            Some(hit)
-        }) {
-            return Ok(hit);
+        if canon != path {
+            if let Some(hit) = with_lru_key(&canon, |k| {
+                let shard = self.content_shard(k);
+                let hit = shard.lru.read().get_if_matching(k, size, mtime_ns)?;
+                shard.hits.fetch_add(1, Ordering::Relaxed);
+                Some(hit)
+            }) {
+                return Ok(hit);
+            }
         }
         let key = lru_key(&canon);
         let shard = self.content_shard(&key);
@@ -1664,12 +1694,23 @@ impl WorkspaceCache {
         let mut any_validated = false;
 
         for (p, size, mtime_ns, bytes) in items {
-            if bytes.len() > MAX_SINGLE_CACHED_FILE_BYTES || is_symlink_or_reparse(&p) {
+            if bytes.len() > MAX_SINGLE_CACHED_FILE_BYTES {
+                continue;
+            }
+            let Ok(raw_meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if raw_meta.file_type().is_symlink() || (raw_meta.file_attributes() & 0x0400) != 0 {
                 continue;
             }
             let canon = canonical_key(&p);
-            let Ok(meta) = fs::symlink_metadata(&canon) else {
-                continue;
+            let meta = if canon == p {
+                raw_meta
+            } else {
+                let Ok(m) = fs::symlink_metadata(&canon) else {
+                    continue;
+                };
+                m
             };
             if meta.file_type().is_symlink()
                 || (meta.file_attributes() & 0x0400) != 0
@@ -1859,12 +1900,20 @@ impl WorkspaceCache {
         let mut any_validated = false;
 
         for (p, size, mtime_ns) in items {
-            if is_symlink_or_reparse(&p) {
+            let Ok(raw_meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if raw_meta.file_type().is_symlink() || (raw_meta.file_attributes() & 0x0400) != 0 {
                 continue;
             }
             let canon = canonical_key(&p);
-            let Ok(meta) = fs::symlink_metadata(&canon) else {
-                continue;
+            let meta = if canon == p {
+                raw_meta
+            } else {
+                let Ok(m) = fs::symlink_metadata(&canon) else {
+                    continue;
+                };
+                m
             };
             if meta.file_type().is_symlink()
                 || (meta.file_attributes() & 0x0400) != 0
@@ -3026,6 +3075,67 @@ mod tests {
         ));
 
         cache.unwatch_root(&base);
+        cache.clear_all();
+        let _ = fs::remove_dir_all(&raw);
+    }
+
+    #[test]
+    fn read_file_verified_fast_paths_watched_and_unwatched_and_detects_mutations() {
+        let raw = std::env::temp_dir().join(format!(
+            "fastsh_wcache_rfv_fast_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&raw);
+        fs::create_dir_all(&raw).unwrap();
+        let base = canonical_key(&raw);
+        let watched_file = base.join("watched.txt");
+        let unwatched_file = base.join("unwatched.txt");
+        fs::write(&watched_file, "watched_v1\n").unwrap();
+        fs::write(&unwatched_file, "unwatched_v1\n").unwrap();
+
+        let cache = WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES);
+        let (dw, _) = cache.begin_watched_walk(&base).unwrap();
+
+        // Populate watched entry via watched walk, then read_file_verified hits zero-syscall probe.
+        assert_eq!(
+            &*cache.read_file_for_watched_walk(&watched_file).unwrap(),
+            b"watched_v1\n"
+        );
+        let (_, _, _, hits_before, _) = cache.stats_summary();
+        assert_eq!(
+            &*cache.read_file_verified(&watched_file).unwrap(),
+            b"watched_v1\n"
+        );
+        assert!(cache.stats_summary().3 > hits_before);
+
+        // Epoch bump invalidates watched fast path; read_file_verified falls back cleanly.
+        dw.content_epoch.fetch_add(1, Ordering::AcqRel);
+        fs::write(&watched_file, "watched_v2_longer\n").unwrap();
+        assert_eq!(
+            &*cache.read_file_verified(&watched_file).unwrap(),
+            b"watched_v2_longer\n"
+        );
+
+        // Unwatched fast path hits on unchanged metadata and refreshes immediately on disk mutation.
+        cache.unwatch_root(&base);
+        cache.clear_all();
+        assert_eq!(
+            &*cache.read_file_verified(&unwatched_file).unwrap(),
+            b"unwatched_v1\n"
+        );
+        let (_, _, _, uh0, _) = cache.stats_summary();
+        assert_eq!(
+            &*cache.read_file_verified(&unwatched_file).unwrap(),
+            b"unwatched_v1\n"
+        );
+        assert!(cache.stats_summary().3 > uh0);
+
+        fs::write(&unwatched_file, "unwatched_v2_changed\n").unwrap();
+        assert_eq!(
+            &*cache.read_file_verified(&unwatched_file).unwrap(),
+            b"unwatched_v2_changed\n"
+        );
+
         cache.clear_all();
         let _ = fs::remove_dir_all(&raw);
     }

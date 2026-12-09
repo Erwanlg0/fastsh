@@ -159,8 +159,9 @@ impl SessionOutputState {
         } else {
             bytes.extend_from_slice(&b[start_idx - a.len()..]);
         }
+        let pref = crate::encoding::fallback_preference_from_env_map(None);
         (
-            String::from_utf8_lossy(&bytes).into_owned(),
+            crate::encoding::decode_vec_smart(bytes, pref, true).text,
             prev_byte,
             end,
             self.generation,
@@ -176,7 +177,8 @@ impl SessionOutputState {
         let (a, b) = self.buf.as_slices();
         bytes.extend_from_slice(a);
         bytes.extend_from_slice(b);
-        String::from_utf8_lossy(&bytes).into_owned()
+        let pref = crate::encoding::fallback_preference_from_env_map(None);
+        crate::encoding::decode_vec_smart(bytes, pref, true).text
     }
 
     fn drain_string(&mut self) -> String {
@@ -186,7 +188,8 @@ impl SessionOutputState {
         let len = self.buf.len();
         let bytes: Vec<u8> = self.buf.drain(..).collect();
         self.base_offset = self.base_offset.saturating_add(len as u64);
-        String::from_utf8_lossy(&bytes).into_owned()
+        let pref = crate::encoding::fallback_preference_from_env_map(None);
+        crate::encoding::decode_vec_smart(bytes, pref, true).text
     }
 }
 

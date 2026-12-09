@@ -50,6 +50,36 @@ impl ExecCtx {
             None => Ok(candidate),
         }
     }
+
+    pub(crate) fn set_fallback_pref(&self, pref: crate::encoding::FallbackPreference) {
+        if let Ok(mut g) = self.stats.fallback_pref.lock() {
+            *g = Some(pref);
+        }
+    }
+
+    pub(crate) fn record_fallback_from_env(
+        &self,
+        env: &std::collections::HashMap<std::ffi::OsString, std::ffi::OsString>,
+    ) {
+        self.set_fallback_pref(crate::encoding::fallback_preference_from_env_map(Some(env)));
+    }
+
+    pub(crate) fn fallback_preference(&self) -> crate::encoding::FallbackPreference {
+        if let Ok(g) = self.stats.fallback_pref.lock() {
+            if let Some(pref) = *g {
+                return pref;
+            }
+        }
+        crate::encoding::fallback_preference_from_env_map(None)
+    }
+
+    pub(crate) fn record_lossy_replacements(&self, count: usize) {
+        if count > 0 {
+            self.stats
+                .lossy_replacements
+                .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 /// Normalizes `/f/...`, `F:/...`, and `F:\...` into a native Windows `PathBuf`.

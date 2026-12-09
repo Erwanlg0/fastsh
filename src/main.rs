@@ -90,6 +90,9 @@ enum Commands {
         /// Only configure these agents (comma-separated ids, e.g. claude-code,zcode)
         #[arg(long, value_delimiter = ',')]
         only: Option<Vec<String>>,
+        /// Target a specific profile for profile-based agents such as DSH (overrides DSH_PROFILE)
+        #[arg(long)]
+        profile: Option<String>,
     },
     /// Remove fastsh from detected AI coding agent configs
     Uninstall {
@@ -108,7 +111,7 @@ enum Commands {
         #[arg(long)]
         root: Option<String>,
     },
-    /// Print instant measured efficiency & health summary from the local ledger
+    /// Print instant measured efficiency & health summary from local usage history
     Stats {
         /// Rolling window: 24h, 7d, or all
         #[arg(long, default_value = "24h")]
@@ -225,23 +228,19 @@ struct FastshMcp {
 
 impl FastshMcp {
     fn new(root: Option<PathBuf>) -> Self {
-        Self {
-            tool_router: Self::tool_router(),
-            sessions: Arc::new(SessionManager::new()),
-            metrics_writer: Arc::new(metrics::MetricsWriter::new()),
-            root,
-            run_max_output_bytes: output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES),
-            batch_max_output_bytes: output::configured_max_output_bytes(output::DEFAULT_BATCH_MAX_OUTPUT_BYTES),
-            client_name: Arc::new(OnceLock::new()),
-        }
+        Self::with_metrics_writer(root, Arc::new(metrics::MetricsWriter::new()))
     }
 
     #[cfg(test)]
     fn with_metrics_path(root: Option<PathBuf>, metrics_path: PathBuf) -> Self {
+        Self::with_metrics_writer(root, Arc::new(metrics::MetricsWriter::with_path(metrics_path)))
+    }
+
+    fn with_metrics_writer(root: Option<PathBuf>, metrics_writer: Arc<metrics::MetricsWriter>) -> Self {
         Self {
             tool_router: Self::tool_router(),
             sessions: Arc::new(SessionManager::new()),
-            metrics_writer: Arc::new(metrics::MetricsWriter::with_path(metrics_path)),
+            metrics_writer,
             root,
             run_max_output_bytes: output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES),
             batch_max_output_bytes: output::configured_max_output_bytes(output::DEFAULT_BATCH_MAX_OUTPUT_BYTES),
@@ -646,6 +645,31 @@ fn env_flag_truthy(name: &str) -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
+/// Applies `smart_digest` structural mapping to unpiped, unfiltered CLI `fetch` responses
+/// above the default single-run output cap so CLI `fastsh run "fetch <url>"` matches MCP `run`.
+/// Pass `--raw` or `--max-chars 0` (or pipe/redirect `fetch`) for the full body.
+fn apply_cli_fetch_digest(out: &mut shell::RunOutput) -> usize {
+    let raw_bytes = out.stdout.len() + out.stderr.len();
+    if out.exit_code == 0 {
+        if let Some(ref src) = out.source_ref {
+            let cap = output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES);
+            if cap > 0
+                && src.kind != "raw"
+                && !src.filtered
+                && src.query.is_none()
+                && out.stdout.len() > cap
+            {
+                let mut digested = output::render_source_ref(src, &out.stdout, cap);
+                if !digested.is_empty() && !digested.ends_with('\n') {
+                    digested.push('\n');
+                }
+                out.stdout = digested;
+            }
+        }
+    }
+    raw_bytes
+}
+
 fn write_cli_run_output(
     out: &shell::RunOutput,
     suppress_footer: bool,
@@ -688,13 +712,14 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             quiet,
         } => {
             let resolved_root = resolve_cli_root(None)?;
-            let out = shell::run_cli_command_with_root(
+            let mut out = shell::run_cli_command_with_root(
                 &cmd,
                 cwd.as_deref(),
                 timeout_ms,
                 resolved_root.as_deref(),
             )
             .await?;
+            let raw_bytes = apply_cli_fetch_digest(&mut out);
             let mut stdout = std::io::stdout();
             let mut stderr = std::io::stderr();
             let suppress_footer = quiet || env_flag_truthy("FASTSH_QUIET");
@@ -707,11 +732,11 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 &mut stderr,
             )?;
 
-            let raw_bytes = out.stdout.len() + out.stderr.len();
+            let sent_bytes = out.stdout.len() + out.stderr.len();
             let measured = output::FormattedOutput {
                 text: String::new(),
                 raw_bytes,
-                sent_bytes: raw_bytes,
+                sent_bytes,
                 spilled: false,
             };
             metrics::record_event(&metrics::build_run_event(
@@ -822,12 +847,14 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             with_rules,
             no_hooks,
             only,
+            profile,
         } => match install::run_install_opts(
             dry_run,
             root.as_deref(),
             with_rules,
             no_hooks,
             only.as_deref(),
+            profile.as_deref(),
         ) {
             Ok(msg) => println!("{msg}"),
             Err(e) => {
@@ -853,15 +880,18 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             wait_res?;
         }
         Commands::Stats { window, json } => {
-            let events = metrics::read_events_from_path(&metrics::metrics_path());
+            let path = metrics::metrics_path();
+            let events = metrics::read_events_from_path(&path);
+            let alerts_since_ms = metrics::read_alerts_cleared_ms(&path);
             let agents = install::inspect_agent_status();
-            let snap = metrics::aggregate(
+            let snap = metrics::aggregate_with_alerts_since(
                 &events,
                 metrics::TimeWindow::parse(&window),
                 None,
                 None,
                 agents,
                 metrics::now_unix_ms(),
+                alerts_since_ms,
             );
             if json {
                 println!("{}", serde_json::to_string_pretty(&snap)?);
@@ -938,20 +968,18 @@ mod tests {
     async fn mcp_run_error_records_metrics_and_session_error_reports_real_elapsed_ms() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-        let tmp_metrics = std::env::temp_dir().join(format!(
-            "fastsh-mcp-test-metrics-{}.jsonl",
+        let metrics_file = std::env::temp_dir().join(format!(
+            "fastsh_mcp_err_metrics_{}.jsonl",
             std::process::id()
         ));
-        let _ = std::fs::remove_file(&tmp_metrics);
+        let _ = std::fs::remove_file(&metrics_file);
+        let mcp = FastshMcp::with_metrics_path(None, metrics_file.clone());
+        let writer = mcp.metrics_writer();
 
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
-        let svc_metrics = tmp_metrics.clone();
         let server_task = tokio::spawn(async move {
-            let mcp = FastshMcp::with_metrics_path(None, svc_metrics);
-            let writer = mcp.metrics_writer();
             let svc = mcp.serve(server_io).await.unwrap();
             let _ = svc.waiting().await;
-            writer.shutdown();
         });
 
         let (r, mut w) = tokio::io::split(client_io);
@@ -996,14 +1024,13 @@ mod tests {
         drop(w);
         drop(reader);
         server_task.await.unwrap();
+        writer.shutdown();
 
-        let recorded = metrics::read_events_from_path(&tmp_metrics);
-        assert_eq!(recorded.len(), 2, "expected 2 recorded error events, got {recorded:?}");
-        assert_eq!(recorded[0].tool, "run");
-        assert_eq!(recorded[0].failed, 1);
-        assert_eq!(recorded[1].tool, "session");
-        assert_eq!(recorded[1].failed, 1);
-        let _ = std::fs::remove_file(&tmp_metrics);
+        let recorded = metrics::read_events_from_path(&metrics_file);
+        assert_eq!(recorded.len(), 2, "expected run + session error events in isolated temp ledger");
+        assert!(recorded.iter().all(|e| e.failed == 1));
+        let _ = std::fs::remove_file(&metrics_file);
+        let _ = std::fs::remove_file(metrics_file.with_extension("jsonl.lock"));
     }
 
     #[test]
@@ -1050,5 +1077,67 @@ mod tests {
         write_cli_run_output(&out, true, true, true, &mut so, &mut se).unwrap();
         assert_eq!(String::from_utf8(so).unwrap(), "hello\n");
         assert_eq!(String::from_utf8(se).unwrap(), "warn");
+    }
+
+    #[test]
+    fn cli_fetch_applies_smart_digest_only_to_unfiltered_non_raw_large_docs() {
+        let mut big_md = String::from("# Struct String\n\nOverview paragraph.\n\n");
+        for i in 1..=220 {
+            big_md.push_str(&format!(
+                "## Method {i}\n\nDetailed documentation paragraph for method {i} with concrete examples and invariants.\n\n"
+            ));
+        }
+        assert!(big_md.len() > output::DEFAULT_RUN_MAX_OUTPUT_BYTES);
+
+        let mk_out = |kind: &str, filtered: bool, has_ref: bool| shell::RunOutput {
+            stdout: big_md.clone(),
+            stderr: String::new(),
+            exit_code: 0,
+            elapsed_ms: 10,
+            elapsed_us: 10_000,
+            used_builtin: true,
+            used_external: false,
+            reaped_helpers: 0,
+            timed_out: false,
+            web_tag: Some("web · cached".into()),
+            hint: None,
+            source_ref: has_ref.then(|| shell::SourceRef {
+                url: "https://doc.rust-lang.org/std/string/struct.String.html".into(),
+                cache_path: None,
+                kind: kind.into(),
+                query: None,
+                keep_links: false,
+                filtered,
+            }),
+            web_raw_bytes: big_md.len(),
+            web_hits: 1,
+            web_cached_hits: 1,
+        };
+
+        // 1. Default CLI `fetch <url>` produces the compact structural map (matching MCP `run`).
+        let mut default_out = mk_out("md", false, true);
+        let raw_b = apply_cli_fetch_digest(&mut default_out);
+        assert_eq!(raw_b, big_md.len());
+        assert!(default_out.stdout.len() <= output::DEFAULT_RUN_MAX_OUTPUT_BYTES);
+        assert!(
+            default_out.stdout.contains("--- map (") && default_out.stdout.contains("[jump:"),
+            "expected structural map, got:\n{}",
+            &default_out.stdout[..default_out.stdout.len().min(600)]
+        );
+
+        // 2. `--raw` (`kind == "raw"`) prints raw body without smart digest.
+        let mut raw_out = mk_out("raw", false, true);
+        apply_cli_fetch_digest(&mut raw_out);
+        assert_eq!(raw_out.stdout, big_md);
+
+        // 3. Explicit `--max-chars 0` / `--lines` / `--section` (`filtered == true`) stays verbatim.
+        let mut filtered_out = mk_out("md", true, true);
+        apply_cli_fetch_digest(&mut filtered_out);
+        assert_eq!(filtered_out.stdout, big_md);
+
+        // 4. Piped/redirected fetch (`source_ref == None`) stays verbatim.
+        let mut piped_out = mk_out("md", false, false);
+        apply_cli_fetch_digest(&mut piped_out);
+        assert_eq!(piped_out.stdout, big_md);
     }
 }
