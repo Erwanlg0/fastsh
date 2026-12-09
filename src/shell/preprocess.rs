@@ -2009,6 +2009,8 @@ pub(super) fn parse_head_limit_from_pipeline(inner: &PipelineInner) -> Option<us
 #[derive(Default)]
 pub(super) struct AstWalkInfo {
     pub has_builtin: bool,
+    pub used_builtins: HashSet<String>,
+    pub has_dynamic_command: bool,
     pub externals: Vec<String>,
     pub builtin_aliases: HashSet<String>,
     pub fetch_pipes: Vec<FetchPipeSpec>,
@@ -2478,6 +2480,7 @@ fn collect_command(
                 if let Some(name) = literal_word_text(first) {
                     if is_builtin_name(&name) {
                         let lower = name.to_ascii_lowercase();
+                        info.used_builtins.insert(lower.clone());
                         if is_control_flow_builtin(&lower, root.is_some()) {
                             info.has_builtin = true;
                         }
@@ -2554,13 +2557,15 @@ fn collect_command(
                                 info.sim_cwd = None;
                             }
                         }
+                    } else if name == PARAM_EXEC_INTERNAL {
+                        info.has_dynamic_command = true;
                     } else if name != ARITH_EXEC_INTERNAL
-                        && name != PARAM_EXEC_INTERNAL
                         && !info.externals.contains(&name)
                     {
                         info.externals.push(name);
                     }
                 } else {
+                    info.has_dynamic_command = true;
                     info.sim_cwd = None;
                 }
             }
@@ -2664,6 +2669,10 @@ pub(super) struct RewriteTable {
 }
 
 impl RewriteTable {
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.lock().is_empty()
+    }
+
     pub(super) fn get(&self, idx: usize) -> Option<RewriteEntry> {
         self.entries.lock().get(idx).cloned()
     }
