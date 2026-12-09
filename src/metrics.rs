@@ -385,6 +385,8 @@ pub struct MetricsWriter {
     handle: Mutex<Option<thread::JoinHandle<()>>>,
     capacity: usize,
     dropped: AtomicU64,
+    #[cfg(test)]
+    path_override: Option<PathBuf>,
 }
 
 impl Default for MetricsWriter {
@@ -398,6 +400,20 @@ impl MetricsWriter {
         Self::with_capacity(METRICS_QUEUE_CAPACITY)
     }
 
+    #[cfg(test)]
+    pub fn with_path(path: PathBuf) -> Self {
+        Self {
+            channel: RwLock::new(WriterChannel {
+                tx: None,
+                closed: false,
+            }),
+            handle: Mutex::new(None),
+            capacity: METRICS_QUEUE_CAPACITY,
+            dropped: AtomicU64::new(0),
+            path_override: Some(path),
+        }
+    }
+
     fn with_capacity(capacity: usize) -> Self {
         Self {
             channel: RwLock::new(WriterChannel {
@@ -407,10 +423,16 @@ impl MetricsWriter {
             handle: Mutex::new(None),
             capacity: capacity.max(1),
             dropped: AtomicU64::new(0),
+            #[cfg(test)]
+            path_override: None,
         }
     }
 
     pub fn record(&self, event: MetricEvent) -> bool {
+        #[cfg(test)]
+        if let Some(path) = &self.path_override {
+            return self.enqueue_to_path(path.clone(), event);
+        }
         if !metrics_enabled() {
             return false;
         }

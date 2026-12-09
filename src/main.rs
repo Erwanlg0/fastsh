@@ -236,6 +236,19 @@ impl FastshMcp {
         }
     }
 
+    #[cfg(test)]
+    fn with_metrics_path(root: Option<PathBuf>, metrics_path: PathBuf) -> Self {
+        Self {
+            tool_router: Self::tool_router(),
+            sessions: Arc::new(SessionManager::new()),
+            metrics_writer: Arc::new(metrics::MetricsWriter::with_path(metrics_path)),
+            root,
+            run_max_output_bytes: output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES),
+            batch_max_output_bytes: output::configured_max_output_bytes(output::DEFAULT_BATCH_MAX_OUTPUT_BYTES),
+            client_name: Arc::new(OnceLock::new()),
+        }
+    }
+
     fn metrics_writer(&self) -> Arc<metrics::MetricsWriter> {
         self.metrics_writer.clone()
     }
@@ -904,10 +917,20 @@ mod tests {
     async fn mcp_run_error_records_metrics_and_session_error_reports_real_elapsed_ms() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+        let tmp_metrics = std::env::temp_dir().join(format!(
+            "fastsh-mcp-test-metrics-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp_metrics);
+
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let svc_metrics = tmp_metrics.clone();
         let server_task = tokio::spawn(async move {
-            let svc = FastshMcp::new(None).serve(server_io).await.unwrap();
+            let mcp = FastshMcp::with_metrics_path(None, svc_metrics);
+            let writer = mcp.metrics_writer();
+            let svc = mcp.serve(server_io).await.unwrap();
             let _ = svc.waiting().await;
+            writer.shutdown();
         });
 
         let (r, mut w) = tokio::io::split(client_io);
@@ -952,6 +975,14 @@ mod tests {
         drop(w);
         drop(reader);
         server_task.await.unwrap();
+
+        let recorded = metrics::read_events_from_path(&tmp_metrics);
+        assert_eq!(recorded.len(), 2, "expected 2 recorded error events, got {recorded:?}");
+        assert_eq!(recorded[0].tool, "run");
+        assert_eq!(recorded[0].failed, 1);
+        assert_eq!(recorded[1].tool, "session");
+        assert_eq!(recorded[1].failed, 1);
+        let _ = std::fs::remove_file(&tmp_metrics);
     }
 
     #[test]
