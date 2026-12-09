@@ -195,9 +195,18 @@ struct RunBatchArgs {
     fail_fast: Option<bool>,
 }
 
+fn session_action_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "string",
+        "enum": ["start", "read", "write", "kill", "list"],
+        "description": "Session action: start, read, write, kill, or list"
+    })
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SessionArgs {
     /// Session action: "start", "read", "write", "kill", or "list"
+    #[schemars(schema_with = "session_action_schema")]
     action: String,
     /// Session ID returned by "start" (required for read, write, kill)
     id: Option<String>,

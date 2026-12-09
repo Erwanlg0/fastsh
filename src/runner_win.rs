@@ -511,7 +511,8 @@ fn append_cmd_batch_arg(out: &mut String, arg: &OsStr) -> Result<(), String> {
     let s = arg.to_string_lossy();
     if s.contains(['"', '\r', '\n', '\0']) {
         return Err(
-            "batch script argument contains unsupported quote, newline, or NUL".to_string(),
+            "batch (.cmd/.bat) script shim argument contains unsupported quote, newline, or NUL; invoke the underlying .exe directly or avoid embedded quotes"
+                .to_string(),
         );
     }
     let has_cmd_meta = s

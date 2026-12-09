@@ -1090,6 +1090,53 @@ async fn fetch_url_internal(
                 }
             }
         }
+        if status.as_u16() == 401 {
+            return FetchResult {
+                stdout: "[unauthorized: HTTP 401 — authentication required]\n".to_string(),
+                stderr: String::new(),
+                exit_code: 1,
+                web_tag: "web · HTTP 401".to_string(),
+                elapsed_ms: start.elapsed().as_millis(),
+                source_ref: None,
+                original_bytes: 0,
+                from_cache: false,
+            };
+        }
+        if status.as_u16() == 429 {
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            let msg = match retry_after {
+                Some(ra) => format!("[rate-limited: HTTP 429 — Retry-After: {ra}]\n"),
+                None => "[rate-limited: HTTP 429 — retry later]\n".to_string(),
+            };
+            return FetchResult {
+                stdout: msg,
+                stderr: String::new(),
+                exit_code: 1,
+                web_tag: "web · HTTP 429".to_string(),
+                elapsed_ms: start.elapsed().as_millis(),
+                source_ref: None,
+                original_bytes: 0,
+                from_cache: false,
+            };
+        }
+        if status.as_u16() == 503 {
+            return FetchResult {
+                stdout: "[service unavailable: HTTP 503 — server overloaded or in maintenance]\n"
+                    .to_string(),
+                stderr: String::new(),
+                exit_code: 1,
+                web_tag: "web · HTTP 503".to_string(),
+                elapsed_ms: start.elapsed().as_millis(),
+                source_ref: None,
+                original_bytes: 0,
+                from_cache: false,
+            };
+        }
         if is_block_status(status) {
             return FetchResult {
                 stdout: format!(

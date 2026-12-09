@@ -355,6 +355,11 @@ impl PosixArgParser {
             let rest = &arg[1..];
             for (byte_idx, ch) in rest.char_indices() {
                 let Some(spec) = find_short_spec(specs, ch) else {
+                    if rest.len() > 1 {
+                        return Err(format!(
+                            "{cmd_name}: unsupported flag '-{ch}' in '-{rest}'"
+                        ));
+                    }
                     return Err(format!("{cmd_name}: unsupported flag '-{ch}'"));
                 };
                 let next_byte_offset = byte_idx + ch.len_utf8();
@@ -859,7 +864,7 @@ mod tests {
         // Non-ASCII unknown flag inside cluster returns clean error without byte-slice panic
         let err = PosixArgParser::parse("cmd", &specs, &s(&["-aé"]), ParseOptions::default())
             .unwrap_err();
-        assert_eq!(err, "cmd: unsupported flag '-é'");
+        assert_eq!(err, "cmd: unsupported flag '-é' in '-aé'");
 
         // Non-ASCII attached value after short Str flag is preserved verbatim
         let ok = PosixArgParser::parse("cmd", &specs, &s(&["-s日本語"]), ParseOptions::default())

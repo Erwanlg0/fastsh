@@ -1066,7 +1066,16 @@ fn resolve_session_command(
                 Sequence::Pipeline(p) => {
                     if !p.negated {
                         if let PipelineInner::Command(c) = &p.inner {
-                            if c.redirect.is_none() {
+                            if c.redirect.is_some() {
+                                if let CommandInner::Simple(s) = &c.inner {
+                                    if !s.env_vars.is_empty() {
+                                        return Err(
+                                            "session command combines inline `KEY=VAL` env assignments with shell redirection (not supported by cmd.exe fallback); pass env vars without redirection (stdout/stderr are already captured by session)"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                            } else {
                                 if let CommandInner::Simple(s) = &c.inner {
                                     if s.args.is_empty() {
                                         if !s.env_vars.is_empty() {
