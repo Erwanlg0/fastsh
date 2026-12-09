@@ -3483,9 +3483,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn axe3_grep_dash_i_preserves_filenames_and_nested_cmd_subst_quotes() {
+    async fn grep_dash_i_preserves_filenames_and_nested_cmd_subst_quotes() {
         let base = std::env::temp_dir().join(format!(
-            "fastsh-axe3-test-{}",
+            "fastsh-robustness-test-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);
