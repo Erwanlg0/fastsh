@@ -80,11 +80,9 @@ pub(super) fn root_has_gitignore(roots: &[PathBuf]) -> bool {
 
 fn emit_skipped_hint(stats: &ExecStats, skipped: usize, flag_hint: &str) {
     if skipped > 0 {
-        if let Ok(mut h) = stats.hint.lock() {
-            *h = Some(format!(
-                "{skipped} hidden/ignored skipped (pass {flag_hint} for all)"
-            ));
-        }
+        stats.meta.lock().hint = Some(format!(
+            "{skipped} hidden/ignored skipped (pass {flag_hint} for all)"
+        ));
     }
 }
 
@@ -221,6 +219,32 @@ pub(crate) struct WalkedFile {
     pub watched: bool,
 }
 
+pub(crate) struct WalkedEntryRef<'a> {
+    pub abs_path: &'a Path,
+    pub rel_path: std::borrow::Cow<'a, str>,
+    pub file_name: &'a str,
+    pub ext_lower: &'a str,
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub is_symlink: bool,
+    pub watched: bool,
+}
+
+impl WalkedEntryRef<'_> {
+    fn to_owned_file(&self) -> WalkedFile {
+        WalkedFile {
+            abs_path: self.abs_path.to_path_buf(),
+            rel_path: self.rel_path.as_ref().to_string(),
+            file_name: self.file_name.to_string(),
+            ext_lower: self.ext_lower.to_string(),
+            is_dir: self.is_dir,
+            is_file: self.is_file,
+            is_symlink: self.is_symlink,
+            watched: self.watched,
+        }
+    }
+}
+
 pub(crate) struct WalkOutcome {
     pub files: Vec<WalkedFile>,
     pub skipped_ignored: usize,
@@ -317,7 +341,7 @@ impl WorkspaceWalk {
             include_root_dir,
             Vec::<WalkedFile>::new,
             |local, entry, _bytes| {
-                local.push(entry.clone());
+                local.push(entry.to_owned_file());
             },
             |mut local| {
                 if !local.is_empty() {
@@ -352,7 +376,7 @@ impl WorkspaceWalk {
     where
         S: Send,
         Init: Fn() -> S + Sync,
-        Visit: Fn(&mut S, &WalkedFile, Option<Arc<Vec<u8>>>) + Sync,
+        Visit: Fn(&mut S, &WalkedEntryRef<'_>, Option<Arc<Vec<u8>>>) + Sync,
         Flush: Fn(S) + Sync,
     {
         if cfg.roots.is_empty() {
@@ -443,15 +467,18 @@ impl WorkspaceWalk {
                                             }
                                         }
                                         let rel = if cwd_is_root && !e.rel_path.is_empty() {
-                                            e.rel_path.clone()
+                                            std::borrow::Cow::Borrowed(e.rel_path.as_str())
                                         } else {
-                                            format_path_display(cfg.cwd, &e.abs_path)
+                                            std::borrow::Cow::Owned(format_path_display(
+                                                cfg.cwd,
+                                                &e.abs_path,
+                                            ))
                                         };
-                                        let walked = WalkedFile {
-                                            abs_path: e.abs_path.clone(),
+                                        let walked = WalkedEntryRef {
+                                            abs_path: &e.abs_path,
                                             rel_path: rel,
-                                            file_name: e.file_name.clone(),
-                                            ext_lower: e.ext_lower.clone(),
+                                            file_name: &e.file_name,
+                                            ext_lower: &e.ext_lower,
                                             is_dir: e.is_dir,
                                             is_file: e.is_file,
                                             is_symlink: e.is_symlink,
@@ -719,11 +746,12 @@ impl WorkspaceWalk {
                         None
                     };
 
-                    let walked = WalkedFile {
-                        abs_path: path.to_path_buf(),
-                        rel_path: format_path_display(cfg.cwd, path),
-                        file_name,
-                        ext_lower,
+                    let rel = format_path_display(cfg.cwd, path);
+                    let walked = WalkedEntryRef {
+                        abs_path: path,
+                        rel_path: std::borrow::Cow::Borrowed(&rel),
+                        file_name: &file_name,
+                        ext_lower: &ext_lower,
                         is_dir: is_d,
                         is_file: is_f,
                         is_symlink: is_l,
@@ -1590,14 +1618,14 @@ pub(super) fn run_search_sync(
             if quiet && found_any.load(Ordering::Relaxed) {
                 return;
             }
-            let is_explicit = explicit_files.contains(&entry.abs_path);
+            let is_explicit = explicit_files.contains(entry.abs_path);
             let active_searcher = if !text_mode && is_explicit {
                 ws.explicit_searcher.as_mut().unwrap_or(&mut ws.walk_searcher)
             } else {
                 &mut ws.walk_searcher
             };
             match search_one_file(
-                &entry.abs_path,
+                entry.abs_path,
                 &entry.rel_path,
                 preloaded,
                 is_explicit,
@@ -1618,7 +1646,7 @@ pub(super) fn run_search_sync(
                 &found_any,
                 &stats.abort_flag,
             ) {
-                Ok(Some(chunk)) => ws.local.push((entry.rel_path.clone(), chunk)),
+                Ok(Some(chunk)) => ws.local.push((entry.rel_path.to_string(), chunk)),
                 Ok(None) => {}
                 Err(err) => {
                     if is_rg {
@@ -1901,15 +1929,17 @@ fn run_rg_counts(
         }
         CaseMode::Sensitive => Some(false),
     };
-    let use_ac = fixed_strings && !word_regexp && ac_ci.is_some();
+    let all_ascii = patterns.iter().all(|p| p.is_ascii());
+    let use_ac =
+        fixed_strings && !word_regexp && ac_ci.is_some() && (ac_ci == Some(false) || all_ascii);
     let ac = if use_ac {
         let ci = ac_ci.unwrap();
-        let norm_pats: Vec<String> = if ci {
-            patterns.iter().map(|p| p.to_ascii_lowercase()).collect()
-        } else {
-            patterns.to_vec()
-        };
-        Some((AhoCorasick::new(&norm_pats).map_err(|e| (2, format!("rg: {e}")))?, ci))
+        Some(
+            AhoCorasick::builder()
+                .ascii_case_insensitive(ci)
+                .build(patterns)
+                .map_err(|e| (2, format!("rg: {e}")))?,
+        )
     } else {
         None
     };
@@ -1932,16 +1962,9 @@ fn run_rg_counts(
 
     let count_line = |raw_line: &[u8], acc: &mut [usize], seen: &mut [bool]| {
         let line = trim_crlf_bytes(raw_line);
-        if let Some((ref automaton, ci)) = ac {
+        if let Some(ref automaton) = ac {
             seen.fill(false);
-            let hay_cow;
-            let hay: &[u8] = if ci {
-                hay_cow = line.to_ascii_lowercase();
-                &hay_cow
-            } else {
-                line
-            };
-            for m in automaton.find_overlapping_iter(hay) {
+            for m in automaton.find_overlapping_iter(line) {
                 let pid = m.pattern().as_usize();
                 if !seen[pid] {
                     seen[pid] = true;
@@ -2007,7 +2030,7 @@ fn run_rg_counts(
                 let bytes_res = if let Some(b) = preloaded {
                     Ok(SearchReadResult::Bytes(b))
                 } else if entry.watched {
-                    workspace_cache::global().read_or_probe_for_search(&entry.abs_path, text_mode)
+                    workspace_cache::global().read_or_probe_for_search(entry.abs_path, text_mode)
                 } else {
                     Ok(SearchReadResult::StreamFromDisk)
                 };
@@ -2023,7 +2046,7 @@ fn run_rg_counts(
                         );
                         Ok(())
                     }
-                    Ok(SearchReadResult::StreamFromDisk) => File::open(&entry.abs_path).and_then(|file| {
+                    Ok(SearchReadResult::StreamFromDisk) => File::open(entry.abs_path).and_then(|file| {
                         for_each_decoded_line(
                             file,
                             encoding_mode,

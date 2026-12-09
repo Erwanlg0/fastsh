@@ -8,7 +8,7 @@ mod text_ops;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub use batch::{run_batch, run_batch_with_opts_cancel, run_batch_with_root};
 #[allow(unused_imports)]
@@ -73,6 +73,15 @@ pub struct SourceRef {
 }
 
 #[derive(Debug, Default)]
+pub(crate) struct ExecMeta {
+    pub web_tag: Option<String>,
+    pub hint: Option<String>,
+    pub source_ref: Option<SourceRef>,
+    pub fallback_pref: Option<crate::encoding::FallbackPreference>,
+    pub raw_stdout_bytes: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Default)]
 pub struct ExecStats {
     pub used_builtin: AtomicBool,
     pub used_external: AtomicBool,
@@ -81,12 +90,8 @@ pub struct ExecStats {
     pub abort_flag: AtomicBool,
     pub(crate) arith_failed: AtomicBool,
     pub(crate) ephemeral: bool,
-    pub web_tag: Mutex<Option<String>>,
-    pub hint: Mutex<Option<String>>,
-    pub source_ref: Mutex<Option<SourceRef>>,
-    pub(crate) fallback_pref: Mutex<Option<crate::encoding::FallbackPreference>>,
+    pub(crate) meta: parking_lot::Mutex<ExecMeta>,
     pub(crate) lossy_replacements: AtomicUsize,
-    pub(crate) raw_stdout_bytes: Mutex<Option<Vec<u8>>>,
     pub web_raw_bytes: AtomicUsize,
     pub web_hits: AtomicUsize,
     pub web_cached_hits: AtomicUsize,

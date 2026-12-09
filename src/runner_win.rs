@@ -8,7 +8,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -219,10 +219,53 @@ struct CachedPathEntry {
     prefix_dirs: Vec<(PathBuf, Option<u128>)>,
 }
 
-type PathCacheKey = (u64, String, String, String);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PathCacheKey {
+    path_hash: u64,
+    pathext: String,
+    cwd: String,
+    cmd: String,
+}
+
+trait PathCacheLookup {
+    fn key_parts(&self) -> (u64, &str, &str, &str);
+}
+
+impl PathCacheLookup for PathCacheKey {
+    fn key_parts(&self) -> (u64, &str, &str, &str) {
+        (self.path_hash, &self.pathext, &self.cwd, &self.cmd)
+    }
+}
+
+impl PathCacheLookup for (u64, &str, &str, &str) {
+    fn key_parts(&self) -> (u64, &str, &str, &str) {
+        *self
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn PathCacheLookup + 'a> for PathCacheKey {
+    fn borrow(&self) -> &(dyn PathCacheLookup + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn PathCacheLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn PathCacheLookup + '_ {}
+
+impl Hash for dyn PathCacheLookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
 type PathCacheMap = HashMap<PathCacheKey, CachedPathEntry>;
 
-static PATH_CACHE: OnceLock<Mutex<PathCacheMap>> = OnceLock::new();
+static PATH_CACHE: OnceLock<parking_lot::RwLock<PathCacheMap>> = OnceLock::new();
 static ENV_CACHE: OnceLock<HashMap<OsString, OsString>> = OnceLock::new();
 
 /// Returns a borrowed reference to the cached process environment snapshot (zero cloning).
@@ -353,56 +396,33 @@ pub fn resolve_executable(
         .unwrap_or(false);
     let cwd_key = cwd.to_string_lossy().to_ascii_lowercase();
     let cmd_key = raw.to_ascii_lowercase();
-    let cache = PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut guard) = cache.lock() {
+    let cache = PATH_CACHE.get_or_init(|| parking_lot::RwLock::new(HashMap::new()));
+    let hit = {
+        let guard = cache.read();
         // Check cwd-specific hit BEFORE global entry so local tools shadow PATH.
-        let hit_key = if let Some(entry) = guard.get(&(
-            path_hash,
-            pathext_key.clone(),
-            cwd_key.clone(),
-            cmd_key.clone(),
-        )) {
-            Some((
-                (
-                    path_hash,
-                    pathext_key.clone(),
-                    cwd_key.clone(),
-                    cmd_key.clone(),
-                ),
-                entry.clone(),
-            ))
+        let cwd_lookup = (path_hash, pathext_key.as_str(), cwd_key.as_str(), cmd_key.as_str());
+        if let Some(entry) = guard.get(&cwd_lookup as &dyn PathCacheLookup) {
+            Some((false, entry.clone()))
         } else if !path_has_relative {
+            let global_lookup = (path_hash, pathext_key.as_str(), "", cmd_key.as_str());
             guard
-                .get(&(
-                    path_hash,
-                    pathext_key.clone(),
-                    String::new(),
-                    cmd_key.clone(),
-                ))
-                .map(|entry| {
-                    (
-                        (
-                            path_hash,
-                            pathext_key.clone(),
-                            String::new(),
-                            cmd_key.clone(),
-                        ),
-                        entry.clone(),
-                    )
-                })
+                .get(&global_lookup as &dyn PathCacheLookup)
+                .map(|entry| (true, entry.clone()))
         } else {
             None
-        };
-        if let Some((full_key, entry)) = hit_key {
-            let dirs_fresh = entry
-                .prefix_dirs
-                .iter()
-                .all(|(dir, old_mt)| dir_mtime_ns(dir) == *old_mt);
-            if dirs_fresh && entry.resolved.is_file() {
-                return Ok(entry.resolved);
-            }
-            guard.remove(&full_key);
         }
+    };
+    if let Some((is_global, entry)) = hit {
+        let dirs_fresh = entry
+            .prefix_dirs
+            .iter()
+            .all(|(dir, old_mt)| dir_mtime_ns(dir) == *old_mt);
+        if dirs_fresh && entry.resolved.is_file() {
+            return Ok(entry.resolved);
+        }
+        let stale_cwd = if is_global { "" } else { cwd_key.as_str() };
+        let stale_lookup = (path_hash, pathext_key.as_str(), stale_cwd, cmd_key.as_str());
+        cache.write().remove(&stale_lookup as &dyn PathCacheLookup);
     }
 
     let mut search_dirs: Vec<PathBuf> = Vec::new();
@@ -432,7 +452,8 @@ pub fn resolve_executable(
 
     let resolved = found.ok_or_else(|| format!("{}: command not found", raw))?;
 
-    if let Ok(mut guard) = cache.lock() {
+    {
+        let mut guard = cache.write();
         if guard.len() >= 256 {
             guard.clear();
         }
@@ -442,7 +463,12 @@ pub fn resolve_executable(
             String::new()
         };
         guard.insert(
-            (path_hash, pathext_key, store_cwd, cmd_key),
+            PathCacheKey {
+                path_hash,
+                pathext: pathext_key,
+                cwd: store_cwd,
+                cmd: cmd_key,
+            },
             CachedPathEntry {
                 resolved: resolved.clone(),
                 prefix_dirs,

@@ -53,15 +53,23 @@ impl SafeAtomicFile {
 
         let resolved_dst = match root {
             Some(r) => {
-                let checked = crate::shell::check_path_within_root(r, dst)
-                    .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
-                if let Ok(clean_root) = crate::shell::canonicalize_clean(r) {
-                    if paths_equal_ci(&checked, &clean_root) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "[blocked by --root: target cannot be root directory]",
-                        ));
-                    }
+                let clean_root = crate::shell::canonicalize_clean(r).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "[blocked by --root: path escapes allowed root]",
+                    )
+                })?;
+                let checked = crate::shell::fence::check_path_within_clean_root(
+                    &clean_root,
+                    dst,
+                    crate::shell::PathAccess::Write,
+                )
+                .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
+                if paths_equal_ci(&checked, &clean_root) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "[blocked by --root: target cannot be root directory]",
+                    ));
                 }
                 checked
             }
@@ -106,12 +114,11 @@ impl SafeAtomicFile {
         for _ in 0..MAX_TMP_CREATE_ATTEMPTS {
             let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp_name = format!("{base_prefix}.tmp.{pid}-{ms}-{seq}");
-            let candidate_tmp = resolved_dst.with_file_name(tmp_name);
-            let tmp_path = match root {
-                Some(r) => crate::shell::check_path_within_root(r, &candidate_tmp)
-                    .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?,
-                None => candidate_tmp,
-            };
+            debug_assert!(
+                !tmp_name.contains(['/', '\\']) && tmp_name != "..",
+                "atomic temp file name must stay a single segment"
+            );
+            let tmp_path = resolved_dst.with_file_name(tmp_name);
 
             match OpenOptions::new()
                 .write(true)

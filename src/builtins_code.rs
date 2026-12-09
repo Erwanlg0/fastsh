@@ -2090,9 +2090,7 @@ pub(crate) fn run_outline_sync(
         }
     }
     if skipped_ignored > 0 {
-        if let Ok(mut h) = ctx.stats.hint.lock() {
-            *h = Some(format!("{skipped_ignored} hidden/ignored skipped"));
-        }
+        ctx.stats.meta.lock().hint = Some(format!("{skipped_ignored} hidden/ignored skipped"));
     }
     files.sort();
 

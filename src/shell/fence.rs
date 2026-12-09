@@ -31,7 +31,7 @@ impl ExecCtx {
     ) -> Result<PathBuf, String> {
         let candidate = resolve_arg_path(cwd, raw);
         match &self.root {
-            Some(r) => match check_path_within_root_access(r, &candidate, access) {
+            Some(r) => match check_path_within_clean_root(r, &candidate, access) {
                 Ok(p) => Ok(p),
                 Err(_) => {
                     if access == PathAccess::Read && !self.allowed_read_files.is_empty() {
@@ -52,9 +52,7 @@ impl ExecCtx {
     }
 
     pub(crate) fn set_fallback_pref(&self, pref: crate::encoding::FallbackPreference) {
-        if let Ok(mut g) = self.stats.fallback_pref.lock() {
-            *g = Some(pref);
-        }
+        self.stats.meta.lock().fallback_pref = Some(pref);
     }
 
     pub(crate) fn record_fallback_from_env(
@@ -65,10 +63,8 @@ impl ExecCtx {
     }
 
     pub(crate) fn fallback_preference(&self) -> crate::encoding::FallbackPreference {
-        if let Ok(g) = self.stats.fallback_pref.lock() {
-            if let Some(pref) = *g {
-                return pref;
-            }
+        if let Some(pref) = self.stats.meta.lock().fallback_pref {
+            return pref;
         }
         crate::encoding::fallback_preference_from_env_map(None)
     }
@@ -93,20 +89,38 @@ pub fn normalize_windows_path(raw: &str) -> PathBuf {
         }
         if bytes[2] == b'/' || bytes[2] == b'\\' {
             let drive = (bytes[1] as char).to_ascii_uppercase();
-            let rest = trimmed[3..].replace('/', "\\");
+            let rest = &trimmed[3..];
+            if memchr::memchr(b'/', rest.as_bytes()).is_some() {
+                let norm = rest.replace('/', "\\");
+                return PathBuf::from(format!("{drive}:\\{norm}"));
+            }
             return PathBuf::from(format!("{drive}:\\{rest}"));
         }
     }
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_uppercase()
+            && bytes[2] == b'\\'
+            && memchr::memchr(b'/', bytes).is_none()
+        {
+            return PathBuf::from(trimmed);
+        }
         let drive = (bytes[0] as char).to_ascii_uppercase();
         let rest = &trimmed[2..];
-        let normalized_rest = rest.replace('/', "\\");
-        if normalized_rest.is_empty() {
+        if rest.is_empty() {
             return PathBuf::from(format!("{drive}:\\"));
         }
-        return PathBuf::from(format!("{drive}:{normalized_rest}"));
+        if memchr::memchr(b'/', rest.as_bytes()).is_some() {
+            let normalized_rest = rest.replace('/', "\\");
+            return PathBuf::from(format!("{drive}:{normalized_rest}"));
+        }
+        return PathBuf::from(format!("{drive}:{rest}"));
     }
-    PathBuf::from(trimmed.replace('/', "\\"))
+    if memchr::memchr(b'/', bytes).is_some() {
+        PathBuf::from(trimmed.replace('/', "\\"))
+    } else {
+        PathBuf::from(trimmed)
+    }
 }
 
 /// Canonicalizes an existing path and strips the Windows `\\?\` verbatim prefix
@@ -162,15 +176,20 @@ pub(super) fn normalize_lexical_components(path: &Path) -> PathBuf {
 }
 
 pub(super) fn path_starts_with_ci(candidate: &Path, root: &Path) -> bool {
-    let c_comps: Vec<String> = candidate
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-        .collect();
-    let r_comps: Vec<String> = root
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-        .collect();
-    c_comps.len() >= r_comps.len() && c_comps[..r_comps.len()] == r_comps[..]
+    let mut c_it = candidate.components();
+    for r_comp in root.components() {
+        let Some(c_comp) = c_it.next() else {
+            return false;
+        };
+        if !c_comp
+            .as_os_str()
+            .as_encoded_bytes()
+            .eq_ignore_ascii_case(r_comp.as_os_str().as_encoded_bytes())
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) fn blocked_root_err() -> String {
@@ -184,6 +203,96 @@ pub(super) fn blocked_root_path_err(operand: &str, root: &Path) -> String {
     )
 }
 
+/// Fail-closed root containment check when `clean_root` is already canonicalized.
+pub(crate) fn check_path_within_clean_root(
+    clean_root: &Path,
+    candidate: &Path,
+    access: PathAccess,
+) -> Result<PathBuf, String> {
+    // Reject drive-relative paths like `D:foo` unless already joined cleanly
+    let mut comps = candidate.components();
+    if let Some(Component::Prefix(_)) = comps.next() {
+        if !candidate.has_root() {
+            return Err(blocked_root_err());
+        }
+    }
+
+    let raw_abs = std::path::absolute(candidate).map_err(|_| blocked_root_err())?;
+    let abs = normalize_lexical_components(&raw_abs);
+
+    // 1. Unlink on a symlink/reparse point: validate only its parent directory.
+    if access == PathAccess::Unlink {
+        if let Ok(meta) = fs::symlink_metadata(&abs) {
+            if is_reparse_or_symlink(&meta) {
+                let parent = abs.parent().ok_or_else(blocked_root_err)?;
+                let file_name = abs.file_name().ok_or_else(blocked_root_err)?;
+                let clean_parent = canonicalize_clean(parent).map_err(|_| blocked_root_err())?;
+                if !path_starts_with_ci(&clean_parent, clean_root) {
+                    return Err(blocked_root_err());
+                }
+                return Ok(clean_parent.join(file_name));
+            }
+        }
+    }
+
+    // 2. Single-syscall canonicalization for existing targets (GetFinalPathNameByHandleW
+    // resolves all intermediate junctions and symlinks in one OS call).
+    match canonicalize_clean(&abs) {
+        Ok(canon) => {
+            if path_starts_with_ci(&canon, clean_root) {
+                return Ok(canon);
+            }
+            return Err(blocked_root_err());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(blocked_root_err()),
+    }
+
+    // Reject dangling symlinks/junctions on Read/Write (fail closed).
+    if let Ok(meta) = fs::symlink_metadata(&abs) {
+        if is_reparse_or_symlink(&meta) {
+            return Err(blocked_root_err());
+        }
+    }
+
+    // 3. Target does not exist: walk up to the first existing ancestor, canonicalize it
+    // once, re-attach the normalized missing suffix, and check containment.
+    let mut missing_suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = abs.as_path();
+    let clean_ancestor = loop {
+        let Some(name) = cur.file_name() else {
+            return Err(blocked_root_err());
+        };
+        missing_suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return Err(blocked_root_err());
+        };
+        cur = parent;
+        match canonicalize_clean(cur) {
+            Ok(canon) => break canon,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Ok(meta) = fs::symlink_metadata(cur) {
+                    if is_reparse_or_symlink(&meta) {
+                        return Err(blocked_root_err());
+                    }
+                }
+            }
+            Err(_) => return Err(blocked_root_err()),
+        }
+    };
+
+    let mut rebuilt = clean_ancestor;
+    for seg in missing_suffix.into_iter().rev() {
+        rebuilt.push(seg);
+    }
+    let final_clean = normalize_lexical_components(&rebuilt);
+    if path_starts_with_ci(&final_clean, clean_root) {
+        Ok(final_clean)
+    } else {
+        Err(blocked_root_err())
+    }
+}
+
 /// Fail-closed root containment check for Read, Write, and Unlink operations.
 pub(crate) fn check_path_within_root_access(
     root: &Path,
@@ -191,68 +300,7 @@ pub(crate) fn check_path_within_root_access(
     access: PathAccess,
 ) -> Result<PathBuf, String> {
     let clean_root = canonicalize_clean(root).map_err(|_| blocked_root_err())?;
-
-    // Reject drive-relative paths like `D:foo` unless already joined cleanly
-    let mut comps = candidate.components();
-    if let Some(Component::Prefix(pref)) = comps.next() {
-        if !candidate.has_root() {
-            let _ = pref;
-            return Err(blocked_root_err());
-        }
-    }
-
-    let abs = std::path::absolute(candidate).map_err(|_| blocked_root_err())?;
-    let raw_comps: Vec<Component<'_>> = abs.components().collect();
-    let mut cur = PathBuf::new();
-
-    for (idx, comp) in raw_comps.iter().enumerate() {
-        let is_last = idx + 1 == raw_comps.len();
-        match comp {
-            Component::Prefix(p) => cur.push(p.as_os_str()),
-            Component::RootDir => cur.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !cur.pop() {
-                    return Err(blocked_root_err());
-                }
-            }
-            Component::Normal(seg) => {
-                cur.push(seg);
-                match fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        let is_sym = is_reparse_or_symlink(&meta);
-                        if is_last && access == PathAccess::Unlink && is_sym {
-                            // Removing/moving a symlink inside root: verify its parent resolves inside root.
-                            let parent = cur.parent().ok_or_else(blocked_root_err)?;
-                            let clean_parent =
-                                canonicalize_clean(parent).map_err(|_| blocked_root_err())?;
-                            if !path_starts_with_ci(&clean_parent, &clean_root) {
-                                return Err(blocked_root_err());
-                            }
-                            return Ok(clean_parent.join(seg));
-                        }
-                        if is_sym || meta.is_dir() || is_last {
-                            // Canonicalize existing directory / reparse point right away so a later `..`
-                            // cannot lexically undo a junction that crossed out of root.
-                            cur = canonicalize_clean(&cur).map_err(|_| blocked_root_err())?;
-                        } else {
-                            // Non-dir file in intermediate position: fail closed.
-                            cur = canonicalize_clean(&cur).map_err(|_| blocked_root_err())?;
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(_) => return Err(blocked_root_err()),
-                }
-            }
-        }
-    }
-
-    let final_clean = normalize_lexical_components(&cur);
-    if path_starts_with_ci(&final_clean, &clean_root) {
-        Ok(final_clean)
-    } else {
-        Err(blocked_root_err())
-    }
+    check_path_within_clean_root(&clean_root, candidate, access)
 }
 
 pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
