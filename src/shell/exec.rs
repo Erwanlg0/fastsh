@@ -1626,7 +1626,7 @@ fn eval_word_parts_inner_bash<'a>(
                     }
                     None
                 }
-                WordPart::Command(sub) => {
+                WordPart::Command(mut sub) => {
                     let val = if let Some(hex) = is_param_subst_list(&sub) {
                         let body = decode_hex(hex)?;
                         eval_param_body(
@@ -1639,6 +1639,7 @@ fn eval_word_parts_inner_bash<'a>(
                         )
                         .await?
                     } else {
+                        uppercase_var_names(&mut sub);
                         execute_sub_raw(sub, state, stdin.clone(), stderr.clone(), table).await?
                     };
                     Some(val)
@@ -2284,7 +2285,24 @@ fn eval_test_unary(op: &str, arg: &str, cwd: &Path, ctx: &ExecCtx) -> Result<boo
     match op {
         "-n" => Ok(!arg.is_empty()),
         "-z" => Ok(arg.is_empty()),
-        "-e" | "-f" | "-d" | "-s" => {
+        "-L" | "-h" => {
+            let resolved = ctx.resolve_path(cwd, arg, PathAccess::Read)?;
+            let meta = std::fs::symlink_metadata(&resolved).ok();
+            Ok(meta.is_some_and(|m| {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                    m.file_type().is_symlink()
+                        || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                }
+                #[cfg(not(windows))]
+                {
+                    m.file_type().is_symlink()
+                }
+            }))
+        }
+        "-e" | "-f" | "-d" | "-s" | "-r" | "-w" | "-x" => {
             let resolved = ctx.resolve_path(cwd, arg, PathAccess::Read)?;
             let meta = std::fs::metadata(&resolved).ok();
             Ok(match op {
@@ -2292,6 +2310,22 @@ fn eval_test_unary(op: &str, arg: &str, cwd: &Path, ctx: &ExecCtx) -> Result<boo
                 "-f" => meta.is_some_and(|m| m.is_file()),
                 "-d" => meta.is_some_and(|m| m.is_dir()),
                 "-s" => meta.is_some_and(|m| m.len() > 0),
+                "-r" => meta.is_some(),
+                "-w" => meta.is_some_and(|m| !m.permissions().readonly()),
+                "-x" => meta.is_some_and(|m| {
+                    if m.is_dir() {
+                        return true;
+                    }
+                    resolved
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| {
+                            matches!(
+                                e.to_ascii_lowercase().as_str(),
+                                "exe" | "cmd" | "bat" | "com" | "ps1" | "sh"
+                            )
+                        })
+                }),
                 _ => unreachable!(),
             })
         }
@@ -2301,7 +2335,7 @@ fn eval_test_unary(op: &str, arg: &str, cwd: &Path, ctx: &ExecCtx) -> Result<boo
 
 fn eval_test_binary(lhs: &str, op: &str, rhs: &str) -> Result<bool, String> {
     match op {
-        "=" => Ok(lhs == rhs),
+        "=" | "==" => Ok(lhs == rhs),
         "!=" => Ok(lhs != rhs),
         "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
             let l: i64 = lhs

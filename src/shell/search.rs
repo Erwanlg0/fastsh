@@ -128,20 +128,48 @@ fn build_walk(
 fn type_extensions(ty: &str) -> &'static [&'static str] {
     match ty {
         "rs" | "rust" => &["rs"],
-        "py" | "python" => &["py", "pyi"],
-        "js" => &["js", "mjs", "cjs", "jsx"],
-        "ts" => &["ts", "mts", "cts", "tsx"],
+        "py" | "python" => &["py", "pyi", "pyw"],
+        "js" | "javascript" => &["js", "mjs", "cjs", "jsx"],
+        "ts" | "typescript" => &["ts", "mts", "cts", "tsx"],
+        "go" | "golang" => &["go"],
+        "java" => &["java"],
+        "kt" | "kotlin" => &["kt", "kts"],
+        "rb" | "ruby" => &["rb", "rake", "gemspec"],
+        "cs" | "csharp" => &["cs", "csx"],
+        "php" => &["php", "phtml"],
+        "swift" => &["swift"],
+        "zig" => &["zig"],
+        "scala" => &["scala", "sc"],
+        "dart" => &["dart"],
+        "elixir" | "ex" => &["ex", "exs"],
+        "perl" | "pl" => &["pl", "pm", "t"],
         "luau" | "lua" => &["luau", "lua"],
         "c" => &["c", "h"],
-        "cpp" => &["cpp", "cc", "cxx", "hpp", "hh", "h"],
-        "json" => &["json", "jsonc"],
+        "cpp" | "cxx" => &["cpp", "cc", "cxx", "hpp", "hh", "hxx", "h"],
+        "json" => &["json", "jsonc", "jsonl"],
         "toml" => &["toml"],
-        "md" | "markdown" => &["md", "mdx"],
-        "sh" => &["sh", "bash", "zsh"],
+        "xml" => &["xml", "xsd", "xsl", "svg"],
+        "sql" => &["sql"],
+        "proto" | "protobuf" => &["proto"],
+        "vue" => &["vue"],
+        "svelte" => &["svelte"],
+        "tf" | "terraform" => &["tf", "tfvars"],
+        "md" | "markdown" => &["md", "mdx", "markdown"],
+        "sh" | "shell" | "bash" => &["sh", "bash", "zsh", "ksh"],
+        "ps" | "ps1" | "powershell" => &["ps1", "psm1", "psd1"],
         "yaml" | "yml" => &["yaml", "yml"],
         "html" => &["html", "htm"],
-        "css" => &["css", "scss"],
+        "css" => &["css", "scss", "sass", "less"],
         _ => &[],
+    }
+}
+
+fn matches_single_type(ext_lower: &str, t: &str) -> bool {
+    let exts = type_extensions(t);
+    if exts.is_empty() {
+        ext_lower == t
+    } else {
+        exts.contains(&ext_lower)
     }
 }
 
@@ -149,14 +177,21 @@ fn matches_types(ext_lower: &str, types: &[String]) -> bool {
     if types.is_empty() {
         return true;
     }
-    types.iter().any(|t| {
-        let exts = type_extensions(t);
-        if exts.is_empty() {
-            ext_lower == *t
+    let mut has_include = false;
+    let mut include_matched = false;
+    for raw in types {
+        if let Some(excluded) = raw.strip_prefix('!') {
+            if matches_single_type(ext_lower, excluded) {
+                return false;
+            }
         } else {
-            exts.contains(&ext_lower)
+            has_include = true;
+            if !include_matched && matches_single_type(ext_lower, raw) {
+                include_matched = true;
+            }
         }
-    })
+    }
+    !has_include || include_matched
 }
 
 // ============================================================================
@@ -792,6 +827,7 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::str("sort", None, Some("sort")),
     FlagSpec::str("glob", Some('g'), Some("glob")),
     FlagSpec::str("type", Some('t'), Some("type")),
+    FlagSpec::str("type_not", Some('T'), Some("type-not")),
     FlagSpec::u64_range("max_count", Some('m'), Some("max-count"), 0, u64::MAX),
     FlagSpec::usize_range("max_depth", None, Some("max-depth"), 0, usize::MAX),
     FlagSpec::usize_range("before_context", Some('B'), Some("before-context"), 0, usize::MAX),
@@ -834,6 +870,7 @@ pub(super) const GREP_FLAGS: &[FlagSpec] = &[
     FlagSpec::str("sort", None, Some("sort")),
     FlagSpec::str("glob", Some('g'), Some("glob")),
     FlagSpec::str("type", Some('t'), Some("type")),
+    FlagSpec::str("type_not", Some('T'), Some("type-not")),
     FlagSpec::u64_range("max_count", Some('m'), Some("max-count"), 0, u64::MAX),
     FlagSpec::usize_range("max_depth", None, Some("max-depth"), 0, usize::MAX),
     FlagSpec::usize_range("before_context", Some('B'), Some("before-context"), 0, usize::MAX),
@@ -1281,11 +1318,14 @@ pub(super) fn run_search_sync(
         }
     }
     let globs: Vec<String> = parsed.strs("glob").into_iter().map(str::to_string).collect();
-    let types: Vec<String> = parsed
+    let mut types: Vec<String> = parsed
         .strs("type")
         .into_iter()
         .map(|t| t.to_ascii_lowercase())
         .collect();
+    for t in parsed.strs("type_not") {
+        types.push(format!("!{}", t.to_ascii_lowercase()));
+    }
     let mut patterns: Vec<String> = parsed
         .strs("regexp")
         .into_iter()
