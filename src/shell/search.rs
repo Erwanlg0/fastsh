@@ -484,10 +484,10 @@ impl WorkspaceWalk {
             } else {
                 None
             };
-        let content_epoch_before = walk_ticket
+        let (reset_epoch_before, mutation_seq_before) = walk_ticket
             .as_ref()
-            .map(|(dw, _)| dw.content_epoch.load(Ordering::Acquire))
-            .unwrap_or(0);
+            .map(|(dw, _)| dw.snapshot_epochs())
+            .unwrap_or((0, 0));
         // Only populate the unfiltered `(root, hidden, no_ignore, max_depth)` cache when no glob overrides filter the walk.
         let record_tree = walk_ticket.is_some() && ov.is_none();
         let root_is_canonical = record_tree
@@ -769,12 +769,21 @@ impl WorkspaceWalk {
                 let batch_bins = std::mem::take(
                     &mut *collected_binaries.lock().unwrap_or_else(|e| e.into_inner()),
                 );
-                let epoch_clean = dw.is_active()
-                    && dw.content_epoch.load(Ordering::Acquire) == content_epoch_before;
+                let epoch_clean = dw.is_unchanged(reset_epoch_before, mutation_seq_before);
                 let can_fast_insert = root_is_canonical && !saw_reparse_dir.load(Ordering::Relaxed);
                 if can_fast_insert && epoch_clean {
-                    cache.put_watched_walk_bytes_batch(&dw, content_epoch_before, batch_bytes);
-                    cache.put_watched_walk_binary_batch(&dw, content_epoch_before, batch_bins);
+                    cache.put_watched_walk_bytes_batch(
+                        &dw,
+                        reset_epoch_before,
+                        mutation_seq_before,
+                        batch_bytes,
+                    );
+                    cache.put_watched_walk_binary_batch(
+                        &dw,
+                        reset_epoch_before,
+                        mutation_seq_before,
+                        batch_bins,
+                    );
                 } else if !can_fast_insert || batch_bytes.len() <= 64 {
                     cache.put_file_bytes_batch(batch_bytes);
                     cache.put_binary_batch(batch_bins);
