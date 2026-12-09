@@ -173,6 +173,14 @@ pub(crate) fn check_path_within_root_access(
                 cur.push(seg);
                 match fs::symlink_metadata(&cur) {
                     Ok(meta) => {
+                        #[cfg(windows)]
+                        let is_sym = {
+                            use std::os::windows::fs::MetadataExt;
+                            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                            meta.file_type().is_symlink()
+                                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                        };
+                        #[cfg(not(windows))]
                         let is_sym = meta.file_type().is_symlink();
                         if is_last && access == PathAccess::Unlink && is_sym {
                             // Removing/moving a symlink inside root: verify its parent resolves inside root.

@@ -93,9 +93,18 @@ impl SafeAtomicFile {
             .as_millis();
 
         let mut last_err: Option<io::Error> = None;
+        let base_prefix = if base.len() > 120 {
+            let mut end = 120;
+            while end > 0 && !base.is_char_boundary(end) {
+                end -= 1;
+            }
+            &base[..end]
+        } else {
+            base
+        };
         for _ in 0..MAX_TMP_CREATE_ATTEMPTS {
             let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_name = format!("{base}.tmp.{pid}-{ms}-{seq}");
+            let tmp_name = format!("{base_prefix}.tmp.{pid}-{ms}-{seq}");
             let candidate_tmp = resolved_dst.with_file_name(tmp_name);
             let tmp_path = match root {
                 Some(r) => crate::shell::check_path_within_root(r, &candidate_tmp)
