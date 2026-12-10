@@ -639,7 +639,23 @@ pub(super) const CAT_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("number_all", Some('n'), Some("number")),
     FlagSpec::flag("number_nonblank", Some('b'), Some("number-nonblank")),
     FlagSpec::flag("squeeze_blank", Some('s'), Some("squeeze-blank")),
+    FlagSpec::flag("compact_nums", None, Some("compact-nums")),
+    FlagSpec::usize_range("max_lines", None, Some("max-lines"), 0, usize::MAX),
 ];
+
+fn cached_cat_bytes(path: &Path) -> Option<std::sync::Arc<Vec<u8>>> {
+    let cache = workspace_cache::global();
+    cache.get_cached_bytes(path).or_else(|| {
+        if cache.is_enabled()
+            && fs::metadata(path)
+                .is_ok_and(|meta| meta.len() <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64)
+        {
+            cache.read_file_verified(path).ok()
+        } else {
+            None
+        }
+    })
+}
 
 pub(super) struct CatCommand {
     pub ctx: ExecCtx,
@@ -684,6 +700,8 @@ pub(super) fn run_cat_sync(
     let number_all = parsed.has("number_all");
     let number_nonblank = parsed.has("number_nonblank");
     let squeeze_blank = parsed.has("squeeze_blank");
+    let compact_nums = parsed.has("compact_nums");
+    let max_lines = parsed.last_usize("max_lines");
     let mut files = parsed.into_positionals();
     if files.is_empty() {
         files.push("-".to_string());
@@ -692,9 +710,27 @@ pub(super) fn run_cat_sync(
     let mut exit_code = 0;
     let mut line_num = 1usize;
     let mut prev_blank = false;
+    let mut lines_remaining = max_lines;
 
     for path_str in files {
-        if !number_all && !number_nonblank && !squeeze_blank {
+        if lines_remaining == Some(0) {
+            if path_str != "-" {
+                let full = match ctx.resolve_path(cwd, &path_str, PathAccess::Read) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        let _ = stderr.write_line(&msg);
+                        exit_code = 1;
+                        continue;
+                    }
+                };
+                if let Err(e) = File::open(&full) {
+                    let _ = stderr.write_line(&format!("cat: {path_str}: {e}"));
+                    exit_code = 1;
+                }
+            }
+            continue;
+        }
+        if !number_all && !number_nonblank && !squeeze_blank && lines_remaining.is_none() {
             if path_str == "-" {
                 if let Err(e) = stdin.clone().pipe_to_sender(stdout.clone()) {
                     let _ = stderr.write_line(&format!("cat: {e}"));
@@ -709,35 +745,40 @@ pub(super) fn run_cat_sync(
                         continue;
                     }
                 };
-                match File::open(&full) {
-                    Ok(mut f) => {
-                        let mut buf = vec![0u8; 64 * 1024];
-                        loop {
-                            match f.read(&mut buf) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    if stdout.write_all(&buf[..n]).is_err() {
+                if let Some(bytes) = cached_cat_bytes(&full) {
+                    let _ = stdout.write_all(&bytes);
+                } else {
+                    match File::open(&full) {
+                        Ok(mut f) => {
+                            let mut buf = vec![0u8; 64 * 1024];
+                            loop {
+                                match f.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        if stdout.write_all(&buf[..n]).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = stderr.write_line(&format!("cat: {path_str}: {e}"));
+                                        exit_code = 1;
                                         break;
                                     }
                                 }
-                                Err(e) => {
-                                    let _ = stderr.write_line(&format!("cat: {path_str}: {e}"));
-                                    exit_code = 1;
-                                    break;
-                                }
                             }
                         }
-                    }
-                    Err(e) => {
-                        let _ = stderr.write_line(&format!("cat: {path_str}: {e}"));
-                        exit_code = 1;
+                        Err(e) => {
+                            let _ = stderr.write_line(&format!("cat: {path_str}: {e}"));
+                            exit_code = 1;
+                        }
                     }
                 }
             }
             continue;
         }
 
-        let reader: Box<dyn BufRead> = if path_str == "-" {
+        let cached_bytes;
+        let reader: Box<dyn BufRead + '_> = if path_str == "-" {
             Box::new(BufReader::with_capacity(64 * 1024, PipeReadAdapter(stdin.clone())))
         } else {
             let full = match ctx.resolve_path(cwd, &path_str, PathAccess::Read) {
@@ -748,12 +789,20 @@ pub(super) fn run_cat_sync(
                     continue;
                 }
             };
-            match File::open(&full) {
-                Ok(f) => Box::new(BufReader::with_capacity(64 * 1024, f)),
-                Err(e) => {
-                    let _ = stderr.write_line(&format!("cat: {path_str}: {e}"));
-                    exit_code = 1;
-                    continue;
+            cached_bytes = cached_cat_bytes(&full);
+            if let Some(bytes) = &cached_bytes {
+                Box::new(BufReader::with_capacity(
+                    64 * 1024,
+                    std::io::Cursor::new(bytes.as_slice()),
+                ))
+            } else {
+                match File::open(&full) {
+                    Ok(f) => Box::new(BufReader::with_capacity(64 * 1024, f)),
+                    Err(e) => {
+                        let _ = stderr.write_line(&format!("cat: {path_str}: {e}"));
+                        exit_code = 1;
+                        continue;
+                    }
                 }
             }
         };
@@ -761,6 +810,9 @@ pub(super) fn run_cat_sync(
         let mut reader = reader;
         let mut raw_line = Vec::new();
         loop {
+            if lines_remaining == Some(0) {
+                break;
+            }
             raw_line.clear();
             match reader.read_until(b'\n', &mut raw_line) {
                 Ok(0) => break,
@@ -774,16 +826,29 @@ pub(super) fn run_cat_sync(
                         if is_blank {
                             let _ = stdout.write_all(&raw_line);
                         } else {
-                            let _ = stdout.write_all(format!("{line_num:6}\t").as_bytes());
+                            let number = if compact_nums {
+                                format!("{line_num}\t")
+                            } else {
+                                format!("{line_num:6}\t")
+                            };
+                            let _ = stdout.write_all(number.as_bytes());
                             let _ = stdout.write_all(&raw_line);
                             line_num += 1;
                         }
                     } else if number_all {
-                        let _ = stdout.write_all(format!("{line_num:6}\t").as_bytes());
+                        let number = if compact_nums {
+                            format!("{line_num}\t")
+                        } else {
+                            format!("{line_num:6}\t")
+                        };
+                        let _ = stdout.write_all(number.as_bytes());
                         let _ = stdout.write_all(&raw_line);
                         line_num += 1;
                     } else {
                         let _ = stdout.write_all(&raw_line);
+                    }
+                    if let Some(remaining) = &mut lines_remaining {
+                        *remaining -= 1;
                     }
                 }
                 Err(e) => {

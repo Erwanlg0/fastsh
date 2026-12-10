@@ -2132,6 +2132,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cat_cache_max_lines_and_compact_numbers() {
+        let base = std::env::temp_dir().join(format!("fastsh_cat_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let file = base.join("sample.txt");
+        fs::write(&file, "alpha\n\nbeta\ngamma\n").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        let plain = run_command("cat sample.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(plain.exit_code, 0, "stderr: {}", plain.stderr);
+        assert_eq!(plain.stdout, "alpha\n\nbeta\ngamma\n");
+        assert!(!plain.used_external);
+        assert!(workspace_cache::global().get_cached_bytes(&file).is_some());
+
+        let limited = run_command("cat --max-lines 2 sample.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(limited.exit_code, 0, "stderr: {}", limited.stderr);
+        assert_eq!(limited.stdout, "alpha\n\n");
+
+        let numbered = run_command("cat -n sample.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(numbered.exit_code, 0, "stderr: {}", numbered.stderr);
+        assert_eq!(numbered.stdout, "     1\talpha\n     2\t\n     3\tbeta\n     4\tgamma\n");
+
+        let compact = run_command(
+            "cat -n --compact-nums --max-lines 2 sample.txt",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(compact.exit_code, 0, "stderr: {}", compact.stderr);
+        assert_eq!(compact.stdout, "1\talpha\n2\t\n");
+
+        let zero = run_command("cat --max-lines 0 sample.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(zero.exit_code, 0, "stderr: {}", zero.stderr);
+        assert!(zero.stdout.is_empty());
+
+        let missing = run_command("cat --max-lines 0 missing.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(missing.exit_code, 1);
+        assert!(missing.stderr.contains("missing.txt"));
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn env_preserves_piped_stdin_and_dispatches_all_builtins_in_process() {
         let base = std::env::temp_dir().join(format!("fastsh_env_pipe_dispatch_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
