@@ -2140,7 +2140,9 @@ mod tests {
         fs::write(&file, "alpha\n\nbeta\ngamma\n").unwrap();
         let cwd = base.to_string_lossy().into_owned();
 
-        let plain = run_command("cat sample.txt", Some(&cwd), None).await.unwrap();
+        let plain = run_command("cat sample.txt", Some(&cwd), None)
+            .await
+            .unwrap();
         assert_eq!(plain.exit_code, 0, "stderr: {}", plain.stderr);
         assert_eq!(plain.stdout, "alpha\n\nbeta\ngamma\n");
         assert!(!plain.used_external);
@@ -2156,7 +2158,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(numbered.exit_code, 0, "stderr: {}", numbered.stderr);
-        assert_eq!(numbered.stdout, "     1\talpha\n     2\t\n     3\tbeta\n     4\tgamma\n");
+        assert_eq!(
+            numbered.stdout,
+            "     1\talpha\n     2\t\n     3\tbeta\n     4\tgamma\n"
+        );
 
         let compact = run_command(
             "cat -n --compact-nums --max-lines 2 sample.txt",

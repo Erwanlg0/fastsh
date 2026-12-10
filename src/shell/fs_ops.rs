@@ -1084,8 +1084,8 @@ fn write_tail_data(bytes: &[u8], max_columns: Option<usize>, stdout: &mut ShellP
 
     let mut start = 0;
     while start < bytes.len() {
-        let end = memchr::memchr(b'\n', &bytes[start..])
-            .map_or(bytes.len(), |offset| start + offset + 1);
+        let end =
+            memchr::memchr(b'\n', &bytes[start..]).map_or(bytes.len(), |offset| start + offset + 1);
         let line = &bytes[start..end];
         let (content, ending) = if line.ends_with(b"\r\n") {
             (&line[..line.len() - 2], &line[line.len() - 2..])
