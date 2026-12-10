@@ -212,11 +212,6 @@ pub(crate) struct WalkConfig<'a> {
 pub(crate) struct WalkedFile {
     pub abs_path: PathBuf,
     pub rel_path: String,
-    pub file_name: String,
-    pub ext_lower: String,
-    pub is_dir: bool,
-    pub is_file: bool,
-    pub is_symlink: bool,
     pub watched: bool,
 }
 
@@ -236,11 +231,6 @@ impl WalkedEntryRef<'_> {
         WalkedFile {
             abs_path: self.abs_path.to_path_buf(),
             rel_path: self.rel_path.as_ref().to_string(),
-            file_name: self.file_name.to_string(),
-            ext_lower: self.ext_lower.to_string(),
-            is_dir: self.is_dir,
-            is_file: self.is_file,
-            is_symlink: self.is_symlink,
             watched: self.watched,
         }
     }
@@ -2358,10 +2348,13 @@ pub(super) const FD_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("full_path", Some('p'), Some("full-path")),
     FlagSpec::flag("absolute_path", Some('a'), Some("absolute-path")),
     FlagSpec::flag("print0", Some('0'), Some("print0")),
+    FlagSpec::flag("grouped", None, Some("grouped")),
+    FlagSpec::flag("grouped", None, Some("compact")),
     FlagSpec::opt_str("color", None, Some("color")),
     FlagSpec::str("extension", Some('e'), Some("extension")),
     FlagSpec::str("type", Some('t'), Some("type")),
     FlagSpec::usize_range("max_depth", Some('d'), Some("max-depth"), 0, usize::MAX),
+    FlagSpec::usize_range("limit", None, Some("limit"), 0, usize::MAX),
     FlagSpec::str("exclude", Some('E'), Some("exclude")),
 ];
 
@@ -2418,6 +2411,8 @@ pub(super) fn run_fd_sync(
     let full_path = parsed.has("full_path");
     let absolute_path = parsed.has("absolute_path");
     let null_sep = parsed.has("print0");
+    let grouped = parsed.has("grouped");
+    let limit = parsed.last_usize("limit");
     let max_depth = parsed.last_usize("max_depth");
     let exts: Vec<String> = parsed
         .strs("extension")
@@ -2513,63 +2508,117 @@ pub(super) fn run_fd_sync(
         globs: &excludes,
         types: &[],
     };
-    let outcome = WorkspaceWalk::collect_files(&walk_cfg, ctx, false, false)?;
+    let ov_base = WorkspaceWalk::override_base(&roots, cwd);
+    let exclude_ov = WorkspaceWalk::compile_overrides(ov_base, &excludes)?;
+    let out_entries = Mutex::new(Vec::<String>::new());
+    let outcome = WorkspaceWalk::visit_entries_parallel(
+        &walk_cfg,
+        ctx,
+        exclude_ov.as_ref(),
+        false,
+        false,
+        false,
+        Vec::<String>::new,
+        |local, entry, _bytes| {
+            if !types.is_empty() {
+                let matches_t = types.iter().any(|t| match t {
+                    'f' => entry.is_file,
+                    'd' => entry.is_dir,
+                    'l' => entry.is_symlink,
+                    _ => false,
+                });
+                if !matches_t {
+                    return;
+                }
+            }
+            if !exts.is_empty()
+                && (!entry.is_file || !exts.iter().any(|ext| ext.as_str() == entry.ext_lower))
+            {
+                return;
+            }
+            let fname_or_rel = if entry.file_name.is_empty() {
+                entry.rel_path.as_ref()
+            } else {
+                entry.file_name
+            };
+            let target_str = if full_path {
+                entry.rel_path.as_ref()
+            } else {
+                fname_or_rel
+            };
+            if let Some(ref gp) = glob_ov {
+                if !gp.matched(target_str, false).is_whitelist() {
+                    return;
+                }
+            }
+            if let Some(ref rm) = regex_matcher {
+                if !matches!(rm.is_match(target_str.as_bytes()), Ok(true)) {
+                    return;
+                }
+            }
+            local.push(if absolute_path {
+                entry.abs_path.to_string_lossy().replace('\\', "/")
+            } else {
+                entry.rel_path.as_ref().to_string()
+            });
+        },
+        |mut local| {
+            if !local.is_empty() {
+                if let Ok(mut entries) = out_entries.lock() {
+                    entries.append(&mut local);
+                }
+            }
+        },
+    )?;
     if outcome.aborted {
         return Ok((124, String::new()));
     }
 
-    let mut list: Vec<String> = Vec::new();
-    for entry in outcome.files {
-        if !types.is_empty() {
-            let matches_t = types.iter().any(|t| match t {
-                'f' => entry.is_file,
-                'd' => entry.is_dir,
-                'l' => entry.is_symlink,
-                _ => false,
-            });
-            if !matches_t {
-                continue;
-            }
-        }
-        if !exts.is_empty() && (!entry.is_file || !exts.contains(&entry.ext_lower)) {
-            continue;
-        }
-        let fname_or_rel = if entry.file_name.is_empty() {
-            entry.rel_path.as_str()
-        } else {
-            entry.file_name.as_str()
-        };
-        let target_str = if full_path {
-            entry.rel_path.as_str()
-        } else {
-            fname_or_rel
-        };
-        if let Some(ref gp) = glob_ov {
-            if !gp.matched(target_str, false).is_whitelist() {
-                continue;
-            }
-        }
-        if let Some(ref rm) = regex_matcher {
-            if !matches!(rm.is_match(target_str.as_bytes()), Ok(true)) {
-                continue;
-            }
-        }
-        list.push(if absolute_path {
-            entry.abs_path.to_string_lossy().replace('\\', "/")
-        } else {
-            entry.rel_path
-        });
-    }
-
     emit_skipped_hint(&ctx.stats, outcome.skipped_ignored, "-HI");
+    let mut list = out_entries.into_inner().unwrap_or_default();
     list.sort();
-    let mut out = if null_sep {
+    let more = if let Some(limit) = limit {
+        let more = list.len().saturating_sub(limit);
+        list.truncate(limit);
+        more
+    } else {
+        0
+    };
+
+    let terminator = if null_sep { '\0' } else { '\n' };
+    let mut out = if grouped && !null_sep {
+        let mut out = String::new();
+        let mut current_dir = None;
+        let mut group_files = Vec::new();
+        for path in &list {
+            let (dir, file) = path.rsplit_once('/').unwrap_or((".", path.as_str()));
+            if current_dir.is_some_and(|current| current != dir) {
+                if let Some(dir) = current_dir {
+                    let _ = writeln!(out, "{dir}/: {}", group_files.join(", "));
+                }
+                group_files.clear();
+            }
+            current_dir = Some(dir);
+            group_files.push(file);
+        }
+        if let Some(dir) = current_dir {
+            let _ = writeln!(out, "{dir}/: {}", group_files.join(", "));
+        }
+        out
+    } else if null_sep {
         list.join("\0")
     } else {
         list.join("\n")
     };
-    if !out.is_empty() {
-        out.push(if null_sep { '\0' } else { '\n' });
+    if !out.is_empty() && !out.ends_with(terminator) {
+        out.push(terminator);
+    }
+    if more > 0 {
+        if null_sep {
+            let _ = write!(out, "... (+{more} more)\0");
+        } else {
+            let _ = writeln!(out, "... (+{more} more)");
+        }
     }
     Ok((0, out))
 }

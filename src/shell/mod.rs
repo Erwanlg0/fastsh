@@ -3018,6 +3018,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fd_limit_grouped_filters_preserve_default_output() {
+        let base = std::env::temp_dir().join(format!("fastsh_fd_grouped_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::create_dir_all(base.join("tests")).unwrap();
+        fs::write(base.join("src/a.rs"), "").unwrap();
+        fs::write(base.join("src/b.rs"), "").unwrap();
+        fs::write(base.join("tests/c.rs"), "").unwrap();
+        fs::write(base.join("xyz.rs"), "").unwrap();
+        fs::write(base.join("src/not_rs.txt"), "").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        let grouped = run_command(
+            "fd -t f -e rs --limit 1 --grouped '^(a|b|c)'",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(grouped.exit_code, 0, "stderr: {}", grouped.stderr);
+        assert_eq!(grouped.stdout, "src/: a.rs\n... (+2 more)\n");
+
+        let compact = run_command(
+            "fd -t f -e rs --limit 1 --compact '^(a|b|c)'",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(compact.exit_code, 0, "stderr: {}", compact.stderr);
+        assert_eq!(compact.stdout, grouped.stdout);
+
+        let default = run_command("fd -t f -e rs '^(a|b|c)'", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(default.exit_code, 0, "stderr: {}", default.stderr);
+        assert_eq!(default.stdout, "src/a.rs\nsrc/b.rs\ntests/c.rs\n");
+
+        let globbed = run_command("fd --glob '*.rs'", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(globbed.exit_code, 0, "stderr: {}", globbed.stderr);
+        assert_eq!(globbed.stdout, "src/a.rs\nsrc/b.rs\ntests/c.rs\nxyz.rs\n");
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn fd_lone_existing_dir_positional_lists_directory_and_rg_fast_reject_handles_crlf() {
         let base = std::env::temp_dir().join(format!("fastsh_fd_rg_p22_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
