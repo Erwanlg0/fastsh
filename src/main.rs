@@ -118,6 +118,12 @@ enum Commands {
         /// Rolling window: 24h, 7d, or all
         #[arg(long, default_value = "24h")]
         window: String,
+        /// Filter events from this local date (YYYY-MM-DD, inclusive)
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        from: Option<String>,
+        /// Filter events up to this local date (YYYY-MM-DD, inclusive)
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        to: Option<String>,
         /// Output machine-readable JSON snapshot
         #[arg(long)]
         json: bool,
@@ -133,6 +139,12 @@ enum Commands {
         /// Open in regular browser tab instead of compact app window
         #[arg(long)]
         browser: bool,
+        /// Initial start date filter (YYYY-MM-DD, inclusive)
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        from: Option<String>,
+        /// Initial end date filter (YYYY-MM-DD, inclusive)
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        to: Option<String>,
     },
     /// Check for or install the latest verified GitHub release of fastsh
     Update {
@@ -1036,14 +1048,22 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let _ = tokio::task::spawn_blocking(move || metrics_writer.shutdown()).await;
             wait_res?;
         }
-        Commands::Stats { window, json } => {
+        Commands::Stats {
+            window,
+            from,
+            to,
+            json,
+        } => {
+            let date_range = metrics::DateRange::parse(from.as_deref(), to.as_deref())
+                .map_err(anyhow::Error::msg)?;
             let path = metrics::metrics_path();
             let events = metrics::read_events_from_path(&path);
             let alerts_since_ms = metrics::read_alerts_cleared_ms(&path);
             let agents = install::inspect_agent_status();
-            let snap = metrics::aggregate_with_alerts_since(
+            let snap = metrics::aggregate_with_date_range(
                 &events,
                 metrics::TimeWindow::parse(&window),
+                date_range,
                 None,
                 None,
                 agents,
@@ -1056,8 +1076,16 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 print!("{}", metrics::format_stats_cli(&snap));
             }
         }
-        Commands::Ui { port, no_open, browser } => {
-            ui::run_ui_server(port, no_open, browser, None)?;
+        Commands::Ui {
+            port,
+            no_open,
+            browser,
+            from,
+            to,
+        } => {
+            let date_range = metrics::DateRange::parse(from.as_deref(), to.as_deref())
+                .map_err(anyhow::Error::msg)?;
+            ui::run_ui_server_with_range(port, no_open, browser, None, date_range)?;
         }
         Commands::Update { check } => match update::run_update(check).await {
             Ok(msg) => print!("{msg}"),
