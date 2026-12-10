@@ -685,13 +685,6 @@ impl WorkspaceWalk {
                             is_symlink: is_l,
                         });
                     }
-                    if defer_override {
-                        if let Some(ov_ref) = ov {
-                            if !Self::override_allows(ov_ref, path, is_d) {
-                                return WalkState::Continue;
-                            }
-                        }
-                    }
                     if files_only && !is_f {
                         return WalkState::Continue;
                     }
@@ -2587,22 +2580,15 @@ pub(super) fn run_fd_sync(
 
     let terminator = if null_sep { '\0' } else { '\n' };
     let mut out = if grouped && !null_sep {
-        let mut out = String::new();
-        let mut current_dir = None;
-        let mut group_files = Vec::new();
+        let mut groups: std::collections::BTreeMap<&str, Vec<&str>> =
+            std::collections::BTreeMap::new();
         for path in &list {
             let (dir, file) = path.rsplit_once('/').unwrap_or((".", path.as_str()));
-            if current_dir.is_some_and(|current| current != dir) {
-                if let Some(dir) = current_dir {
-                    let _ = writeln!(out, "{dir}/: {}", group_files.join(", "));
-                }
-                group_files.clear();
-            }
-            current_dir = Some(dir);
-            group_files.push(file);
+            groups.entry(dir).or_default().push(file);
         }
-        if let Some(dir) = current_dir {
-            let _ = writeln!(out, "{dir}/: {}", group_files.join(", "));
+        let mut out = String::new();
+        for (dir, files) in groups {
+            let _ = writeln!(out, "{dir}/: {}", files.join(", "));
         }
         out
     } else if null_sep {

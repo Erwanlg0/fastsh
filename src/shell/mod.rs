@@ -3134,10 +3134,12 @@ mod tests {
     async fn fd_limit_grouped_filters_preserve_default_output() {
         let base = std::env::temp_dir().join(format!("fastsh_fd_grouped_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(base.join("src")).unwrap();
+        fs::create_dir_all(base.join("src/sub")).unwrap();
         fs::create_dir_all(base.join("tests")).unwrap();
         fs::write(base.join("src/a.rs"), "").unwrap();
         fs::write(base.join("src/b.rs"), "").unwrap();
+        fs::write(base.join("src/sub/m.rs"), "").unwrap();
+        fs::write(base.join("src/z.rs"), "").unwrap();
         fs::write(base.join("tests/c.rs"), "").unwrap();
         fs::write(base.join("xyz.rs"), "").unwrap();
         fs::write(base.join("src/not_rs.txt"), "").unwrap();
@@ -3152,6 +3154,15 @@ mod tests {
         .unwrap();
         assert_eq!(grouped.exit_code, 0, "stderr: {}", grouped.stderr);
         assert_eq!(grouped.stdout, "src/: a.rs\n... (+2 more)\n");
+
+        let grouped_interleaved = run_command("fd -t f -e rs --grouped", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(grouped_interleaved.exit_code, 0, "stderr: {}", grouped_interleaved.stderr);
+        assert_eq!(
+            grouped_interleaved.stdout,
+            "./: xyz.rs\nsrc/: a.rs, b.rs, z.rs\nsrc/sub/: m.rs\ntests/: c.rs\n"
+        );
 
         let compact = run_command(
             "fd -t f -e rs --limit 1 --compact '^(a|b|c)'",
@@ -3173,7 +3184,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(globbed.exit_code, 0, "stderr: {}", globbed.stderr);
-        assert_eq!(globbed.stdout, "src/a.rs\nsrc/b.rs\ntests/c.rs\nxyz.rs\n");
+        assert_eq!(
+            globbed.stdout,
+            "src/a.rs\nsrc/b.rs\nsrc/sub/m.rs\nsrc/z.rs\ntests/c.rs\nxyz.rs\n"
+        );
 
         workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
