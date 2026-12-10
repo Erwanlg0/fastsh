@@ -1342,7 +1342,16 @@ fn digest_local_output(
         }
     } else {
         let combined = streams.render_combined();
-        digest::smart_digest(&combined, budget, kind_hint, line_offset, hint)
+        let is_slice_output = streams.stderr.is_empty()
+            && combined
+                .lines()
+                .next()
+                .is_some_and(|line| line.starts_with("==> ") && line.ends_with(" <=="));
+        if is_slice_output && combined.len() <= budget.saturating_mul(2) {
+            combined
+        } else {
+            digest::smart_digest(&combined, budget, kind_hint, line_offset, hint)
+        }
     };
 
     if let JumpHint::SpillFile {
@@ -1706,6 +1715,28 @@ mod tests {
             web_hits: 0,
             web_cached_hits: 0,
         }
+    }
+
+    #[test]
+    fn near_budget_slice_output_keeps_its_code_lines() {
+        let mut text = String::from("==> src/file.rs:1-10 (of 100) <==\n");
+        for line in 1..=10 {
+            text.push_str(&format!(
+                "{line}: pub fn f{line}() {{ let marker = \"{}\"; }}\n",
+                "x".repeat(80)
+            ));
+        }
+        let streams = StreamBody {
+            stdout: text.clone(),
+            stderr: String::new(),
+        };
+        let budget = text.len() * 3 / 4;
+        let rendered = digest_local_output(&streams, false, budget, 0, &JumpHint::None);
+
+        assert!(rendered.len() <= budget);
+        assert!(rendered.contains("==> src/file.rs:1-10 (of 100) <=="));
+        assert!(rendered.contains("pub fn f1"));
+        assert!(!rendered.contains("[table:"));
     }
 
     #[test]
