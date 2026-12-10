@@ -661,6 +661,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rg_heading_max_columns_and_glob_warms_tree_cache() {
+        let base = std::env::temp_dir().join(format!("fastsh_rg_heading_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("a.txt"), "needle αβγδ rest\n").unwrap();
+        fs::write(base.join("b.txt"), "needle x\n").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        let headed = run_command(
+            "rg --heading --max-columns 8 -g '*.txt' needle .",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(headed.exit_code, 0, "stderr: {}", headed.stderr);
+        assert_eq!(headed.stdout, "a.txt\n1:needle …\nb.txt\n1:needle x\n");
+        assert!(workspace_cache::global()
+            .get_tree(&base, false, false, None)
+            .is_some());
+
+        let default = run_command("rg needle a.txt b.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(default.exit_code, 0, "stderr: {}", default.stderr);
+        assert_eq!(
+            default.stdout,
+            "a.txt:1:needle αβγδ rest\nb.txt:1:needle x\n"
+        );
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn rg_and_fd_case_mode_flags_last_flag_wins() {
         for flag in ["--case-sensitive", "-s"] {
             let cmd = format!("echo Needle | rg -i {flag} '^needle$'");
