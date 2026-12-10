@@ -2418,6 +2418,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tail_cached_slices_and_max_columns_are_utf8_safe() {
+        let base = std::env::temp_dir().join(format!("fastsh_tail_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cached_file = base.join("cached.log");
+        let cold_file = base.join("cold.log");
+        let content = "1234567éx\nsecondline\nfinal";
+        fs::write(&cached_file, content).unwrap();
+        fs::write(&cold_file, content).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        let warm = run_command("cat cached.log", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(warm.exit_code, 0, "stderr: {}", warm.stderr);
+        assert_eq!(warm.stdout, content);
+        assert!(workspace_cache::global()
+            .get_cached_bytes(&cached_file)
+            .is_some());
+
+        let last_lines = run_command("tail -n 2 cached.log", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(last_lines.exit_code, 0, "stderr: {}", last_lines.stderr);
+        assert_eq!(last_lines.stdout, "secondline\nfinal");
+
+        let from_line = run_command("tail -n +2 cached.log", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(from_line.exit_code, 0, "stderr: {}", from_line.stderr);
+        assert_eq!(from_line.stdout, "secondline\nfinal");
+
+        let last_bytes = run_command("tail -c 3 cached.log", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(last_bytes.exit_code, 0, "stderr: {}", last_bytes.stderr);
+        assert_eq!(last_bytes.stdout, "nal");
+
+        let cached_columns = run_command("tail -n 3 --max-cols 8 cached.log", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(cached_columns.exit_code, 0, "stderr: {}", cached_columns.stderr);
+        assert_eq!(cached_columns.stdout, "1234567…\nsecondl…\nfinal");
+
+        let disk_columns = run_command("tail --max-cols 8 cold.log", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(disk_columns.exit_code, 0, "stderr: {}", disk_columns.stderr);
+        assert_eq!(disk_columns.stdout, "1234567…\nsecondl…\nfinal");
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn migrated_posix_flags_preserve_head_tail_rg_color_sed_and_diff() {
         let base = std::env::temp_dir().join(format!("fastsh_flags_wave2_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);

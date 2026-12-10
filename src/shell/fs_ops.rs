@@ -872,6 +872,7 @@ pub(super) const HEAD_TAIL_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("verbose", Some('v'), Some("verbose")),
     FlagSpec::str("lines", Some('n'), Some("lines")),
     FlagSpec::usize_range("bytes", Some('c'), Some("bytes"), 0, usize::MAX),
+    FlagSpec::usize_range("max_columns", None, Some("max-cols"), 0, usize::MAX),
 ];
 
 pub(super) struct HeadCommand {
@@ -966,12 +967,12 @@ fn stream_file_tail_from<R: Read>(
 
 fn try_tail_seek_regular_file(
     file: &mut File,
+    file_len: u64,
     count: &SliceCount,
     abort_flag: &std::sync::atomic::AtomicBool,
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> Option<i32> {
-    let file_len = file.seek(SeekFrom::End(0)).ok()?;
     match count {
         SliceCount::Bytes(n) => {
             if *n == 0 || file_len == 0 {
@@ -1040,6 +1041,77 @@ fn try_tail_seek_regular_file(
     }
 }
 
+fn tail_cached_slice<'a>(bytes: &'a [u8], count: &SliceCount) -> &'a [u8] {
+    match count {
+        SliceCount::Bytes(n) => &bytes[bytes.len().saturating_sub(*n)..],
+        SliceCount::Lines(0) => &bytes[bytes.len()..],
+        SliceCount::Lines(n) => {
+            let end = if bytes.last() == Some(&b'\n') {
+                bytes.len() - 1
+            } else {
+                bytes.len()
+            };
+            let mut remaining = *n;
+            for idx in memchr::memchr_iter(b'\n', &bytes[..end]).rev() {
+                remaining -= 1;
+                if remaining == 0 {
+                    return &bytes[idx + 1..];
+                }
+            }
+            bytes
+        }
+        SliceCount::FromLine(start_line) => {
+            let mut remaining = start_line.saturating_sub(1);
+            if remaining == 0 {
+                return bytes;
+            }
+            for idx in memchr::memchr_iter(b'\n', bytes) {
+                remaining -= 1;
+                if remaining == 0 {
+                    return &bytes[idx + 1..];
+                }
+            }
+            &bytes[bytes.len()..]
+        }
+    }
+}
+
+fn write_tail_data(bytes: &[u8], max_columns: Option<usize>, stdout: &mut ShellPipeWriter) {
+    let Some(max_columns) = max_columns else {
+        let _ = stdout.write_all(bytes);
+        return;
+    };
+
+    let mut start = 0;
+    while start < bytes.len() {
+        let end = memchr::memchr(b'\n', &bytes[start..])
+            .map_or(bytes.len(), |offset| start + offset + 1);
+        let line = &bytes[start..end];
+        let (content, ending) = if line.ends_with(b"\r\n") {
+            (&line[..line.len() - 2], &line[line.len() - 2..])
+        } else if line.ends_with(b"\n") {
+            (&line[..line.len() - 1], &line[line.len() - 1..])
+        } else {
+            (line, &[][..])
+        };
+        let text = String::from_utf8_lossy(content);
+        if text.char_indices().nth(max_columns).is_some() {
+            if max_columns > 0 {
+                let prefix_end = text
+                    .char_indices()
+                    .nth(max_columns - 1)
+                    .map_or(text.len(), |(idx, _)| idx);
+                let _ = stdout.write_all(text[..prefix_end].as_bytes());
+                let _ = stdout.write_all("…".as_bytes());
+            }
+        } else {
+            let _ = stdout.write_all(content);
+        }
+        let _ = stdout.write_all(ending);
+        start = end;
+    }
+}
+
 pub(super) fn run_head_or_tail_sync(
     is_head: bool,
     args: &[String],
@@ -1092,6 +1164,7 @@ pub(super) fn run_head_or_tail_sync(
 
     let quiet = parsed.has("quiet");
     let verbose = parsed.has("verbose");
+    let max_columns = parsed.last_usize("max_columns");
     let mut files = parsed.into_positionals();
     if files.is_empty() {
         files.push("-".to_string());
@@ -1105,17 +1178,39 @@ pub(super) fn run_head_or_tail_sync(
             return 124;
         }
         let mut wrote_header = false;
-        let mut reader: Box<dyn BufRead> = if path_str == "-" {
-            Box::new(BufReader::with_capacity(64 * 1024, PipeReadAdapter(stdin.clone())))
+        let full = if path_str == "-" {
+            None
         } else {
-            let full = match ctx.resolve_path(cwd, path_str, PathAccess::Read) {
-                Ok(p) => p,
+            match ctx.resolve_path(cwd, path_str, PathAccess::Read) {
+                Ok(p) => Some(p),
                 Err(msg) => {
                     let _ = stderr.write_line(&msg);
                     exit_code = 1;
                     continue;
                 }
-            };
+            }
+        };
+        if !is_head {
+            if let Some(full) = &full {
+                if let Some(bytes) = workspace_cache::global().get_cached_bytes(full) {
+                    if show_headers {
+                        if idx > 0 {
+                            let _ = stdout.write_all(b"\n");
+                        }
+                        let _ = stdout.write_line(&format!("==> {path_str} <=="));
+                    }
+                    let line_columns = if matches!(&count, SliceCount::Bytes(_)) {
+                        None
+                    } else {
+                        max_columns
+                    };
+                    write_tail_data(tail_cached_slice(&bytes, &count), line_columns, stdout);
+                    continue;
+                }
+            }
+        }
+
+        let mut reader: Box<dyn BufRead> = if let Some(full) = full {
             let mut f = match File::open(&full) {
                 Ok(f) => f,
                 Err(e) => {
@@ -1124,39 +1219,46 @@ pub(super) fn run_head_or_tail_sync(
                     continue;
                 }
             };
-            if !is_head && matches!(count, SliceCount::Lines(_) | SliceCount::Bytes(_)) {
-                if f.metadata().is_ok_and(|m| m.is_file()) {
-                    if show_headers {
-                        if idx > 0 {
-                            let _ = stdout.write_all(b"\n");
+            let can_seek_tail = !is_head
+                && matches!(&count, SliceCount::Lines(_) | SliceCount::Bytes(_))
+                && (max_columns.is_none() || matches!(&count, SliceCount::Bytes(_)));
+            if can_seek_tail {
+                match f.metadata() {
+                    Ok(meta) if meta.is_file() => {
+                        if show_headers {
+                            if idx > 0 {
+                                let _ = stdout.write_all(b"\n");
+                            }
+                            let _ = stdout.write_line(&format!("==> {path_str} <=="));
+                            wrote_header = true;
                         }
-                        let _ = stdout.write_line(&format!("==> {path_str} <=="));
-                        wrote_header = true;
+                        match try_tail_seek_regular_file(
+                            &mut f,
+                            meta.len(),
+                            &count,
+                            &ctx.stats.abort_flag,
+                            stdout,
+                            stderr,
+                        ) {
+                            Some(124) => return 124,
+                            Some(0) => continue,
+                            Some(code) => {
+                                exit_code = code;
+                                continue;
+                            }
+                            None => {
+                                let _ = f.seek(SeekFrom::Start(0));
+                                Box::new(BufReader::with_capacity(64 * 1024, f))
+                            }
+                        }
                     }
-                    match try_tail_seek_regular_file(
-                        &mut f,
-                        &count,
-                        &ctx.stats.abort_flag,
-                        stdout,
-                        stderr,
-                    ) {
-                        Some(124) => return 124,
-                        Some(0) => continue,
-                        Some(code) => {
-                            exit_code = code;
-                            continue;
-                        }
-                        None => {
-                            let _ = f.seek(SeekFrom::Start(0));
-                            Box::new(BufReader::with_capacity(64 * 1024, f))
-                        }
-                    }
-                } else {
-                    Box::new(BufReader::with_capacity(64 * 1024, f))
+                    _ => Box::new(BufReader::with_capacity(64 * 1024, f)),
                 }
             } else {
                 Box::new(BufReader::with_capacity(64 * 1024, f))
             }
+        } else {
+            Box::new(BufReader::with_capacity(64 * 1024, PipeReadAdapter(stdin.clone())))
         };
 
         if show_headers && !wrote_header {
@@ -1177,9 +1279,7 @@ pub(super) fn run_head_or_tail_sync(
                     line.clear();
                     match reader.read_until(b'\n', &mut line) {
                         Ok(0) => break,
-                        Ok(_) => {
-                            let _ = stdout.write_all(&line);
-                        }
+                        Ok(_) => write_tail_data(&line, max_columns, stdout),
                         Err(e) => {
                             let _ = stderr.write_line(&format!("{cmd_name}: {e}"));
                             exit_code = 1;
@@ -1240,7 +1340,7 @@ pub(super) fn run_head_or_tail_sync(
                     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                         return 124;
                     }
-                    let _ = stdout.write_all(&l);
+                    write_tail_data(&l, max_columns, stdout);
                 }
             }
             (SliceCount::FromLine(start_line), false) => {
@@ -1255,7 +1355,7 @@ pub(super) fn run_head_or_tail_sync(
                         Ok(0) => break,
                         Ok(_) => {
                             if cur >= *start_line {
-                                let _ = stdout.write_all(&line);
+                                write_tail_data(&line, max_columns, stdout);
                             }
                             cur += 1;
                         }
