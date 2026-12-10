@@ -718,14 +718,46 @@ fn spawn_ui_watchdog_with_timings(
     })
 }
 
+#[allow(dead_code)]
 pub fn run_ui_server(
     port: u16,
     no_open: bool,
     browser: bool,
     metrics_override: Option<PathBuf>,
 ) -> anyhow::Result<()> {
+    run_ui_server_with_range(
+        port,
+        no_open,
+        browser,
+        metrics_override,
+        metrics::DateRange::default(),
+    )
+}
+
+pub fn run_ui_server_with_range(
+    port: u16,
+    no_open: bool,
+    browser: bool,
+    metrics_override: Option<PathBuf>,
+    date_range: metrics::DateRange,
+) -> anyhow::Result<()> {
     let mut handle = start_ui_server_background(port, metrics_override)?;
-    let url = format!("http://127.0.0.1:{}/", handle.addr.port());
+    let mut query_parts = Vec::new();
+    if let Some(f) = date_range.from {
+        query_parts.push(format!("from={f}"));
+    }
+    if let Some(t) = date_range.to {
+        query_parts.push(format!("to={t}"));
+    }
+    let url = if query_parts.is_empty() {
+        format!("http://127.0.0.1:{}/", handle.addr.port())
+    } else {
+        format!(
+            "http://127.0.0.1:{}/?{}",
+            handle.addr.port(),
+            query_parts.join("&")
+        )
+    };
     println!("fastsh ui listening on {url} (Ctrl+C or close window to exit)");
     let _watchdog = if !no_open {
         let app_child = launch_ui_window(&url, browser);
@@ -1005,15 +1037,27 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
                 .store(metrics::now_unix_ms(), Ordering::Relaxed);
             state.goodbye_ms.store(0, Ordering::Relaxed);
             let params = parse_query(query_str);
+            let date_range = match metrics::DateRange::parse(
+                params.get("from").map(String::as_str),
+                params.get("to").map(String::as_str),
+            ) {
+                Ok(r) => r,
+                Err(msg) => {
+                    let body = serde_json::json!({ "error": msg }).to_string();
+                    write_response(stream, 400, "Bad Request", "application/json", body.as_bytes());
+                    return;
+                }
+            };
             let window = TimeWindow::parse(params.get("window").map(String::as_str).unwrap_or("24h"));
             let client = params.get("client").map(String::as_str);
             let project = params.get("project").map(String::as_str);
             let events = read_events_cached(&state.ledger_path, &state.ledger_cache);
             let alerts_since_ms = metrics::read_alerts_cleared_ms(&state.ledger_path);
             let agents = inspect_agent_status_cached(&state.agent_cache, AGENT_STATUS_TTL);
-            let snap = metrics::aggregate_with_alerts_since(
+            let snap = metrics::aggregate_with_date_range(
                 &events,
                 window,
+                date_range,
                 client,
                 project,
                 agents,
@@ -1874,6 +1918,48 @@ mod tests {
             "--browser watchdog took too long to stop server ({:?})",
             t0.elapsed()
         );
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn snapshot_endpoint_validates_date_range_params() {
+        let tmp = std::env::temp_dir().join(format!("fastsh-ui-dates-{}.jsonl", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let mut srv = start_ui_server_background(0, Some(tmp.clone())).unwrap();
+        let port = srv.addr.port();
+
+        let (code_bad_fmt, body_bad_fmt) = send_raw_http(
+            srv.addr,
+            &format!("GET /api/snapshot?from=2026/01/01 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(code_bad_fmt, 400);
+        let v_fmt: serde_json::Value = serde_json::from_str(&body_bad_fmt).unwrap();
+        assert!(v_fmt["error"].as_str().unwrap().contains("YYYY-MM-DD"));
+
+        let (code_inverted, body_inverted) = send_raw_http(
+            srv.addr,
+            &format!(
+                "GET /api/snapshot?from=2026-06-10&to=2026-06-01 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            ),
+        );
+        assert_eq!(code_inverted, 400);
+        let v_inv: serde_json::Value = serde_json::from_str(&body_inverted).unwrap();
+        assert!(v_inv["error"].as_str().unwrap().contains("after"));
+
+        let (code_ok, body_ok) = send_raw_http(
+            srv.addr,
+            &format!(
+                "GET /api/snapshot?from=2026-06-01&to=2026-06-03 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            ),
+        );
+        assert_eq!(code_ok, 200);
+        let v_ok: serde_json::Value = serde_json::from_str(&body_ok).unwrap();
+        assert_eq!(v_ok["window"], "custom");
+        assert_eq!(v_ok["from_date"], "2026-06-01");
+        assert_eq!(v_ok["to_date"], "2026-06-03");
+        assert_eq!(v_ok["buckets"].as_array().unwrap().len(), 3);
+
+        srv.stop_and_join();
         let _ = fs::remove_file(&tmp);
     }
 }
