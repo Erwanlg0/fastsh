@@ -13,6 +13,7 @@ mod output;
 mod runner_win;
 mod session;
 mod shell;
+mod slice_symbol;
 mod ui;
 mod update;
 mod web;

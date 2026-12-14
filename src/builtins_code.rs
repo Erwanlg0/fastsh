@@ -2870,7 +2870,7 @@ fn strip_rust_visibility(s: &str) -> &str {
     s
 }
 
-fn has_outline_rules(ext: &str) -> bool {
+pub(crate) fn has_outline_rules(ext: &str) -> bool {
     matches!(
         ext,
         "rs" | "py"
@@ -3552,32 +3552,6 @@ impl ShellCommand for SliceCommand {
     }
 }
 
-fn parse_slice_spec(spec: &str, default_ctx: usize) -> Option<(&str, usize, usize)> {
-    // Handles Windows paths like `C:/foo/bar.rs:10-20` by scanning from the right!
-    let colon = spec.rfind(':')?;
-    let path_part = &spec[..colon];
-    let range_part = &spec[colon + 1..];
-    if range_part.is_empty() || path_part.is_empty() {
-        return None;
-    }
-    if let Some((a, b)) = range_part.split_once('-') {
-        let s = a.trim().parse::<usize>().ok()?.max(1);
-        let e = if b.trim().is_empty() {
-            s.saturating_add(50)
-        } else {
-            b.trim().parse::<usize>().ok()?.max(s)
-        };
-        Some((path_part, s, e))
-    } else {
-        let center = range_part.trim().parse::<usize>().ok()?.max(1);
-        Some((
-            path_part,
-            center.saturating_sub(default_ctx).max(1),
-            center.saturating_add(default_ctx),
-        ))
-    }
-}
-
 const SLICE_SPECS: &[FlagSpec] = &[
     FlagSpec::usize_range("context", Some('C'), Some("context"), 0, usize::MAX),
     FlagSpec::flag("no_line_number", Some('N'), Some("no-line-number")),
@@ -3598,8 +3572,8 @@ pub(crate) fn run_slice_sync(
             0,
             PosixArgParser::format_usage(
                 "slice",
-                "[OPTIONS] <file:start-end | file:line> [...]",
-                "View line ranges from one or more files.",
+                "[OPTIONS] <file:start-end[,s2-e2] | file:line | file#symbol[,sym2]> [...]",
+                "View line ranges or symbol definitions from one or more files.",
                 SLICE_SPECS,
             ),
             String::new(),
@@ -3620,14 +3594,16 @@ pub(crate) fn run_slice_sync(
     let mut out = String::new();
     let mut err = String::new();
     let mut code = 0;
-    for (idx, raw) in specs.iter().enumerate() {
-        let Some((file_str, start_l, end_l)) = parse_slice_spec(raw, context) else {
+    let mut emitted_sections = 0usize;
+    for raw in &specs {
+        let Some(target) = crate::slice_symbol::parse_slice_target(raw, context) else {
             err.push_str(&format!(
-                "slice: invalid spec '{raw}' (expected file:start-end or file:line)\n"
+                "slice: invalid spec '{raw}' (expected file:start-end[,s2-e2], file:line, or file#symbol)\n"
             ));
             code = 1;
             continue;
         };
+        let file_str = target.file;
         let read = if crate::shell::fence::is_null_device(file_str) {
             // `/dev/null` / `NUL`: an empty file (reported as past EOF), never a path lookup.
             Ok(std::sync::Arc::new(Vec::new()))
@@ -3644,30 +3620,52 @@ pub(crate) fn run_slice_sync(
         };
         match read {
             Ok(bytes) => {
-                if idx > 0 {
-                    out.push('\n');
-                }
                 let decoded =
                     crate::encoding::decode_bytes_smart(&bytes, ctx.fallback_preference(), true);
                 ctx.record_lossy_replacements(decoded.invalid_sequences);
                 let text = decoded.text;
                 let lines: Vec<&str> = text.lines().collect();
-                if lines.is_empty() || start_l > lines.len() {
-                    out.push_str(&format!(
-                        "==> {file_str}:{start_l}-{end_l} (of {}, past EOF) <==\n",
-                        lines.len()
-                    ));
-                    continue;
-                }
-                let s = start_l;
-                let e = end_l.min(lines.len());
-                out.push_str(&format!("==> {file_str}:{s}-{e} (of {}) <==\n", lines.len()));
-                for lnum in s..=e {
-                    let line = lines[lnum - 1].trim_end_matches('\r');
-                    if show_nums {
-                        out.push_str(&format!("{lnum}: {line}\n"));
-                    } else {
-                        out.push_str(&format!("{line}\n"));
+                let resolved_ranges: Vec<(usize, usize)> = match target.selectors {
+                    crate::slice_symbol::SliceSelectors::Ranges(r) => r,
+                    crate::slice_symbol::SliceSelectors::Symbols(syms) => {
+                        let mut found = Vec::new();
+                        for sym in syms {
+                            let ranges =
+                                crate::slice_symbol::resolve_symbol_ranges(&lines, file_str, sym);
+                            if ranges.is_empty() {
+                                err.push_str(&format!(
+                                    "slice: symbol '{sym}' not found in {file_str} (try `outline {file_str}`)\n"
+                                ));
+                                code = 1;
+                            } else {
+                                found.extend(ranges);
+                            }
+                        }
+                        found
+                    }
+                };
+                for (start_l, end_l) in resolved_ranges {
+                    if emitted_sections > 0 {
+                        out.push('\n');
+                    }
+                    emitted_sections += 1;
+                    if lines.is_empty() || start_l > lines.len() {
+                        out.push_str(&format!(
+                            "==> {file_str}:{start_l}-{end_l} (of {}, past EOF) <==\n",
+                            lines.len()
+                        ));
+                        continue;
+                    }
+                    let s = start_l;
+                    let e = end_l.min(lines.len());
+                    out.push_str(&format!("==> {file_str}:{s}-{e} (of {}) <==\n", lines.len()));
+                    for lnum in s..=e {
+                        let line = lines[lnum - 1].trim_end_matches('\r');
+                        if show_nums {
+                            out.push_str(&format!("{lnum}: {line}\n"));
+                        } else {
+                            out.push_str(&format!("{line}\n"));
+                        }
                     }
                 }
             }
