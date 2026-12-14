@@ -2870,7 +2870,7 @@ fn strip_rust_visibility(s: &str) -> &str {
     s
 }
 
-fn has_outline_rules(ext: &str) -> bool {
+pub(crate) fn has_outline_rules(ext: &str) -> bool {
     matches!(
         ext,
         "rs" | "py"

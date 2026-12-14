@@ -1342,10 +1342,20 @@ fn should_allow_native_shell_for_host(host: HookHost, cmd: &str, is_daemon: bool
         || NATIVE_SHELL_ALLOW_TOKENS.iter().any(|tok| low.contains(tok))
 }
 
+#[cfg(test)]
 fn evaluate_pre_tool_use_hook_with_homes(
     host: HookHost,
     stdin_json: &str,
     homes: Option<&HomePaths>,
+) -> String {
+    evaluate_pre_tool_use_hook_with_homes_opts(host, stdin_json, homes, false)
+}
+
+fn evaluate_pre_tool_use_hook_with_homes_opts(
+    host: HookHost,
+    stdin_json: &str,
+    homes: Option<&HomePaths>,
+    soft_read: bool,
 ) -> String {
     if is_hook_disabled() {
         return allow_json(host);
@@ -1368,6 +1378,17 @@ fn evaluate_pre_tool_use_hook_with_homes(
                 .and_then(|t| t.get("name"))
                 .and_then(|v| v.as_str());
             if let Some(n) = name {
+                if n == "read_file" && soft_read {
+                    if let Some(args) = val.get("toolCall").and_then(|t| t.get("args")) {
+                        if let Some(rewritten) = crate::hook_soft_read::evaluate_antigravity_soft_read(
+                            args,
+                            crate::hook_soft_read::SOFT_READ_DEFAULT_MAX_LINES,
+                        ) {
+                            return rewritten;
+                        }
+                    }
+                    return allow_json(host);
+                }
                 if n != "run_command" {
                     return allow_json(host);
                 }
@@ -1457,9 +1478,13 @@ fn evaluate_pre_tool_use_hook_with_homes(
     deny_json(host)
 }
 
-pub fn evaluate_pre_tool_use_hook(host: HookHost, stdin_json: &str) -> String {
+pub fn evaluate_pre_tool_use_hook_opts(
+    host: HookHost,
+    stdin_json: &str,
+    soft_read: bool,
+) -> String {
     let homes = HomePaths::from_env().ok();
-    evaluate_pre_tool_use_hook_with_homes(host, stdin_json, homes.as_ref())
+    evaluate_pre_tool_use_hook_with_homes_opts(host, stdin_json, homes.as_ref(), soft_read)
 }
 
 pub fn hook_fallback_json(host_raw: &str) -> String {
@@ -1470,22 +1495,36 @@ pub fn hook_fallback_json(host_raw: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn run_hook_from_reader(
     host_raw: &str,
     reader: &mut dyn std::io::Read,
 ) -> Result<String, String> {
+    run_hook_from_reader_opts(host_raw, reader, false)
+}
+
+fn run_hook_from_reader_opts(
+    host_raw: &str,
+    reader: &mut dyn std::io::Read,
+    soft_read: bool,
+) -> Result<String, String> {
     let host = HookHost::parse(host_raw)?;
     let mut input = String::new();
     let _ = reader.read_to_string(&mut input);
-    Ok(evaluate_pre_tool_use_hook(host, &input))
+    Ok(evaluate_pre_tool_use_hook_opts(host, &input, soft_read))
 }
 
+#[cfg(test)]
 pub fn run_hook(host_raw: &str) -> Result<String, String> {
+    run_hook_opts(host_raw, false)
+}
+
+pub fn run_hook_opts(host_raw: &str, soft_read: bool) -> Result<String, String> {
     let mut stdin = std::io::stdin();
     if std::io::IsTerminal::is_terminal(&stdin) {
-        run_hook_from_reader(host_raw, &mut std::io::empty())
+        run_hook_from_reader_opts(host_raw, &mut std::io::empty(), soft_read)
     } else {
-        run_hook_from_reader(host_raw, &mut stdin)
+        run_hook_from_reader_opts(host_raw, &mut stdin, soft_read)
     }
 }
 
@@ -1499,8 +1538,13 @@ where
     }
 }
 
+#[cfg(test)]
 pub fn run_hook_infallible(host_raw: &str) -> String {
     run_hook_infallible_with(host_raw, || run_hook(host_raw))
+}
+
+pub fn run_hook_infallible_with_opts(host_raw: &str, soft_read: bool) -> String {
+    run_hook_infallible_with(host_raw, || run_hook_opts(host_raw, soft_read))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]

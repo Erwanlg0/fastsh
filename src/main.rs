@@ -7,6 +7,7 @@ mod diff;
 mod digest;
 mod encoding;
 mod hash_ops;
+mod hook_soft_read;
 mod install;
 mod metrics;
 mod output;
@@ -112,6 +113,9 @@ enum Commands {
     Hook {
         /// Target agent host: antigravity, claude-code, zcode, or atomcode
         host: String,
+        /// Cap unbounded read_file calls on large code files (>150 lines) via PreToolUse overwrite (Antigravity)
+        #[arg(long)]
+        soft_read: bool,
     },
     /// Start MCP stdio server
     Mcp {
@@ -805,8 +809,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     let cli = Cli::parse();
-    if let Some(Commands::Hook { host }) = cli.command {
-        let out = install::run_hook_infallible(&host);
+    if let Some(Commands::Hook { host, soft_read }) = cli.command {
+        let out = install::run_hook_infallible_with_opts(&host, soft_read);
         let mut stdout = std::io::stdout().lock();
         let _ = std::io::Write::write_all(&mut stdout, out.as_bytes());
         let _ = std::io::Write::write_all(&mut stdout, b"\n");
