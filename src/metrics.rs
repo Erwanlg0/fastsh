@@ -87,6 +87,9 @@ pub struct MetricEvent {
     /// absent on records written before this field existed (those carry no arguments to classify).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ext: Option<ExternalSummary>,
+    /// True when this `run` call was part of a consecutive read-only chain (< 30s) batchable in `run_batch`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sequential_chain: bool,
 }
 
 /// External invocations that a fastsh built-in can replace, keyed `"<external verb>:<built-in>"`
@@ -370,6 +373,7 @@ pub struct MeasuredTotals {
     pub total_exec_ms: u64,
     pub spills: u64,
     pub host_spill_risks: u64,
+    pub sequential_chains: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2737,6 +2741,7 @@ pub fn build_run_event(
         slowest_ms: out.elapsed_ms as u64,
         slowest_op,
         ext: out.used_external.then(|| ExternalSummary::from_cmd(cmd)),
+        sequential_chain: false,
     }
 }
 
@@ -2858,6 +2863,7 @@ pub fn build_batch_event(
         slowest_ms,
         slowest_op,
         ext,
+        sequential_chain: false,
     }
 }
 
@@ -2905,6 +2911,7 @@ pub fn build_session_event(
         slowest_ms: elapsed_ms,
         slowest_op: Some(op),
         ext: None,
+        sequential_chain: false,
     }
 }
 
@@ -3097,6 +3104,9 @@ fn aggregate_inner(
         }
         if e.host_spill_risk {
             totals.host_spill_risks += 1;
+        }
+        if e.sequential_chain {
+            totals.sequential_chains += 1;
         }
         latencies.push(e.ms);
         latest_ts = latest_ts.max(e.ts);
@@ -5912,6 +5922,7 @@ mod tests {
             slowest_ms: 10,
             slowest_op: None,
             ext: None,
+            sequential_chain: false,
         }
     }
 

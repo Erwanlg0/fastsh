@@ -11,6 +11,7 @@ mod install;
 mod metrics;
 mod output;
 mod runner_win;
+mod seq_tracker;
 mod session;
 mod shell;
 mod ui;
@@ -263,6 +264,7 @@ struct FastshMcp {
     root: Option<PathBuf>,
     env_max_output_bytes: Option<usize>,
     client_name: Arc<OnceLock<String>>,
+    seq_tracker: Arc<seq_tracker::SequentialReadTracker>,
 }
 
 impl FastshMcp {
@@ -295,6 +297,7 @@ impl FastshMcp {
             root,
             env_max_output_bytes: output::env_max_output_bytes(),
             client_name: Arc::new(OnceLock::new()),
+            seq_tracker: Arc::new(seq_tracker::SequentialReadTracker::new()),
         }
     }
 
@@ -418,9 +421,19 @@ impl FastshMcp {
         {
             Ok(mut out) => {
                 metrics::attach_replaceable_hint(&mut out, &args.cmd);
+                let seq = self.seq_tracker.record_run(&args.cmd);
+                if seq.emit_tip {
+                    match out.hint.as_mut() {
+                        Some(h) if !h.is_empty() => {
+                            h.push_str(" · ");
+                            h.push_str(seq_tracker::SEQUENTIAL_BATCH_TIP);
+                        }
+                        _ => out.hint = Some(seq_tracker::SEQUENTIAL_BATCH_TIP.to_string()),
+                    }
+                }
                 let measured =
                     output::format_capped_run_measured_for_cmd(&out, Some(&args.cmd), cap, compact);
-                let ev = metrics::build_run_event(
+                let mut ev = metrics::build_run_event(
                     &client,
                     "run",
                     &args.cmd,
@@ -428,6 +441,7 @@ impl FastshMcp {
                     &out,
                     &measured,
                 );
+                ev.sequential_chain = seq.is_chain;
                 self.metrics_writer.record(ev);
                 if out.exit_code != 0 {
                     Ok(CallToolResult::error(vec![ContentBlock::text(measured.text)]))
@@ -530,6 +544,7 @@ impl FastshMcp {
         )
         .await;
         metrics::attach_replaceable_hints(&mut batch_out, &jobs);
+        self.seq_tracker.reset_on_batch();
         let measured = output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact);
         let ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
         self.metrics_writer.record(ev);

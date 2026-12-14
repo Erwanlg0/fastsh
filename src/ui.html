@@ -2781,6 +2781,7 @@
     }
     if (ev.spilled) parts.push(tr("trace.detailSpilled"));
     if (ev.host_spill_risk) parts.push(tr("trace.detailHostSpill"));
+    if (ev.sequential_chain) parts.push("seq-chain");
     if (ev.slowest_op) parts.push(tr("trace.detailSlowest", { op: ev.slowest_op, ms: fmtMs(ev.slowest_ms || ev.ms) }));
     return parts.join(" · ");
   }
