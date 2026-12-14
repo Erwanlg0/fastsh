@@ -5444,4 +5444,42 @@ mod tests {
         rewrite_shell_words_into(&mut quoted, &table, true);
         assert_eq!(first(&quoted).as_deref(), Some("echo"));
     }
+
+    #[tokio::test]
+    async fn double_quoted_regex_escapes_survive_deno_task_shell() {
+        let dir = std::env::temp_dir().join(format!(
+            "fastsh-dq-regex-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        std::fs::write(&file, "search(a.b+c?d[e]|f)\n").unwrap();
+        // Verify every regex escape inside double quotes reaches `rg` intact.
+        for pat in [
+            r#"search\("#,
+            r#"a\.b"#,
+            r#"b\+c"#,
+            r#"c\?d"#,
+            r#"d\[e\]"#,
+            r#"\]\|f"#,
+            r#"f\)"#,
+        ] {
+            let cmd = format!(r#"rg -n "{pat}" sample.txt"#);
+            let out = crate::shell::run_command(&cmd, dir.to_str(), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                out.exit_code, 0,
+                "pattern {pat:?} failed: stdout={} stderr={}",
+                out.stdout, out.stderr
+            );
+            assert!(
+                out.stdout.contains("search(a.b+c?d[e]|f)"),
+                "pattern {pat:?} did not match: stdout={}",
+                out.stdout
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

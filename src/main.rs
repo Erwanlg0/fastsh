@@ -303,9 +303,9 @@ impl FastshMcp {
             .unwrap_or_else(|| output::host_default_run_mtu(client))
     }
 
-    fn default_batch_cap(&self) -> usize {
+    fn default_batch_cap_for_client(&self, client: &str) -> usize {
         self.env_max_output_bytes
-            .unwrap_or(output::DEFAULT_BATCH_MAX_OUTPUT_BYTES)
+            .unwrap_or_else(|| output::host_default_batch_mtu(client))
     }
 
     fn metrics_writer(&self) -> Arc<metrics::MetricsWriter> {
@@ -401,7 +401,7 @@ impl FastshMcp {
         Parameters(args): Parameters<RunArgs>,
     ) -> Result<CallToolResult, McpError> {
         let t0 = Instant::now();
-        let compact = args.compact.unwrap_or(false);
+        let compact = args.compact;
         let client = self.client_for(&ctx);
         let cap = args
             .max_output_bytes
@@ -418,8 +418,12 @@ impl FastshMcp {
         {
             Ok(mut out) => {
                 metrics::attach_replaceable_hint(&mut out, &args.cmd);
-                let measured =
-                    output::format_capped_run_measured_for_cmd(&out, Some(&args.cmd), cap, compact);
+                let measured = output::format_capped_run_measured_for_cmd_opt(
+                    &out,
+                    Some(&args.cmd),
+                    cap,
+                    compact,
+                );
                 let ev = metrics::build_run_event(
                     &client,
                     "run",
@@ -514,12 +518,12 @@ impl FastshMcp {
                 "provide `cmds` or `jobs` (must not be empty)\n[0ms · error]",
             )]));
         }
+        let client = self.client_for(&ctx);
         let budget = args
             .max_output_bytes
-            .unwrap_or_else(|| self.default_batch_cap());
-        let compact = args.compact.unwrap_or(false);
+            .unwrap_or_else(|| self.default_batch_cap_for_client(&client));
+        let compact = args.compact;
         let fail_fast = args.fail_fast.unwrap_or(false);
-        let client = self.client_for(&ctx);
         let (cancel, _guard) = link_mcp_cancel(&ctx);
         let mut batch_out = shell::run_batch_with_opts_cancel(
             jobs.clone(),
@@ -530,7 +534,8 @@ impl FastshMcp {
         )
         .await;
         metrics::attach_replaceable_hints(&mut batch_out, &jobs);
-        let measured = output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact);
+        let measured =
+            output::format_budgeted_batch_measured_opt(&batch_out, &jobs, budget, compact);
         let ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
         self.metrics_writer.record(ev);
         let all_failed = !batch_out.results.is_empty()
@@ -1916,8 +1921,8 @@ mod tests {
             .unwrap();
         cleanup_spill(r2_text);
         assert!(
-            r2_text.len() <= output::DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
-            "antigravity run exceeded 8800B: {}",
+            r2_text.len() <= output::ANTIGRAVITY_RUN_MTU_BYTES,
+            "antigravity run exceeded 7500B: {}",
             r2_text.len()
         );
         assert!(!r2_text.contains("middle anchors"), "{r2_text}");
@@ -1941,8 +1946,8 @@ mod tests {
             .unwrap();
         cleanup_spill(r4_text);
         assert!(
-            r4_text.len() <= output::DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
-            "antigravity session exceeded 8800B: {}",
+            r4_text.len() <= output::ANTIGRAVITY_RUN_MTU_BYTES,
+            "antigravity session exceeded 7500B: {}",
             r4_text.len()
         );
 

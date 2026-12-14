@@ -1622,7 +1622,12 @@ pub(super) fn run_search_sync(
     }
     let matcher = builder
         .build_many(matcher_patterns)
-        .map_err(|e| (2, format!("{cmd_name}: invalid pattern: {e}")))?;
+        .map_err(|e| {
+            (
+                2,
+                format!("{cmd_name}: invalid pattern: {e} (hint: use -F for literal or escape regex metacharacters)"),
+            )
+        })?;
 
     let explicit_grep_enc = match encoding_mode {
         EncodingMode::Explicit(enc) => to_grep_encoding(enc),
@@ -2139,7 +2144,12 @@ fn run_rg_counts(
                     b.word(true);
                 }
                 b.build(pattern)
-                    .map_err(|e| (2, format!("rg: invalid pattern '{original}': {e}")))
+                    .map_err(|e| {
+                        (
+                            2,
+                            format!("rg: invalid pattern '{original}': {e} (hint: use -F for literal or escape regex metacharacters)"),
+                        )
+                    })
             })
             .collect::<Result<Vec<_>, _>>()?
     } else {
@@ -2404,6 +2414,18 @@ impl ShellCommand for FdCommand {
     }
 }
 
+fn looks_like_glob_pattern(p: &str) -> bool {
+    if p.starts_with('*') || p.starts_with('?') {
+        return true;
+    }
+    p.contains('*')
+        && !p.contains(".*")
+        && !p.contains(".+")
+        && !p.contains('\\')
+        && !p.contains('[')
+        && !p.contains('(')
+}
+
 pub(super) fn run_fd_sync(
     args: &[String],
     cwd: &Path,
@@ -2488,7 +2510,8 @@ pub(super) fn run_fd_sync(
         .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
         .collect();
 
-    let glob_ov = if glob_mode {
+    let mut auto_glob_pattern: Option<String> = None;
+    let mut glob_ov = if glob_mode {
         if let Some(p) = &pattern_opt {
             let mut ob = OverrideBuilder::new("");
             ob.add(&p.replace('\\', "/"))
@@ -2506,7 +2529,26 @@ pub(super) fn run_fd_sync(
             let mut b = RegexMatcherBuilder::new();
             b.fixed_strings(fixed_strings);
             case_mode.apply(&mut b);
-            Some(b.build(p).map_err(|e| format!("invalid pattern '{p}': {e}"))?)
+            match b.build(p) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    if !fixed_strings && looks_like_glob_pattern(p) {
+                        let mut ob = OverrideBuilder::new("");
+                        ob.add(&p.replace('\\', "/"))
+                            .map_err(|ge| format!("invalid glob '{p}': {ge}"))?;
+                        glob_ov = Some(
+                            ob.build()
+                                .map_err(|ge| format!("invalid glob '{p}': {ge}"))?,
+                        );
+                        auto_glob_pattern = Some(p.clone());
+                        None
+                    } else {
+                        return Err(format!(
+                            "invalid pattern '{p}': {e} (hint: pass -g for globs or -F for literal)"
+                        ));
+                    }
+                }
+            }
         } else {
             None
         }
@@ -2585,6 +2627,17 @@ pub(super) fn run_fd_sync(
     let mut list = matched.into_inner().unwrap_or_default();
 
     emit_skipped_hint(&ctx.stats, outcome.skipped_ignored, "-HI");
+    if let Some(pat) = auto_glob_pattern {
+        let note = format!("auto-glob: treated '{pat}' as glob (pass -g to silence)");
+        let mut meta = ctx.stats.meta.lock();
+        match meta.hint.as_mut() {
+            Some(existing) if !existing.is_empty() => {
+                existing.push_str(" · ");
+                existing.push_str(&note);
+            }
+            _ => meta.hint = Some(note),
+        }
+    }
     // Sort before truncating so `--max-results N` / `-1` stay deterministic
     // regardless of parallel walk order.
     list.sort();

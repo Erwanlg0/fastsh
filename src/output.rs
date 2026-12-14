@@ -12,6 +12,8 @@ use crate::web;
 pub const DEFAULT_RUN_MAX_OUTPUT_BYTES: usize = 16_384;
 pub const DEFAULT_BATCH_MAX_OUTPUT_BYTES: usize = 8_800;
 pub const DEFAULT_CONSERVATIVE_MCP_MTU_BYTES: usize = 8_800;
+pub const ANTIGRAVITY_RUN_MTU_BYTES: usize = 7_500;
+pub const ANTIGRAVITY_BATCH_MTU_BYTES: usize = 7_200;
 const MAX_CMD_HEADER_CHARS: usize = 72;
 const COMPACT_CMD_HEADER_CHARS: usize = 28;
 const OVERFLOW_RETENTION_SECS: u64 = 6 * 3600;
@@ -32,13 +34,33 @@ pub fn configured_max_output_bytes(default_bytes: usize) -> usize {
 }
 
 /// Returns the default MCP wire MTU for a normalized client slug.
-/// Confirmed large-window hosts (`claude-code`, `claude-desktop`, `codex`, `cursor`)
-/// get `16,384 B`; Antigravity and unknown/unidentified clients default conservatively
-/// to `8,800 B` so Antigravity's 10 KB inline spill cliff is never crossed accidentally.
+/// Antigravity gets `7,500 B` so JSON-RPC escaping overhead never crosses its ~8–10 KB inline
+/// spill cliff; confirmed large-window hosts (`claude-code`, `claude-desktop`, `codex`, `cursor`)
+/// get `16,384 B`; other conservative/unknown clients keep `8,800 B`.
 pub fn host_default_run_mtu(client: &str) -> usize {
     match client {
+        "antigravity" => ANTIGRAVITY_RUN_MTU_BYTES,
         "claude-code" | "claude-desktop" | "codex" | "cursor" => DEFAULT_RUN_MAX_OUTPUT_BYTES,
         _ => DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+    }
+}
+
+/// Returns the default `run_batch` wire MTU for a normalized client slug.
+/// Only Antigravity is tightened to `7,200 B`; all other hosts keep `8,800 B`.
+pub fn host_default_batch_mtu(client: &str) -> usize {
+    match client {
+        "antigravity" => ANTIGRAVITY_BATCH_MTU_BYTES,
+        _ => DEFAULT_BATCH_MAX_OUTPUT_BYTES,
+    }
+}
+
+/// Resolves effective `compact` mode from an optional explicit flag and the command's codec.
+/// When omitted (`None`), auto-enables folding on `BuildLog` commands only (never on exact reads
+/// such as `slice`, `rg`, `cat`, or `git diff`).
+pub(crate) fn resolve_effective_compact(compact: Option<bool>, codec: &OutputCodec) -> bool {
+    match compact {
+        Some(explicit) => explicit,
+        None => matches!(codec, OutputCodec::BuildLog { .. }),
     }
 }
 
@@ -1877,8 +1899,18 @@ pub fn format_capped_run_measured_for_cmd(
     max_bytes: usize,
     compact: bool,
 ) -> FormattedOutput {
+    format_capped_run_measured_for_cmd_opt(out, cmd, max_bytes, Some(compact))
+}
+
+pub fn format_capped_run_measured_for_cmd_opt(
+    out: &RunOutput,
+    cmd: Option<&str>,
+    max_bytes: usize,
+    compact: Option<bool>,
+) -> FormattedOutput {
     let codec = cmd.map(classify_command_codec).unwrap_or(OutputCodec::Auto);
-    let streams = StreamBody::from_run_for_codec(out, compact, &codec);
+    let effective_compact = resolve_effective_compact(compact, &codec);
+    let streams = StreamBody::from_run_for_codec(out, effective_compact, &codec);
     let timing_footer = out.timing_footer();
     let body_len = streams.combined_len();
     let sep_len = usize::from(body_len > 0 && !streams.ends_with_newline());
@@ -3107,6 +3139,15 @@ pub fn format_budgeted_batch_measured(
     total_budget: usize,
     compact: bool,
 ) -> FormattedOutput {
+    format_budgeted_batch_measured_opt(batch, jobs, total_budget, Some(compact))
+}
+
+pub fn format_budgeted_batch_measured_opt(
+    batch: &BatchOutput,
+    jobs: &[BatchJob],
+    total_budget: usize,
+    compact: Option<bool>,
+) -> FormattedOutput {
     let codecs: Vec<OutputCodec> = jobs
         .iter()
         .map(|j| classify_command_codec(&j.cmd))
@@ -3150,7 +3191,8 @@ pub fn format_budgeted_batch_measured(
                     error_count += 1;
                 }
                 exit_failed_flags.push(failed);
-                streams_list.push(StreamBody::from_run_for_codec(run, compact, codec));
+                let effective_compact = resolve_effective_compact(compact, codec);
+                streams_list.push(StreamBody::from_run_for_codec(run, effective_compact, codec));
                 footers.push(run.timing_footer());
                 src_refs.push(run.source_ref.as_ref());
             }
@@ -4378,7 +4420,7 @@ mod tests {
 
     #[test]
     fn host_default_run_mtu_negotiates_conservative_8800_vs_16384_large_hosts() {
-        assert_eq!(host_default_run_mtu("antigravity"), 8_800);
+        assert_eq!(host_default_run_mtu("antigravity"), 7_500);
         assert_eq!(host_default_run_mtu("other"), 8_800);
         assert_eq!(host_default_run_mtu(""), 8_800);
         assert_eq!(host_default_run_mtu("windsurf"), 8_800);
@@ -4386,6 +4428,25 @@ mod tests {
         assert_eq!(host_default_run_mtu("claude-desktop"), 16_384);
         assert_eq!(host_default_run_mtu("codex"), 16_384);
         assert_eq!(host_default_run_mtu("cursor"), 16_384);
+
+        assert_eq!(host_default_batch_mtu("antigravity"), 7_200);
+        assert_eq!(host_default_batch_mtu("windsurf"), 8_800);
+        assert_eq!(host_default_batch_mtu("other"), 8_800);
+        assert_eq!(host_default_batch_mtu("claude-code"), 8_800);
+        assert_eq!(host_default_batch_mtu("codex"), 8_800);
+    }
+
+    #[test]
+    fn resolve_effective_compact_auto_enables_only_on_build_log() {
+        let build = OutputCodec::BuildLog { preserve_warnings: false };
+        let diff = OutputCodec::ExactRead { kind: ExactReadKind::Diff, single_file: None };
+        assert!(resolve_effective_compact(None, &build));
+        assert!(!resolve_effective_compact(Some(false), &build));
+        assert!(resolve_effective_compact(Some(true), &build));
+        assert!(!resolve_effective_compact(None, &diff));
+        assert!(!resolve_effective_compact(None, &OutputCodec::Search));
+        assert!(!resolve_effective_compact(None, &OutputCodec::Slice));
+        assert!(!resolve_effective_compact(None, &OutputCodec::Auto));
     }
 
     #[test]
