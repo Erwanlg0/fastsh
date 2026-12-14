@@ -2485,7 +2485,7 @@ fn format_exact_read_overflow(
     let spill_footer = spill_footer_for_hint(hint);
     let mut reserve = spill_footer.len() + 140;
 
-    for _ in 0..2 {
+    for _ in 0..3 {
         let body_cap = budget.saturating_sub(reserve);
         if body_cap < 24 {
             break;
@@ -2498,44 +2498,30 @@ fn format_exact_read_overflow(
             match (kind, single_file) {
                 (ExactReadKind::Cat, Some(file)) if kept > 0 => {
                     let target = shell_quote_slice_target(file, kept + 1, total_lines);
-                    format!("[truncated at L{kept}/{total_lines} — continue: slice {target}]")
+                    let base = format!(
+                        "[truncated at L{kept}/{total_lines} — continue: slice {target}]"
+                    );
+                    let outline_cap = (budget / 5).min(420);
+                    if let Some(outline) = crate::output_summary::summarize_omitted_code_outline(
+                        &lines[kept..],
+                        file,
+                        kept + 1,
+                        outline_cap,
+                    ) {
+                        format!("{base}\n{outline}")
+                    } else {
+                        base
+                    }
                 }
                 (ExactReadKind::Diff, _) => {
-                    let mut rem_files: Vec<&str> = Vec::new();
-                    for l in &lines[kept..] {
-                        if let Some(rest) = l.strip_prefix("diff --git ") {
-                            let f = rest
-                                .split_whitespace()
-                                .nth(1)
-                                .unwrap_or(rest)
-                                .trim_start_matches("b/");
-                            if !rem_files.contains(&f) {
-                                rem_files.push(f);
-                            }
-                        } else if let Some(f) = l.strip_prefix("+++ b/") {
-                            if !rem_files.contains(&f) {
-                                rem_files.push(f);
-                            }
-                        }
-                    }
-                    if rem_files.is_empty() {
-                        format!("[truncated at line {kept}/{total_lines} (+{rem} more lines)]")
+                    let base = format!("[truncated at line {kept}/{total_lines} (+{rem} more lines)]");
+                    let diff_cap = (budget / 5).min(420);
+                    if let Some(summary) =
+                        crate::output_summary::summarize_omitted_diff(&lines[kept..], diff_cap)
+                    {
+                        format!("{base}\n{summary}")
                     } else {
-                        let shown: Vec<&str> = rem_files.iter().copied().take(6).collect();
-                        let extra = rem_files.len().saturating_sub(shown.len());
-                        if extra > 0 {
-                            format!(
-                                "[truncated at line {kept}/{total_lines} (+{rem} more lines); +{} more file(s) in diff: {}, +{extra} more]",
-                                rem_files.len(),
-                                shown.join(", ")
-                            )
-                        } else {
-                            format!(
-                                "[truncated at line {kept}/{total_lines} (+{rem} more lines); +{} more file(s) in diff: {}]",
-                                rem_files.len(),
-                                shown.join(", ")
-                            )
-                        }
+                        base
                     }
                 }
                 _ => format!("[truncated at line {kept}/{total_lines} (+{rem} more lines)]"),

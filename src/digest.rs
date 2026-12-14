@@ -3933,4 +3933,38 @@ mod tests {
             "sparse BM25 missed target chunk: {out}"
         );
     }
+
+    #[test]
+    fn maven_surefire_digest_preserves_root_cause_and_summary_at_7500b() {
+        let mut log = String::new();
+        for i in 0..260 {
+            log.push_str(&format!(
+                "[INFO] Downloading from central: https://repo.maven.apache.org/maven2/org/example/mod-{i}/1.0/mod-{i}-1.0.jar\n"
+            ));
+        }
+        log.push_str("[ERROR] Failures:\n");
+        log.push_str("[ERROR]   SaisieConvoiControllerTest.shouldValidateConvoi:84 expected: <200> but was: <400>\n");
+        log.push_str("Caused by: java.lang.IllegalArgumentException: invalid weight range\n");
+        log.push_str("\tat com.example.ConvoiValidator.validate(ConvoiValidator.java:42)\n");
+        log.push_str("[INFO] Results:\n");
+        log.push_str("[ERROR] Tests run: 142, Failures: 1, Errors: 0, Skipped: 0\n");
+        log.push_str("[INFO] BUILD FAILURE\n");
+
+        let digested = digest_build_log_strict(
+            &log,
+            7_500,
+            0,
+            &JumpHint::None,
+            BuildLogPolicy {
+                exit_failed: true,
+                preserve_warnings: false,
+                force_fold_warnings: false,
+            },
+        );
+        assert!(digested.len() <= 7_500, "exceeded 7500B: {}", digested.len());
+        assert!(digested.contains("SaisieConvoiControllerTest"), "{digested}");
+        assert!(digested.contains("IllegalArgumentException"), "{digested}");
+        assert!(digested.contains("Tests run: 142, Failures: 1"), "{digested}");
+        assert!(digested.contains("BUILD FAILURE"), "{digested}");
+    }
 }

@@ -10,6 +10,7 @@ mod hash_ops;
 mod install;
 mod metrics;
 mod output;
+mod output_summary;
 mod runner_win;
 mod session;
 mod shell;
