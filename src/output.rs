@@ -2093,6 +2093,7 @@ fn spill_footer_for_hint(hint: &JumpHint) -> String {
 
 fn shell_quote_slice_target(file: &str, start: usize, end: usize) -> String {
     let needs_quote = file.is_empty()
+        || file.starts_with('#')
         || file.bytes().any(|b| {
             b.is_ascii_whitespace()
                 || matches!(

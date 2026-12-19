@@ -253,6 +253,12 @@ fn function_end(tokens: &[Token<'_>], mut i: usize) -> Result<usize, String> {
     let mut parameters_complete = false;
     let mut suffix_checked = false;
     while let Some(token) = tokens.get(i) {
+        if delimiters.is_empty()
+            && token.text == "fn"
+            && tokens.get(i + 1).is_some_and(|t| t.text != "(")
+        {
+            return Err("unterminated function signature".to_string());
+        }
         if macro_group(tokens, i).is_some() {
             return Err("macro in function signature is unsupported".to_string());
         }
@@ -432,6 +438,7 @@ fn next() {}"####;
 
     #[test]
     fn handles_signatures_and_declarations() {
+        assert!(resolve("fn target() -> u8\nfn other() -> u8 { 42 }", "target").is_err());
         let text = "trait T {\n    fn call<'a, const N: usize>(x: &'a [u8; N]) -> &'a str;\n}\nfn other() -> A<{ 2 }> {\n    value\n}";
         assert_eq!(resolve(text, "call"), Ok((2, 2)));
         assert_eq!(resolve(text, "other"), Ok((4, 6)));
