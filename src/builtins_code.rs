@@ -3967,6 +3967,7 @@ fn parse_slice_spec(spec: &str, default_ctx: usize) -> Option<(&str, Vec<(usize,
 
 const SLICE_SPECS: &[FlagSpec] = &[
     FlagSpec::usize_range("context", Some('C'), Some("context"), 0, usize::MAX),
+    FlagSpec::str("symbol", None, Some("symbol")),
     FlagSpec::flag("no_line_number", Some('N'), Some("no-line-number")),
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
@@ -3985,8 +3986,8 @@ pub(crate) fn run_slice_sync(
             0,
             PosixArgParser::format_usage(
                 "slice",
-                "[OPTIONS] <file:start-end[,start-end...] | file:line> [...]",
-                "View line ranges from one or more files (several comma-separated ranges per file).",
+                "[OPTIONS] <file:start-end[,start-end...] | file:line> [...] | --symbol NAME FILE",
+                "View line ranges or a Rust function by name.",
                 SLICE_SPECS,
             ),
             String::new(),
@@ -3994,8 +3995,23 @@ pub(crate) fn run_slice_sync(
     }
     let context = parsed.last_usize("context").unwrap_or(10);
     let show_nums = !parsed.has("no_line_number");
+    let symbol = parsed.last_str("symbol").map(str::to_owned);
+    if parsed.strs("symbol").len() > 1 || (symbol.is_some() && parsed.has("context")) {
+        return (
+            1,
+            String::new(),
+            "slice: --symbol cannot be repeated or used with --context\n".to_string(),
+        );
+    }
     let specs = parsed.into_positionals();
 
+    if symbol.is_some() && specs.len() != 1 {
+        return (
+            1,
+            String::new(),
+            "slice: --symbol requires exactly one file\n".to_string(),
+        );
+    }
     if specs.is_empty() {
         return (
             1,
@@ -4010,7 +4026,12 @@ pub(crate) fn run_slice_sync(
     // Sections printed so far: a blank line goes between sections, never before the first.
     let mut sections = 0usize;
     for raw in &specs {
-        let Some((file_str, ranges)) = parse_slice_spec(raw, context) else {
+        let spec = if symbol.is_some() {
+            Some((raw.as_str(), Vec::new()))
+        } else {
+            parse_slice_spec(raw, context)
+        };
+        let Some((file_str, mut ranges)) = spec else {
             err.push_str(&format!(
                 "slice: invalid spec '{raw}' (expected file:start-end, file:start-end,start-end or file:line)\n"
             ));
@@ -4037,6 +4058,26 @@ pub(crate) fn run_slice_sync(
                     crate::encoding::decode_bytes_smart(&bytes, ctx.fallback_preference(), true);
                 ctx.record_lossy_replacements(decoded.invalid_sequences);
                 let text = decoded.text;
+                if let Some(name) = &symbol {
+                    if !Path::new(file_str)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+                    {
+                        err.push_str(&format!(
+                            "slice: {file_str}: --symbol supports Rust (.rs) files only\n"
+                        ));
+                        code = 1;
+                        continue;
+                    }
+                    match crate::slice_symbol::resolve(&text, name) {
+                        Ok(range) => ranges.push(range),
+                        Err(msg) => {
+                            err.push_str(&format!("slice: {file_str}: {msg}\n"));
+                            code = 1;
+                            continue;
+                        }
+                    }
+                }
                 let lines: Vec<&str> = text.lines().collect();
                 // The file is read and decoded once; every range is its own headed section,
                 // in the order given.
@@ -4726,6 +4767,59 @@ mod tests {
         assert!(!is_outline_line("rs", "pub(crate) use foo::bar;"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn slice_symbol_uses_literal_paths_and_numeric_sections() {
+        let dir = std::env::temp_dir().join(format!("fastsh_slice_symbol_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("issue#12.rs"),
+            "// header\nfn target() {\n    work();\n}\n",
+        )
+        .unwrap();
+        let ctx = test_ctx();
+        let (code, out, err) = run_slice_sync(
+            &["--symbol".into(), "target".into(), "issue#12.rs".into()],
+            &dir,
+            &ctx,
+        );
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert!(out.contains("==> issue#12.rs:2-4 (of 4) <=="), "{out}");
+        assert!(out.contains("3:     work();"), "{out}");
+        let (code, _, err) = run_slice_sync(
+            &["--symbol".into(), "missing".into(), "issue#12.rs".into()],
+            &dir,
+            &ctx,
+        );
+        assert_eq!(code, 1);
+        assert!(err.contains("not found"), "{err}");
+        let (code, _, err) = run_slice_sync(
+            &[
+                "--symbol".into(),
+                "target".into(),
+                "-C".into(),
+                "1".into(),
+                "issue#12.rs".into(),
+            ],
+            &dir,
+            &ctx,
+        );
+        assert_eq!(code, 1);
+        assert!(err.contains("--context"), "{err}");
+        let inside = dir.join("inside");
+        fs::create_dir_all(&inside).unwrap();
+        let mut rooted = test_ctx();
+        rooted.root = Some(canonicalize_clean(&inside).unwrap());
+        let (code, out, err) = run_slice_sync(
+            &["--symbol".into(), "target".into(), "../issue#12.rs".into()],
+            &inside,
+            &rooted,
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("root"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

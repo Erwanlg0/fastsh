@@ -36,6 +36,10 @@
 - `outline --match 'REGEX' PATH` filters declaration lines before applying `--max-lines` (supports Rust, TS/JS, Python, Go, C/C++, C#, Java, Kotlin, Ruby, Lua, Markdown). `slice` supports multi-range specs (`file:1-5,20-40`). Built-in `grep` honors POSIX BRE by default (`-E` for ERE, `-x`, `--include`/`--exclude`/`--exclude-dir`); `rg` supports `-x`, `-M`/`--max-columns`, `--type-add`; `fd` supports `--changed-within`; `find` supports `-size`/`-newermt`; `sort` supports `-V`; `awk` supports `getline`/`close`/`print >`/`printf >`; `jq` supports `--arg`/`--argjson`, `del`, `@tsv`, `map_values`, `"\(...)"`, `tojson`/`fromjson`/`ltrimstr`/`rtrimstr`, and auto-falls back to external `jq` on `PATH` for unsupported constructs.
 - Env vars: `FASTSH_ROOT`, `FASTSH_MAX_OUTPUT_BYTES`, `FASTSH_FALLBACK_ENCODING`, `FASTSH_NO_CACHE`, `FASTSH_QUIET`, `FASTSH_NO_METRICS`, `FASTSH_METRICS_PATH`, `FASTSH_NO_DOUBLE_CLICK_UI`, `FASTSH_DISABLE_HOOK`, `FASTSH_SSRF_ALLOW_CIDRS`, `T3CODE_HOME`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `HERMES_HOME`, `XDG_CONFIG_HOME`, `PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`, `OMP_PROFILE`, `OPENCLAW_STATE_DIR`, `OPENCLAW_HOME`, `OPENCLAW_PROFILE`, `OPENCLAW_CONFIG_PATH`, `OPENCLAW_WORKSPACE_DIR`, `MINIMAX_DATA_DIR`, `MAVIS_DATA_DIR`, `MINIMAX_PROFILE`, `KIMI_CODE_HOME`, `COPILOT_HOME`, `CODEBUDDY_CONFIG_DIR`, `QODER_CONFIG_DIR`, `STRATA_HOME`, `ATOMCODE_HOME`, `BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`, `SEARXNG_URL`, `KEENABLE_API_KEY`, `KEENABLE_KEYLESS`
 
+## Slice by symbol
+
+`slice --symbol NAME FILE.rs` prints a Rust function or trait method by its exact name. The file path is literal, including any `#`. Duplicate names and incomplete declarations produce an error. Use `-N` to omit line numbers. The output uses the same line-range continuation as ordinary `slice`.
+
 ## Source Map
 
 - `build.rs` + `assets/fastsh.ico`: Win32 `.res` icon embedding
