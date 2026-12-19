@@ -218,7 +218,7 @@ fn macro_group(tokens: &[Token<'_>], bang: usize) -> Option<usize> {
 fn declaration_start(tokens: &[Token<'_>], mut i: usize) -> usize {
     while i > 0 {
         match tokens[i - 1].text {
-            "pub" | "async" | "unsafe" | "const" | "extern" => i -= 1,
+            "pub" | "async" | "unsafe" | "const" | "extern" | "default" | "safe" => i -= 1,
             abi if abi.starts_with('"') && i >= 2 && tokens[i - 2].text == "extern" => i -= 2,
             ")" => {
                 let mut depth = 1usize;
@@ -375,6 +375,18 @@ fn target() {
         assert!(resolve("quote! { [) } fn target() {}", "target")
             .unwrap_err()
             .contains("unbalanced"));
+    }
+
+    #[test]
+    fn includes_default_specialization_modifier() {
+        let text = "impl Trait for Type {\n    default\n    fn target() {}\n}";
+        assert_eq!(resolve(text, "target"), Ok((2, 3)));
+    }
+
+    #[test]
+    fn includes_safe_foreign_function_modifier() {
+        let text = "unsafe extern \"C\" {\n    safe\n    fn target();\n}";
+        assert_eq!(resolve(text, "target"), Ok((2, 3)));
     }
 
     #[test]
