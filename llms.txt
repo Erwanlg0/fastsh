@@ -38,7 +38,7 @@
 
 ## Slice by symbol
 
-`slice --symbol NAME FILE.rs` prints a Rust function or trait method by its exact name. The file path is literal, including any `#`. Duplicate names and incomplete declarations produce an error. Use `-N` to omit line numbers. The output uses the same line-range continuation as ordinary `slice`.
+`slice --symbol NAME FILE.rs` prints a Rust function or trait method by its exact ASCII name. The file path is literal, including any `#`. The resolver skips macro and attribute token trees without expanding them. Duplicate names, incomplete declarations, binary input and lossy decoding produce an error. The resolver is lexical and does not validate all Rust syntax. It includes preceding declaration modifiers on separate lines, but excludes separate documentation and attribute lines. Use `-N` to omit line numbers. The output uses the same line-range continuation as ordinary `slice`.
 
 ## Source Map
 

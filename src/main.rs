@@ -2136,6 +2136,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_slice_symbol_preserves_numeric_continuation() {
+        let dir = std::env::temp_dir().join(format!("fastsh-mcp-symbol-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = format!("fn target() {{\n{}}}\n", "    work();\n".repeat(300));
+        std::fs::write(dir.join("long#file.rs"), &source).unwrap();
+        let cwd = dir.to_string_lossy();
+        let command = "slice --symbol target 'long#file.rs'";
+        let messages = [
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"codex","version":"1"}}}).to_string(),
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"cmd":command,"cwd":cwd,"max_output_bytes":1500}}}).to_string(),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":[command],"cwd":cwd,"max_output_bytes":1500}}}).to_string(),
+        ];
+        let refs: Vec<&str> = messages.iter().map(String::as_str).collect();
+        let (responses, _) = run_mcp_client_attribution_test("slice_symbol", &refs).await;
+        for id in [2, 3] {
+            let result = &responses.iter().find(|r| r["id"] == id).unwrap()["result"];
+            assert_ne!(result["isError"], true, "{result}");
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("long#file.rs:1-302"), "{text}");
+            if id == 2 {
+                assert!(text.contains("continue: slice long#file.rs:"), "{text}");
+                let spill = text
+                    .split_once("full output saved to: ")
+                    .and_then(|(_, rest)| rest.split_once(']'))
+                    .map(|(path, _)| path.trim())
+                    .expect("missing spill path");
+                let full = std::fs::read_to_string(spill).unwrap();
+                assert!(full.contains("301:     work();"), "{full}");
+                let _ = std::fs::remove_file(spill);
+                let cursor = text
+                    .split_once("continue: slice ")
+                    .unwrap()
+                    .1
+                    .split(']')
+                    .next()
+                    .unwrap();
+                let resume = [
+                    messages[0].clone(),
+                    messages[1].clone(),
+                    serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run","arguments":{"cmd":format!("slice {cursor}"),"cwd":cwd,"max_output_bytes":1500}}}).to_string(),
+                ];
+                let refs: Vec<&str> = resume.iter().map(String::as_str).collect();
+                let (resumed, _) =
+                    run_mcp_client_attribution_test("slice_symbol_resume", &refs).await;
+                let resumed = &resumed.iter().find(|r| r["id"] == 4).unwrap()["result"];
+                assert_ne!(resumed["isError"], true, "{resumed}");
+                assert!(
+                    resumed["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("long#file.rs:"),
+                    "{resumed}"
+                );
+            }
+            for label in ["full output saved to: ", "full batch saved to: "] {
+                if let Some((_, rest)) = text.split_once(label) {
+                    if let Some((path, _)) = rest.split_once(']') {
+                        let _ = std::fs::remove_file(path.trim());
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn mcp_run_batch_reserve_output_bytes_issue109() {
         let dir = std::env::temp_dir().join(format!(
             "fastsh-issue109-mcp-{}",

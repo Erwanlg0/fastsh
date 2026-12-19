@@ -134,11 +134,129 @@ fn tokens(text: &str) -> Result<Vec<Token<'_>>, String> {
     Ok(result)
 }
 
+fn closing_delimiter(token: &str) -> Option<&'static str> {
+    match token {
+        "(" => Some(")"),
+        "[" => Some("]"),
+        "{" => Some("}"),
+        _ => None,
+    }
+}
+
+fn group_end(tokens: &[Token<'_>], start: usize) -> Result<usize, String> {
+    let mut expected = vec![closing_delimiter(tokens[start].text).ok_or("invalid delimiter")?];
+    for (i, token) in tokens.iter().enumerate().skip(start + 1) {
+        if let Some(close) = closing_delimiter(token.text) {
+            expected.push(close);
+        } else if matches!(token.text, ")" | "]" | "}") {
+            if expected.pop() != Some(token.text) {
+                return Err("unbalanced delimiters".to_string());
+            }
+            if expected.is_empty() {
+                return Ok(i);
+            }
+        }
+    }
+    Err("unterminated delimiter group".to_string())
+}
+
+fn macro_name(token: &str) -> bool {
+    let name = token.strip_prefix("r#").unwrap_or(token);
+    name.as_bytes().first().is_some_and(|&b| ident_start(b))
+        && !matches!(
+            token,
+            "return"
+                | "break"
+                | "continue"
+                | "yield"
+                | "if"
+                | "else"
+                | "while"
+                | "for"
+                | "in"
+                | "match"
+                | "let"
+                | "const"
+                | "unsafe"
+                | "async"
+                | "loop"
+                | "move"
+                | "mut"
+                | "ref"
+                | "as"
+                | "dyn"
+        )
+}
+
+fn macro_group(tokens: &[Token<'_>], bang: usize) -> Option<usize> {
+    let previous = bang.checked_sub(1).and_then(|i| tokens.get(i))?;
+    if tokens[bang].text != "!" || !macro_name(previous.text) {
+        return None;
+    }
+    let start = if previous.text == "macro_rules" {
+        bang + 2
+    } else {
+        bang + 1
+    };
+    tokens
+        .get(start)
+        .and_then(|t| closing_delimiter(t.text))
+        .map(|_| start)
+}
+
+fn declaration_start(tokens: &[Token<'_>], mut i: usize) -> usize {
+    while i > 0 {
+        match tokens[i - 1].text {
+            "pub" | "async" | "unsafe" | "const" | "extern" => i -= 1,
+            abi if abi.starts_with('"') && i >= 2 && tokens[i - 2].text == "extern" => i -= 2,
+            ")" => {
+                let mut depth = 1usize;
+                let mut j = i - 1;
+                while j > 0 && depth > 0 {
+                    j -= 1;
+                    match tokens[j].text {
+                        ")" => depth += 1,
+                        "(" => depth -= 1,
+                        _ => {}
+                    }
+                }
+                if depth != 0 || j == 0 || tokens[j - 1].text != "pub" {
+                    break;
+                }
+                let scope: Vec<_> = tokens[j + 1..i - 1].iter().map(|t| t.text).collect();
+                if !matches!(scope.as_slice(), ["crate" | "super" | "self"] | ["in", ..]) {
+                    break;
+                }
+                i = j - 1;
+            }
+            _ => break,
+        }
+    }
+    i
+}
+
 fn function_end(tokens: &[Token<'_>], mut i: usize) -> Result<usize, String> {
     let mut delimiters = Vec::new();
     let start = i;
     let mut parameters_started = false;
+    let mut parameters_complete = false;
+    let mut suffix_checked = false;
     while let Some(token) = tokens.get(i) {
+        if macro_group(tokens, i).is_some() {
+            return Err("macro in function signature is unsupported".to_string());
+        }
+        if parameters_complete && !suffix_checked {
+            if !matches!(token.text, "->" | "where" | "{" | ";") {
+                return Err("invalid function signature".to_string());
+            }
+            suffix_checked = true;
+        }
+        if matches!(token.text, "{" | ";")
+            && i > start
+            && matches!(tokens[i - 1].text, "->" | "where")
+        {
+            return Err("incomplete function signature".to_string());
+        }
         if !parameters_started && delimiters.is_empty() {
             match token.text {
                 "(" => parameters_started = true,
@@ -148,20 +266,7 @@ fn function_end(tokens: &[Token<'_>], mut i: usize) -> Result<usize, String> {
         }
         match token.text {
             "{" if delimiters.is_empty() => {
-                let mut depth = 1usize;
-                for (j, token) in tokens.iter().enumerate().skip(i + 1) {
-                    match token.text {
-                        "{" => depth += 1,
-                        "}" => {
-                            depth -= 1;
-                            if depth == 0 {
-                                return Ok(j);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                return Err("unterminated function body".to_string());
+                return group_end(tokens, i);
             }
             ";" if delimiters.is_empty() => return Ok(i),
             "(" => delimiters.push(")"),
@@ -170,6 +275,12 @@ fn function_end(tokens: &[Token<'_>], mut i: usize) -> Result<usize, String> {
             "<" if delimiters.is_empty() || delimiters.last() == Some(&">") => delimiters.push(">"),
             ")" | "]" | "}" | ">" if delimiters.last() == Some(&token.text) => {
                 delimiters.pop();
+                if parameters_started && !parameters_complete && delimiters.is_empty() {
+                    parameters_complete = true;
+                }
+            }
+            ")" | "]" | "}" | ">" if delimiters.is_empty() => {
+                return Err("unbalanced function signature".to_string());
             }
             ")" | "]" | "}" => return Err("unbalanced function signature".to_string()),
             _ => {}
@@ -184,6 +295,7 @@ fn line_at(text: &str, offset: usize) -> usize {
 }
 
 pub(crate) fn resolve(text: &str, name: &str) -> Result<(usize, usize), String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let name = name.strip_prefix("r#").unwrap_or(name);
     if name.is_empty()
         || !name.as_bytes()[0].is_ascii_alphabetic() && name.as_bytes()[0] != b'_'
@@ -192,18 +304,34 @@ pub(crate) fn resolve(text: &str, name: &str) -> Result<(usize, usize), String> 
         return Err("invalid symbol name (expected an ASCII Rust identifier)".to_string());
     }
     let tokens = tokens(text)?;
-    let mut matches = tokens.windows(2).enumerate().filter(|(_, pair)| {
-        pair[0].text == "fn" && pair[1].text.strip_prefix("r#").unwrap_or(pair[1].text) == name
-    });
-    let Some((index, _)) = matches.next() else {
-        return Err(format!("symbol '{name}' not found"));
-    };
-    if matches.next().is_some() {
-        return Err(format!("ambiguous symbol '{name}' (multiple functions)"));
+    let mut found = None;
+    let mut i = 0;
+    while i < tokens.len() {
+        if let Some(start) = macro_group(&tokens, i) {
+            i = group_end(&tokens, start)? + 1;
+            continue;
+        }
+        if tokens[i].text == "#" {
+            let start = i + 1 + usize::from(tokens.get(i + 1).is_some_and(|t| t.text == "!"));
+            if tokens.get(start).is_some_and(|t| t.text == "[") {
+                i = group_end(&tokens, start)? + 1;
+                continue;
+            }
+        }
+        if tokens[i].text == "fn"
+            && tokens
+                .get(i + 1)
+                .is_some_and(|t| t.text.strip_prefix("r#").unwrap_or(t.text) == name)
+            && found.replace(i).is_some()
+        {
+            return Err(format!("ambiguous symbol '{name}' (multiple functions)"));
+        }
+        i += 1;
     }
+    let index = found.ok_or_else(|| format!("symbol '{name}' not found"))?;
     let end = function_end(&tokens, index + 2)?;
     Ok((
-        line_at(text, tokens[index].offset),
+        line_at(text, tokens[declaration_start(&tokens, index)].offset),
         line_at(text, tokens[end].offset),
     ))
 }
@@ -211,6 +339,54 @@ pub(crate) fn resolve(text: &str, name: &str) -> Result<(usize, usize), String> 
 #[cfg(test)]
 mod tests {
     use super::resolve;
+
+    #[test]
+    fn skips_macro_and_attribute_token_trees() {
+        let text = r####"macro_rules! example {
+    () => { fn target() {} };
+}
+stringify!(fn target() {});
+quote! { nested!([fn target() {}]) }
+#[some_attribute(fn target() {})]
+fn target() {
+    real_work();
+}"####;
+        assert_eq!(resolve(text, "target"), Ok((7, 9)));
+        assert!(resolve("quote! { fn target() {} }", "target")
+            .unwrap_err()
+            .contains("not found"));
+        assert!(resolve("quote! { [) } fn target() {}", "target")
+            .unwrap_err()
+            .contains("unbalanced"));
+    }
+
+    #[test]
+    fn includes_multiline_modifiers_but_excludes_preceding_attributes_and_docs() {
+        let text =
+            "/// docs\n#[inline]\npub(\ncrate\n)\nconst\nunsafe\nextern \"C\"\nfn target() {}\n";
+        assert_eq!(resolve(text, "target"), Ok((3, 9)));
+        assert_eq!(resolve("pub\nasync\nfn target() {}", "target"), Ok((1, 3)));
+        assert_eq!(
+            resolve("pub(in crate::module)\nfn target() {}", "target"),
+            Ok((1, 2))
+        );
+    }
+
+    #[test]
+    fn handles_labels_unicode_escapes_bytes_and_raw_strings() {
+        let text = r####"fn target<'a>(s: &'a str) -> &'a str {
+    'outer: loop {
+        let _ = ('é', '\'', '\\', '\u{1f600}', b'\xff');
+        let _ = (b"}", br###"{ fn target() {} }"###, r#"}"#);
+        break 'outer;
+    }
+    s
+}"####;
+        assert_eq!(resolve(text, "target"), Ok((1, 8)));
+        assert!(resolve("fn target() -> make_type!{ T } {}", "target").is_err());
+        assert!(resolve("fn target() { (] }", "target").is_err());
+        assert!(resolve("fn target<T() {}", "target").is_err());
+    }
 
     #[test]
     fn resolves_rust_functions_without_counting_literals_or_comments() {

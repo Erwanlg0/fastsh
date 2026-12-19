@@ -4057,6 +4057,20 @@ pub(crate) fn run_slice_sync(
                 let decoded =
                     crate::encoding::decode_bytes_smart(&bytes, ctx.fallback_preference(), true);
                 ctx.record_lossy_replacements(decoded.invalid_sequences);
+                if symbol.is_some() && (decoded.is_binary || decoded.text.contains('\0')) {
+                    err.push_str(&format!("slice: {file_str}: binary input is unsupported for --symbol\n"));
+                    code = 1;
+                    continue;
+                }
+                // Disabled fallback suppresses the replacement count in DecodedText.
+                let lossy_symbol = symbol.is_some()
+                    && (decoded.invalid_sequences > 0
+                        || (decoded.text.contains('\u{fffd}') && std::str::from_utf8(&bytes).is_err()));
+                if lossy_symbol {
+                    err.push_str(&format!("slice: {file_str}: lossy decoding is unsupported for --symbol\n"));
+                    code = 1;
+                    continue;
+                }
                 let text = decoded.text;
                 if let Some(name) = &symbol {
                     if !Path::new(file_str)
@@ -4767,6 +4781,49 @@ mod tests {
         assert!(!is_outline_line("rs", "pub(crate) use foo::bar;"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn slice_symbol_validates_decoding_and_reads_long_crlf_functions() {
+        let dir =
+            std::env::temp_dir().join(format!("fastsh_slice_encoding_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = test_ctx();
+        ctx.set_fallback_pref(crate::encoding::FallbackPreference::Disabled);
+        fs::write(dir.join("binary.rs"), b"fn target() {}\0\xff").unwrap();
+        fs::write(dir.join("lossy.rs"), b"fn target() {}\n\xff").unwrap();
+        for (file, expected) in [("binary.rs", "binary"), ("lossy.rs", "lossy")] {
+            let (code, out, err) = run_slice_sync(
+                &["--symbol".into(), "target".into(), file.into()],
+                &dir,
+                &ctx,
+            );
+            assert_eq!(code, 1, "{file}: {err}");
+            assert!(out.is_empty());
+            assert!(err.contains(expected), "{err}");
+            let (code, _, _) = run_slice_sync(&[format!("{file}:1-2")], &dir, &ctx);
+            assert_eq!(code, 0, "numeric slice changed for {file}");
+        }
+        let source = format!(
+            "\u{feff}pub\r\nfn target() {{\r\n{}}}\r\n",
+            "    work();\r\n".repeat(220)
+        );
+        fs::write(dir.join("long#file.rs"), source).unwrap();
+        let (code, out, err) = run_slice_sync(
+            &[
+                "--symbol".into(),
+                "target".into(),
+                "-N".into(),
+                "long#file.rs".into(),
+            ],
+            &dir,
+            &ctx,
+        );
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert!(out.contains("long#file.rs:1-223 (of 223)"), "{out}");
+        assert!(out.contains("    work();"));
+        assert!(!out.contains("3:     work();"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
