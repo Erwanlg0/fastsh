@@ -60,12 +60,15 @@ fn quoted_end(bytes: &[u8], start: usize, quote: u8) -> Result<usize, String> {
 
 fn tokens(text: &str) -> Result<Vec<Token<'_>>, String> {
     let bytes = text.as_bytes();
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity((text.len() / 5).min(65_536));
     let mut i = 0;
     while i < bytes.len() {
         let start = i;
         if bytes[i].is_ascii_whitespace() {
             i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
             continue;
         }
         if bytes[i..].starts_with(b"//") {
@@ -93,7 +96,12 @@ fn tokens(text: &str) -> Result<Vec<Token<'_>>, String> {
             }
             continue;
         }
-        if let Some(end) = raw_string_end(bytes, i)? {
+        let raw_end = if matches!(bytes[i], b'r' | b'b' | b'c') {
+            raw_string_end(bytes, i)?
+        } else {
+            None
+        };
+        if let Some(end) = raw_end {
             i = end;
         } else if bytes[i] == b'"' {
             i = quoted_end(bytes, i, b'"')?;
@@ -189,8 +197,11 @@ fn macro_name(token: &str) -> bool {
 }
 
 fn macro_group(tokens: &[Token<'_>], bang: usize) -> Option<usize> {
+    if tokens[bang].text != "!" {
+        return None;
+    }
     let previous = bang.checked_sub(1).and_then(|i| tokens.get(i))?;
-    if tokens[bang].text != "!" || !macro_name(previous.text) {
+    if !macro_name(previous.text) {
         return None;
     }
     let start = if previous.text == "macro_rules" {
@@ -291,7 +302,7 @@ fn function_end(tokens: &[Token<'_>], mut i: usize) -> Result<usize, String> {
 }
 
 fn line_at(text: &str, offset: usize) -> usize {
-    text[..offset].bytes().filter(|&b| b == b'\n').count() + 1
+    memchr::memchr_iter(b'\n', &text.as_bytes()[..offset]).count() + 1
 }
 
 pub(crate) fn resolve(text: &str, name: &str) -> Result<(usize, usize), String> {
