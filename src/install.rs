@@ -703,7 +703,7 @@ fn render_antigravity_always_on_rule(always_on_frontmatter: bool, include_allow_
         "- Use fastsh MCP instead of `run_command` for local searches, file/log inspection, git/build/test runs, and web doc fetches: {ANTIGRAVITY_TOOL_ROUTE}.\n"
     ));
     out.push_str(
-        "- Batch independent lookups in 1 `run_batch` call; pass `compact: true` or `max_output_bytes`, and narrow reads with `outline`/`slice`/`rg --counts`.\n",
+        "- Batch independent lookups in 1 `run_batch` call; pass `cwd` or `git -C <repo>` (no `Set-Location`+`$p =`), `compact: true`/`max_output_bytes`, and narrow with `outline`/`slice`/`rg --counts`.\n",
     );
     out.push_str(
         "- Prefer built-in `which` over `where`, and `fetch` over `curl`/`Invoke-WebRequest` for plain HTTP GETs only (POST, custom headers, auth, and binary downloads still use `curl`).\n",
@@ -845,6 +845,9 @@ fn render_rule_content(
     out.push_str(&format!(
         "- Batch independent lookups in 1 call with {batch_name} (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{{id, cmd, after: [\"prev\"]}}]` (`$OUT_prev` / `$FILE_prev`).\n"
     ));
+    out.push_str(
+        "- Never use `Set-Location` + `$p =` or multi-line PowerShell wrappers to change directory: pass `git -C <repo>` or the fastsh `cwd` parameter.\n",
+    );
     out.push_str(
         "- Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice a:1-80 b:20-90`, `diff`.\n",
     );
@@ -1395,35 +1398,151 @@ fn is_literal_pipe_to_fastsh_cli(low: &str) -> bool {
     is_clean_fastsh_cli_rhs(rhs)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookOutcome {
+    pub stdout: String,
+    pub stderr: Option<String>,
+    pub exit_code: i32,
+}
+
+impl HookOutcome {
+    fn ok(stdout: String) -> Self {
+        Self {
+            stdout,
+            stderr: None,
+            exit_code: 0,
+        }
+    }
+
+    fn deny_with_exit(stdout: String, stderr: String, exit_code: i32) -> Self {
+        Self {
+            stdout,
+            stderr: Some(stderr),
+            exit_code,
+        }
+    }
+}
+
+fn is_shell_cmd_boundary(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'`' | b'\'' | b'"' | b'='
+    )
+}
+
+fn contains_shell_cmd_prefix(body_low: &str, cmd: &str) -> bool {
+    let bytes = body_low.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = body_low[offset..].find(cmd) {
+        let idx = offset + rel;
+        let at_start = idx == 0 || is_shell_cmd_boundary(bytes[idx - 1]);
+        if at_start {
+            let after = idx + cmd.len();
+            if matches!(bytes.get(after), Some(b' ' | b'\t')) {
+                return true;
+            }
+        }
+        offset = idx + 1;
+    }
+    false
+}
+
+fn contains_simple_python_dash_c(body_low: &str) -> bool {
+    if body_low.contains("foreach")
+        || body_low.contains("for (")
+        || body_low.contains("while (")
+        || body_low.contains("<<")
+    {
+        return false;
+    }
+    let bytes = body_low.as_bytes();
+    for bin in ["python", "python3", "py"] {
+        let mut offset = 0;
+        while let Some(rel) = body_low[offset..].find(bin) {
+            let idx = offset + rel;
+            let at_start = idx == 0 || is_shell_cmd_boundary(bytes[idx - 1]);
+            if at_start {
+                let rest = &body_low[idx + bin.len()..];
+                let after_ws = rest.trim_start_matches([' ', '\t']);
+                if after_ws.len() < rest.len() {
+                    if let Some(after_flag) = after_ws.strip_prefix("-c") {
+                        if after_flag.is_empty()
+                            || matches!(
+                                after_flag.as_bytes().first(),
+                                Some(b' ' | b'\t' | b'\'' | b'"')
+                            )
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            offset = idx + 1;
+        }
+    }
+    false
+}
+
+/// Rejects blind `# allow-shell` comment bypasses in Antigravity whenever the command body
+/// contains operations that fastsh MCP handles natively.
+fn antigravity_allow_shell_violation(cmd_low: &str) -> Option<&'static str> {
+    if !cmd_low.contains("# allow-shell") {
+        return None;
+    }
+    let body = cmd_low.replace("# allow-shell", " ");
+    if body.contains("set-location") {
+        return Some("Set-Location");
+    }
+    if body.contains("get-content") {
+        return Some("Get-Content");
+    }
+    if body.contains("remove-item") {
+        return Some("Remove-Item");
+    }
+    if contains_shell_cmd_prefix(&body, "git") {
+        return Some("git ");
+    }
+    if contains_shell_cmd_prefix(&body, "rg") {
+        return Some("rg ");
+    }
+    if contains_simple_python_dash_c(&body) {
+        return Some("python -c");
+    }
+    None
+}
+
 fn should_allow_native_shell_for_host(host: HookHost, cmd: &str, is_daemon: bool) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty() || is_daemon {
         return true;
     }
     let low = trimmed.to_ascii_lowercase();
+    if host == HookHost::Antigravity && antigravity_allow_shell_violation(&low).is_some() {
+        return false;
+    }
     is_direct_fastsh_cli_invocation(&low)
         || (host == HookHost::Antigravity
             && (is_literal_pipe_to_fastsh_cli(&low) || low.contains("antigravity_")))
         || NATIVE_SHELL_ALLOW_TOKENS.iter().any(|tok| low.contains(tok))
 }
 
-fn evaluate_pre_tool_use_hook_with_homes(
+fn evaluate_pre_tool_use_hook_outcome_with_homes(
     host: HookHost,
     stdin_json: &str,
     homes: Option<&HomePaths>,
-) -> String {
+) -> HookOutcome {
     if is_hook_disabled() {
-        return allow_json(host);
+        return HookOutcome::ok(allow_json(host));
     }
     if !homes.is_some_and(|h| is_hook_host_configured(host, h)) {
-        return allow_json(host);
+        return HookOutcome::ok(allow_json(host));
     }
     let trimmed = stdin_json.trim();
     if trimmed.is_empty() {
-        return allow_json(host);
+        return HookOutcome::ok(allow_json(host));
     }
     let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-        return allow_json(host);
+        return HookOutcome::ok(allow_json(host));
     };
 
     let (tool_name, cmd, is_daemon) = match host {
@@ -1434,7 +1553,7 @@ fn evaluate_pre_tool_use_hook_with_homes(
                 .and_then(|v| v.as_str());
             if let Some(n) = name {
                 if n != "run_command" {
-                    return allow_json(host);
+                    return HookOutcome::ok(allow_json(host));
                 }
             }
             let args = val.get("toolCall").and_then(|t| t.get("args"));
@@ -1460,7 +1579,7 @@ fn evaluate_pre_tool_use_hook_with_homes(
                     HookHost::Antigravity | HookHost::AtomCode => unreachable!(),
                 };
                 if !is_shell_tool {
-                    return allow_json(host);
+                    return HookOutcome::ok(allow_json(host));
                 }
             }
             let args = val.get("tool_input").or_else(|| val.get("toolInput"));
@@ -1485,7 +1604,7 @@ fn evaluate_pre_tool_use_hook_with_homes(
                 .and_then(|v| v.as_str());
             if let Some(n) = name {
                 if !n.eq_ignore_ascii_case("bash") {
-                    return allow_json(host);
+                    return HookOutcome::ok(allow_json(host));
                 }
             }
             let args = val
@@ -1514,17 +1633,43 @@ fn evaluate_pre_tool_use_hook_with_homes(
     };
 
     if tool_name.is_none() && cmd.is_empty() {
-        return allow_json(host);
+        return HookOutcome::ok(allow_json(host));
+    }
+    if host == HookHost::Antigravity && !is_daemon {
+        let low = cmd.trim().to_ascii_lowercase();
+        if let Some(violation) = antigravity_allow_shell_violation(&low) {
+            let reason = format!(
+                "Blocked `# allow-shell` bypass (found `{violation}`): use fastsh MCP (`mcp_fastsh_run` / `mcp_fastsh_run_batch`) with `cwd` or `git -C`."
+            );
+            let stdout = serde_json::to_string(&json!({
+                "decision": "deny",
+                "reason": reason
+            }))
+            .unwrap_or_else(|_| {
+                r#"{"decision":"deny","reason":"Blocked # allow-shell bypass: use fastsh MCP."}"#
+                    .to_string()
+            });
+            return HookOutcome::deny_with_exit(stdout, reason, 2);
+        }
     }
     if should_allow_native_shell_for_host(host, cmd, is_daemon) {
-        return allow_json(host);
+        return HookOutcome::ok(allow_json(host));
     }
-    deny_json(host)
+    HookOutcome::ok(deny_json(host))
 }
 
-pub fn evaluate_pre_tool_use_hook(host: HookHost, stdin_json: &str) -> String {
+#[cfg(test)]
+fn evaluate_pre_tool_use_hook_with_homes(
+    host: HookHost,
+    stdin_json: &str,
+    homes: Option<&HomePaths>,
+) -> String {
+    evaluate_pre_tool_use_hook_outcome_with_homes(host, stdin_json, homes).stdout
+}
+
+pub fn evaluate_pre_tool_use_hook_outcome(host: HookHost, stdin_json: &str) -> HookOutcome {
     let homes = HomePaths::from_env().ok();
-    evaluate_pre_tool_use_hook_with_homes(host, stdin_json, homes.as_ref())
+    evaluate_pre_tool_use_hook_outcome_with_homes(host, stdin_json, homes.as_ref())
 }
 
 pub fn hook_fallback_json(host_raw: &str) -> String {
@@ -1535,25 +1680,53 @@ pub fn hook_fallback_json(host_raw: &str) -> String {
     }
 }
 
+fn run_hook_outcome_from_reader(
+    host_raw: &str,
+    reader: &mut dyn std::io::Read,
+) -> Result<HookOutcome, String> {
+    let host = HookHost::parse(host_raw)?;
+    let mut input = String::new();
+    let _ = reader.read_to_string(&mut input);
+    Ok(evaluate_pre_tool_use_hook_outcome(host, &input))
+}
+
+#[cfg(test)]
 fn run_hook_from_reader(
     host_raw: &str,
     reader: &mut dyn std::io::Read,
 ) -> Result<String, String> {
-    let host = HookHost::parse(host_raw)?;
-    let mut input = String::new();
-    let _ = reader.read_to_string(&mut input);
-    Ok(evaluate_pre_tool_use_hook(host, &input))
+    run_hook_outcome_from_reader(host_raw, reader).map(|o| o.stdout)
 }
 
-pub fn run_hook(host_raw: &str) -> Result<String, String> {
+pub fn run_hook_outcome(host_raw: &str) -> Result<HookOutcome, String> {
     let mut stdin = std::io::stdin();
     if std::io::IsTerminal::is_terminal(&stdin) {
-        run_hook_from_reader(host_raw, &mut std::io::empty())
+        run_hook_outcome_from_reader(host_raw, &mut std::io::empty())
     } else {
-        run_hook_from_reader(host_raw, &mut stdin)
+        run_hook_outcome_from_reader(host_raw, &mut stdin)
     }
 }
 
+#[cfg(test)]
+pub fn run_hook(host_raw: &str) -> Result<String, String> {
+    run_hook_outcome(host_raw).map(|o| o.stdout)
+}
+
+fn run_hook_outcome_infallible_with<F>(host_raw: &str, f: F) -> HookOutcome
+where
+    F: FnOnce() -> Result<HookOutcome, String>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(Ok(out)) => out,
+        Ok(Err(_)) | Err(_) => HookOutcome::ok(hook_fallback_json(host_raw)),
+    }
+}
+
+pub fn run_hook_outcome_infallible(host_raw: &str) -> HookOutcome {
+    run_hook_outcome_infallible_with(host_raw, || run_hook_outcome(host_raw))
+}
+
+#[cfg(test)]
 fn run_hook_infallible_with<F>(host_raw: &str, f: F) -> String
 where
     F: FnOnce() -> Result<String, String>,
@@ -1564,6 +1737,7 @@ where
     }
 }
 
+#[cfg(test)]
 pub fn run_hook_infallible(host_raw: &str) -> String {
     run_hook_infallible_with(host_raw, || run_hook(host_raw))
 }
@@ -5979,12 +6153,62 @@ mod tests {
         let agy_deny_v: Value = serde_json::from_str(&agy_deny).unwrap();
         assert_eq!(agy_deny_v["decision"], "deny");
 
-        let agy_allow_shell = evaluate_pre_tool_use_hook_with_homes(
+        let agy_allow_shell = evaluate_pre_tool_use_hook_outcome_with_homes(
             HookHost::Antigravity,
-            r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"git push # allow-shell"}}}"#,
+            r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"Start-Process notepad # allow-shell"}}}"#,
             Some(&homes),
         );
-        assert_eq!(agy_allow_shell, r#"{"decision":"ask"}"#);
+        assert_eq!(agy_allow_shell.stdout, r#"{"decision":"ask"}"#);
+        assert_eq!(agy_allow_shell.exit_code, 0);
+
+        for blocked_cmd in [
+            "Set-Location C:\\repo; ls # allow-shell",
+            "git push # allow-shell",
+            "Get-Content Cargo.toml # allow-shell",
+            "Remove-Item tmp.txt # allow-shell",
+            "rg foo src/ # allow-shell",
+            "python -c \"print(1)\" # allow-shell",
+            "python3 -c 'import sys' # allow-shell",
+        ] {
+            let payload = json!({
+                "toolCall": {
+                    "name": "run_command",
+                    "args": { "CommandLine": blocked_cmd }
+                }
+            })
+            .to_string();
+            let outcome = evaluate_pre_tool_use_hook_outcome_with_homes(
+                HookHost::Antigravity,
+                &payload,
+                Some(&homes),
+            );
+            assert_ne!(outcome.exit_code, 0, "must exit non-zero for: {blocked_cmd}");
+            let v: Value = serde_json::from_str(&outcome.stdout).unwrap();
+            assert_eq!(v["decision"], "deny", "must deny: {blocked_cmd}");
+            let err = outcome.stderr.expect("must emit short stderr redirecting to fastsh");
+            assert!(err.contains("fastsh"), "stderr must mention fastsh: {err}");
+        }
+
+        for allowed_cmd in [
+            "echo digit 42 # allow-shell",
+            "echo org foo # allow-shell",
+            "foreach ($x in 1..3) { python -c \"print($x)\" } # allow-shell",
+        ] {
+            let payload = json!({
+                "toolCall": {
+                    "name": "run_command",
+                    "args": { "CommandLine": allowed_cmd }
+                }
+            })
+            .to_string();
+            let outcome = evaluate_pre_tool_use_hook_outcome_with_homes(
+                HookHost::Antigravity,
+                &payload,
+                Some(&homes),
+            );
+            assert_eq!(outcome.exit_code, 0, "must allow: {allowed_cmd}");
+            assert_eq!(outcome.stdout, r#"{"decision":"ask"}"#);
+        }
 
         let agy_daemon = evaluate_pre_tool_use_hook_with_homes(
             HookHost::Antigravity,

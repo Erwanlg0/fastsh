@@ -925,11 +925,20 @@ fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
     if let Some(Commands::Hook { host }) = cli.command {
-        let out = install::run_hook_infallible(&host);
+        let outcome = install::run_hook_outcome_infallible(&host);
         let mut stdout = std::io::stdout().lock();
-        let _ = std::io::Write::write_all(&mut stdout, out.as_bytes());
+        let _ = std::io::Write::write_all(&mut stdout, outcome.stdout.as_bytes());
         let _ = std::io::Write::write_all(&mut stdout, b"\n");
         let _ = std::io::Write::flush(&mut stdout);
+        if let Some(err) = outcome.stderr {
+            let mut stderr = std::io::stderr().lock();
+            let _ = std::io::Write::write_all(&mut stderr, err.as_bytes());
+            let _ = std::io::Write::write_all(&mut stderr, b"\n");
+            let _ = std::io::Write::flush(&mut stderr);
+        }
+        if outcome.exit_code != 0 {
+            std::process::exit(outcome.exit_code);
+        }
         return Ok(());
     }
 
