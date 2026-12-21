@@ -190,54 +190,51 @@ enum StdinBatchItem {
 struct RunArgs {
     /// POSIX/bash command or multi-line script (/f/... and F:\... paths both work)
     cmd: String,
-    /// Optional working directory (accepts /f/..., F:/..., or F:\...)
+    /// Working dir (/f/..., F:/..., F:\...)
     cwd: Option<String>,
-    /// Optional timeout in milliseconds for the command itself (the MCP client may end the call sooner; use `session` for work that may pass 2 minutes)
+    /// Command timeout (ms), separate from host deadline; use session for >2 min
     timeout_ms: Option<u64>,
-    /// Fold repetitive build/test chatter and duplicate lines (default false)
+    /// Fold repetitive build/test logs and duplicate lines (default false)
     compact: Option<bool>,
-    /// Max response bytes before content-typed framing + %TEMP% spill (default 8800 on Antigravity/unknown, 16384 on Claude/Codex/Cursor; >9500 spills in Antigravity; 0 disables)
+    /// Byte cap before %TEMP% spill (default 8800 Antigravity/unknown, 16384 Claude/Codex/Cursor; >9500 spills in Antigravity; 0=off)
     max_output_bytes: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct BatchJobArg {
-    /// Optional job ID for DAG dependencies (`$OUT_<id>` / `$FILE_<id>`)
+    /// Job ID for DAG refs (`$OUT_<id>`, `$FILE_<id>`)
     id: Option<String>,
     /// POSIX/bash command or multi-line script
     cmd: String,
-    /// Optional working directory for this job (defaults to top-level `cwd`)
+    /// Job working dir (default: batch `cwd`)
     cwd: Option<String>,
-    /// Optional timeout in milliseconds for this job (defaults to top-level `timeout_ms`)
+    /// Job timeout in ms (default: batch `timeout_ms`)
     timeout_ms: Option<u64>,
-    /// Wait for these job IDs to succeed (`exit 0`) before starting
+    /// Start after these job IDs exit 0
     after: Option<Vec<String>>,
-    /// Wait for these job IDs to finish (any exit status) before starting
+    /// Start after these job IDs finish (any exit)
     after_any: Option<Vec<String>>,
-    /// Best-effort body bytes after batch overhead. Zero or omitted uses the shared preview
-    /// (up to 256 B per job). Previews can reduce reservations even when requests alone fit.
-    /// Smaller needs go first, equal needs share evenly, and unused bytes are redistributed.
-    /// A small positive request can show less than the default preview under pressure.
+    /// Best-effort body bytes after overhead. Shared previews (0/omitted, <=256 B) can reduce grants. Smallest first, ties split evenly, unused bytes redistributed.
     reserve_output_bytes: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RunBatchArgs {
-    /// Shorthand command strings sharing top-level `cwd` (use this or `jobs`)
+    /// Shorthand commands sharing `cwd` (or use `jobs`)
     cmds: Option<Vec<String>>,
-    /// Detailed job objects supporting per-job `cwd`, `reserve_output_bytes`, and DAG `id`/`after` dependencies
+    /// DAG jobs instead of cmds
     jobs: Option<Vec<BatchJobArg>>,
-    /// Default working directory for all jobs in this batch
+    /// Default working dir for jobs
     cwd: Option<String>,
-    /// Default per-job timeout in milliseconds
+    /// Default per-job timeout (ms)
     timeout_ms: Option<u64>,
-    /// Maximum concurrent jobs (defaults to CPU count, up to 32)
+    /// Max parallel jobs (default CPU, cap 32)
     max_concurrency: Option<usize>,
-    /// Total batch response byte cap (auto-sized to host client budget; 0 disables)
+    /// Total byte cap (host default; 0=off)
     max_output_bytes: Option<usize>,
-    /// Fold repetitive build/test chatter and duplicate lines (default false)
+    /// Fold repetitive build/test logs and duplicate lines (default false)
     compact: Option<bool>,
-    /// Skip unstarted non-`after_any` jobs on first failure; already-running jobs and `after_any` cleanup jobs continue (default false)
+    /// Skip pending jobs on failure except after_any (default false)
     fail_fast: Option<bool>,
 }
 
@@ -245,30 +242,30 @@ fn session_action_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Sche
     schemars::json_schema!({
         "type": "string",
         "enum": ["start", "read", "write", "kill", "list"],
-        "description": "Session action: start, read, write, kill, or list"
+        "description": "Session action"
     })
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SessionArgs {
-    /// Session action: "start", "read", "write", "kill", or "list"
+    /// Session action
     #[schemars(schema_with = "session_action_schema")]
     action: String,
-    /// Session ID returned by "start" (required for read, write, kill)
+    /// Session ID from start or handover (req: read/write/kill)
     id: Option<String>,
-    /// Command to launch (required for "start")
+    /// Command to run (req: start)
     cmd: Option<String>,
-    /// Optional working directory for "start"
+    /// Working dir for start
     cwd: Option<String>,
-    /// Text to send to stdin (required for "write")
+    /// Stdin text (req: write)
     input: Option<String>,
-    /// Optional wait time in milliseconds for "read" / "write" when buffer is empty (max 170000)
+    /// Empty-buffer wait (ms) for read/write, max 170000
     wait_ms: Option<u64>,
-    /// Wait until output matches this regex, `port:<N>` accepts TCP, or `@exit`: the process and its helpers have finished (start, read, write)
+    /// Start/read/write: regex, TCP port:<N> or @exit (process and helpers done)
     wait_for: Option<String>,
-    /// Max milliseconds to wait for `wait_for` (default 10000, max 170000)
+    /// wait_for timeout (ms, default 10000, max 170000)
     timeout_ms: Option<u64>,
-    /// Max response bytes (default 8800 on Antigravity/unknown, 16384 on Claude/Codex/Cursor; 0 disables)
+    /// Byte cap (8800 Antigravity/unknown, 16384 Claude/Codex/Cursor; 0=off)
     max_output_bytes: Option<usize>,
 }
 
@@ -305,6 +302,10 @@ fn plain_input_schema(schema: &rmcp::model::JsonObject) -> rmcp::model::JsonObje
             .is_some_and(|f| f.starts_with("uint"))
         {
             obj.remove("format");
+            // Unsigned parameters are still validated by serde.
+            if obj.get("minimum").and_then(Value::as_f64) == Some(0.0) {
+                obj.remove("minimum");
+            }
         }
         // Only these hold schemas; a property may itself be called `type` or `format`.
         if let Some(Value::Object(properties)) = obj.get_mut("properties") {
@@ -731,7 +732,7 @@ fn start_progress_heartbeat(
 #[tool_router]
 impl FastshMcp {
     #[tool(
-        description = "Run a POSIX/bash command or multi-line script (loops, functions, heredocs) with fast built-ins (rg, grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, diff, cut, tr, awk, jq, xargs, tee, nl, stat, du, outline, slice, fetch, websearch, mkdir, rm, cp, mv, fold, compact) and any Windows program, without orphan-pipe hangs. Use `session` for work that may pass 2 minutes."
+        description = "Run Bash scripts, Windows programs or built-ins (rg, fd, outline, slice, awk, jq, sed, diff, xargs, fetch, websearch, compact)."
     )]
     async fn run(
         &self,
@@ -858,7 +859,7 @@ impl FastshMcp {
         }
     }
 
-    #[tool(description = "Run N commands in parallel (or DAG `after` order) using shorthand `cmds` + top-level `cwd` or `jobs` objects, enforcing a compact total response budget.")]
+    #[tool(description = "Run commands in parallel or DAG order (`cmds`+`cwd` or `jobs` with `after`/`after_any`) under one byte budget.")]
     async fn run_batch(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -946,7 +947,7 @@ impl FastshMcp {
     }
 
     #[tool(
-        description = "Run servers, REPLs and jobs that may pass 2 minutes in the background (start, read, write, kill, list). `wait_for` takes a regex, `port:<N>`, or `@exit` for a finished job. Multi-line `wait_for` regexes (`\\r?\\n`, `(?s)`) must start within the last 16 KiB before new output."
+        description = "Background jobs, servers and REPLs. Read NOT FINISHED sessions with wait_for=@exit instead of rerunning. Multiline wait_for regexes must start within the last 16 KiB before new output."
     )]
     async fn session(
         &self,
@@ -1122,7 +1123,7 @@ impl FastshMcp {
 impl ServerHandler for FastshMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Fast cached Windows shell MCP with native POSIX/Bash scripting (`for`/`if`/`while`/`until`/`case`, functions, heredocs `<<`/`<<'`/`<<-`, `<<<`, arrays, `${X/a/b}`, `diff <(...)`, `set -o pipefail`; no PowerShell cmdlets; built-in `ls` omits `total`). Commands may be multi-line scripts. Start work that may pass 2 minutes with `session`, then `read` with `wait_for=\"@exit\"` and `timeout_ms` up to 170000. Use `run_batch` (`cwd` + `cmds` or `jobs` DAG) for parallel multi-command checks. Built-ins: `rg --counts`, `fd --max-results N`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:1-80` or `slice file#symbol`, `diff`, `fetch`, `@N` read-only spill handles, and `session(wait_for=...)`.",
+            "Windows POSIX/Bash scripts: for/if/while/until/case, functions, heredocs, arrays, diff <(...), pipefail. No inline PowerShell cmdlets; ls omits total. Parallel: run_batch (cwd+cmds or jobs DAG). Over 2 min: session start, then read with wait_for=@exit, timeout_ms up to 170000. rg --counts, fd --max-results N, outline, slice file:1-80 or slice file#symbol, fetch, @N read-only spills.",
         )
     }
 
@@ -1636,13 +1637,92 @@ mod tests {
         assert!(!raw.contains("\"oneOf\""), "schema must not use oneOf for Gemini/Antigravity compatibility");
         let parsed: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
         for tool in &parsed {
+            let name = tool["name"].as_str().unwrap();
             assert_eq!(
                 tool["_meta"]["anthropic/alwaysLoad"],
                 serde_json::Value::Bool(true),
-                "expected _meta.anthropic/alwaysLoad=true on tool {}",
-                tool["name"]
+                "expected _meta.anthropic/alwaysLoad=true on tool {name}"
             );
         }
+
+        // Verify all documented fields and required constraints remain intact.
+        let run_props = parsed[0]["inputSchema"]["properties"].as_object().unwrap();
+        for k in ["cmd", "cwd", "timeout_ms", "compact", "max_output_bytes"] {
+            assert!(run_props.contains_key(k), "run missing prop {k}");
+        }
+        assert_eq!(parsed[0]["inputSchema"]["required"], serde_json::json!(["cmd"]));
+
+        let batch_props = parsed[1]["inputSchema"]["properties"].as_object().unwrap();
+        for k in ["cmds", "jobs", "cwd", "timeout_ms", "max_concurrency", "max_output_bytes", "compact", "fail_fast"] {
+            assert!(batch_props.contains_key(k), "run_batch missing prop {k}");
+        }
+        let job_def = &batch_props["jobs"]["items"];
+        let job_props = job_def["properties"].as_object().unwrap();
+        for k in ["id", "cmd", "cwd", "timeout_ms", "after", "after_any", "reserve_output_bytes"] {
+            assert!(job_props.contains_key(k), "BatchJobArg missing prop {k}");
+        }
+        assert_eq!(job_def["required"], serde_json::json!(["cmd"]));
+
+        let sess_props = parsed[2]["inputSchema"]["properties"].as_object().unwrap();
+        for k in ["action", "id", "cmd", "cwd", "input", "wait_ms", "wait_for", "timeout_ms", "max_output_bytes"] {
+            assert!(sess_props.contains_key(k), "session missing prop {k}");
+        }
+        assert_eq!(parsed[2]["inputSchema"]["required"], serde_json::json!(["action"]));
+        assert_eq!(
+            sess_props["action"]["enum"],
+            serde_json::json!(["start", "read", "write", "kill", "list"])
+        );
+    }
+
+    #[test]
+    fn plain_schema_preserves_other_constraints() {
+        let custom = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["req_string"],
+            "properties": {
+                "req_string": { "type": "string" },
+                "opt_uri": { "type": ["string", "null"], "format": "uri" },
+                "opt_pos": { "type": ["integer", "null"], "format": "uint64", "minimum": 1 },
+                "opt_zero": { "type": ["integer", "null"], "format": "uint", "minimum": 0 }
+            }
+        });
+        let custom = plain_input_schema(custom.as_object().unwrap());
+        assert!(custom.get("$schema").is_none());
+        assert_eq!(custom["required"], serde_json::json!(["req_string"]));
+        assert_eq!(custom["properties"]["opt_uri"]["type"], "string");
+        assert_eq!(custom["properties"]["opt_uri"]["format"], "uri");
+        assert_eq!(custom["properties"]["opt_pos"]["type"], "integer");
+        assert!(custom["properties"]["opt_pos"].get("format").is_none());
+        assert_eq!(custom["properties"]["opt_pos"]["minimum"], 1);
+        assert_eq!(custom["properties"]["opt_zero"]["type"], "integer");
+        assert!(custom["properties"]["opt_zero"].get("format").is_none());
+        assert!(custom["properties"]["opt_zero"].get("minimum").is_none());
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_call_accepts_explicit_null_optional_fields_over_jsonrpc() {
+        let messages = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo null_ok","cwd":null,"timeout_ms":null,"compact":null,"max_output_bytes":null}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":null,"jobs":[{"id":null,"cmd":"echo batch_null_ok","cwd":null,"timeout_ms":null,"after":null,"after_any":null,"reserve_output_bytes":null}],"cwd":null,"timeout_ms":null,"max_concurrency":null,"max_output_bytes":null,"compact":null,"fail_fast":null}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"session","arguments":{"action":"list","id":null,"cmd":null,"cwd":null,"input":null,"wait_ms":null,"wait_for":null,"timeout_ms":null,"max_output_bytes":null}}}"#,
+        ];
+        let (responses, _) = run_mcp_client_attribution_test("explicit_nulls", &messages).await;
+        for id in [2, 3, 4] {
+            let resp = responses.iter().find(|r| r["id"] == id).unwrap();
+            assert!(resp.get("error").is_none(), "unexpected JSON-RPC error on id {id}: {resp}");
+            assert_ne!(resp["result"]["isError"], true, "unexpected tool error on id {id}: {resp}");
+        }
+        let run_text = responses.iter().find(|r| r["id"] == 2).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(run_text.contains("null_ok"), "{run_text}");
+        let batch_text = responses.iter().find(|r| r["id"] == 3).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(batch_text.contains("batch_null_ok"), "{batch_text}");
     }
 
     #[test]
@@ -2794,7 +2874,16 @@ mod tests {
             !instr.contains("subset POSIX parser"),
             "instructions must not advertise obsolete subset parser warning: {instr}"
         );
+        assert!(instr.len() <= 400, "MCP instructions grew to {} bytes", instr.len());
         for required in [
+            "POSIX/Bash",
+            "run_batch",
+            "session",
+            "@exit",
+            "170000",
+            "rg --counts",
+            "outline",
+            "fetch",
             "for",
             "if",
             "while",
@@ -3128,6 +3217,7 @@ mod tests {
             for key in ["$schema", "$defs", "$ref", "anyOf", "oneOf", "allOf"] {
                 assert!(!obj.contains_key(key), "{at}: {key}");
             }
+            assert_ne!(obj.get("minimum").and_then(Value::as_f64), Some(0.0), "{at}");
             let ty = obj.get("type").and_then(Value::as_str);
             let ty = ty.unwrap_or_else(|| panic!("{at}: needs one plain type: {node}"));
             let format = obj.get("format").and_then(Value::as_str);
@@ -3160,7 +3250,7 @@ mod tests {
         assert_eq!(job["required"], serde_json::json!(["cmd"]));
         assert_eq!(job["properties"]["after"]["items"]["type"], "string");
         let size = serde_json::to_string(&tools).unwrap().len();
-        assert!(size <= 6_000, "tools/list grew to {size} bytes");
+        assert!(size <= 3_900, "tools/list grew to {size} bytes");
     }
 
     #[test]
@@ -3180,7 +3270,7 @@ mod tests {
         let batch = serde_json::from_value::<RunBatchArgs>(batch).unwrap();
         assert!(batch.cmds.is_none() && batch.jobs.unwrap()[0].after.is_none());
         let session =
-            json!({"action":"list","id":null,"wait_ms":null,"wait_for":null,"timeout_ms":null});
+            json!({"action":"list","id":null,"wait_ms":null,"wait_for":null,"timeout_ms":null,"max_output_bytes":null});
         assert!(serde_json::from_value::<SessionArgs>(session)
             .unwrap()
             .id

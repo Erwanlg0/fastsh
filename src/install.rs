@@ -699,15 +699,15 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
 
 /// CLI fallback guidance shared by Antigravity rules, skill, and hook denials. It never names a
 /// fixed install directory: `--no-copy` / `--binary` / Scoop / winget installs live elsewhere.
-const FASTSH_CLI_FALLBACK: &str = "run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`). If fastsh is off PATH, use the executable path in the fastsh MCP configuration";
+const FASTSH_CLI_FALLBACK: &str = "run `fastsh run \"CMD\"` or `fastsh batch --cwd DIR \"C1\" \"C2\"` (`--stdin`; off PATH: use the executable path in the fastsh MCP configuration)";
 
 /// Antigravity tool guidance that works whether or not the host honors `tools.*.eager`:
 /// eager hosts list `mcp_fastsh_*`, others (and MCP-enabled subagents) reach the same tools
 /// through `call_mcp_tool`, so neither form points at a nonexistent tool name.
-const ANTIGRAVITY_TOOL_ROUTE: &str = "call `mcp_fastsh_run`, `mcp_fastsh_run_batch`, or `mcp_fastsh_session` when they are listed; otherwise use `call_mcp_tool` with `ServerName: \"fastsh\"` and `ToolName: \"run\" | \"run_batch\" | \"session\"`";
+const ANTIGRAVITY_TOOL_ROUTE: &str = "call `mcp_fastsh_run`/`mcp_fastsh_run_batch`/`mcp_fastsh_session` if listed, else `call_mcp_tool` (`ServerName: \"fastsh\"`, `ToolName: \"run\" | \"run_batch\" | \"session\"`)";
 
 /// What agents may type. Shared by every rule and skill so the texts cannot drift apart.
-const SHELL_SUPPORT: &str = "Write normal Bash, multi-line if needed (loops, functions, `[[ ]]`, heredocs). What fastsh cannot run itself goes whole to Git Bash, PowerShell (`Get-ChildItem ...`) or cmd before anything executes, or is refused with `shell parse error`. If a built-in reports `unsupported flag`, use `FASTSH_NO_BUILTIN=<tool>`; built-in `ls` omits `total` header lines";
+const SHELL_SUPPORT: &str = "Write normal Bash (multi-line, loops, functions, heredocs). Unsupported scripts go whole to Git Bash, PowerShell (`Get-ChildItem`) or cmd, or fail with `shell parse error`. For `unsupported flag` use `FASTSH_NO_BUILTIN=<tool>`. Built-in `ls` omits `total` header lines";
 
 /// Header of the content Antigravity rules/workflows were rendered with; used to recognize the
 /// legacy `~/.gemini/antigravity/global_workflows/fastsh.md` as fastsh-owned before removing it.
@@ -764,55 +764,48 @@ fn rule_tool_names(naming: RuleNaming) -> (&'static str, &'static str, &'static 
 }
 
 fn render_skill_content(naming: RuleNaming, include_allow_shell: bool) -> String {
-    let (run_tool, batch_tool, session_tool) = rule_tool_names(naming);
     let antigravity = naming == RuleNaming::Antigravity;
+    let (run_label, batch_label, session_label, indent) = if antigravity {
+        ("run", "run_batch", "session", "  ")
+    } else {
+        let (r, b, s) = rule_tool_names(naming);
+        (r, b, s, "")
+    };
     let mut out = String::new();
     out.push_str(
-        "---\nname: fastsh\ndescription: Windows command execution, built-in code/file search, DAG batching, 2-step web doc cache queries, and background sessions via fastsh MCP. Use for `/fastsh` or multi-step shell, search, and doc tasks.\n---\n\n",
+        "---\nname: fastsh\ndescription: Use /fastsh for Windows shell, search, DAG jobs, cached web docs and sessions via MCP.\n---\n\n",
     );
-    out.push_str("# fastsh Skill (Windows)\n\n");
-    out.push_str("## MCP Tools\n");
+    out.push_str("# fastsh (Windows)\n");
     if antigravity {
-        out.push_str(&format!("- Route: {ANTIGRAVITY_TOOL_ROUTE}. Arguments are identical either way.\n"));
+        out.push_str(&format!("- Tools: {ANTIGRAVITY_TOOL_ROUTE}; same args:\n"));
     }
     out.push_str(&format!(
-        "- `{run_tool}`: single command (`cmd`, optional `cwd`, `timeout_ms`, `compact`, `max_output_bytes`).\n"
+        "{indent}- `{run_label}`: `cmd` (+ optional `cwd timeout_ms compact max_output_bytes`).\n"
     ));
     out.push_str(&format!(
-        "- `{batch_tool}`: parallel lookups via `cwd` + `cmds: [...]`, or DAG chains via `jobs: [{{\"id\": \"a\", \"cmd\": \"...\"}}, {{\"id\": \"b\", \"cmd\": \"...\", \"after\": [\"a\"]}}]` (`$OUT_a` / `$FILE_a`).\n"
+        "{indent}- `{batch_label}`: parallel `cwd`+`cmds:[...]` or DAG `jobs:[{{id:\"a\",cmd:\"...\"}},{{id:\"b\",cmd:\"...\",after:[\"a\"]}}]` (`$OUT_a`/`\"$FILE_a\"`).\n"
     ));
     out.push_str(&format!(
-        "- `{session_tool}`: background servers/REPLs — `action: \"start\"` with `wait_for: \"READY\"` or `\"port:3000\"`, then `read`, `write`, `kill`.\n\n"
+        "{indent}- `{session_label}`: background servers/REPLs (`action:\"start\", wait_for:\"READY\"|\"port:3000\"`, then `read/write/kill`).\n"
     ));
-    out.push_str("## Built-ins (0ms spawn, 64 MB cached)\n");
     out.push_str(
-        "- Code & files: `rg --counts -F -e pat1 -e pat2`, `fd -e py .`, `outline <file> --match <sym>`, `slice a:1-80 b:20-90`, `diff`.\n",
+        "- Built-ins (64MB cache): `rg --counts -F -e pat1 -e pat2`, `fd -e py .`, `outline FILE --match SYM`, `slice a:1-80 b:20-90`, `diff`; pipes `awk jq cut tr wc sort head tail`.\n",
     );
     out.push_str(
-        "- Pipes & filters: `awk`, `jq`, `cut`, `tr`, `wc`, `sort`, `head`, `tail` (built-in `ls` omits `total` header lines).\n\n",
-    );
-    out.push_str("## 2-Step Web Docs (`fetch`)\n");
-    out.push_str("- Step 1: `fetch <url>` caches clean markdown/text for 1 hour.\n");
-    out.push_str(
-        "- Step 2: drill into cached pages without re-fetching via `--query`, `--find`, `--section`, or `--lines A-B`.\n\n",
-    );
-    out.push_str("## Output Budgets\n");
-    out.push_str(
-        "- Pass `compact: true` for builds, tests, logs, and diffs; set `max_output_bytes` (e.g. `4000`–`8000`) on large reads.\n",
+        "- Web (1h cache): `fetch <url>`, then `--query|--find|--section|--lines A-B`.\n",
     );
     out.push_str(
-        "- Narrow reads with `outline --match`, `slice file:a-b`, or `rg --counts` before reading full files.\n\n",
+        "- Budgets: `compact: true` (builds/tests/logs/diffs); `max_output_bytes: 4000-8000` on large reads.\n",
     );
-    out.push_str("## Parser Limits & Fallback\n");
     if antigravity {
         out.push_str(&format!(
-            "- Subagents & `/swarm` workers: enable MCP via `define_subagent(..., EnableMCPTools: true)` or `TypeName: \"self\"`, and invoke `call_mcp_tool` (`ServerName: \"fastsh\"`). Without MCP tools, {FASTSH_CLI_FALLBACK}.\n"
+            "- Subagents, /swarm: MCP via `define_subagent(..., EnableMCPTools: true)` / `TypeName: \"self\"` + `call_mcp_tool`; without MCP, {FASTSH_CLI_FALLBACK}.\n"
         ));
     }
     let native = if antigravity { "`run_command`" } else { "the native shell" };
     out.push_str(&format!("- {SHELL_SUPPORT}.\n"));
     out.push_str(&format!(
-        "- Work that may pass 2 minutes: `{session_tool}` `start`, then `read` with `wait_for: \"@exit\"` and `timeout_ms` up to 170000.\n"
+        "- Over 2 min: `{session_label}` start, then read with `wait_for: \"@exit\"`, `timeout_ms` up to 170000.\n"
     ));
     if include_allow_shell {
         out.push_str(&format!(
@@ -9178,7 +9171,9 @@ model:
             "mcp_fastsh_run_batch",
             "mcp_fastsh_session",
             "call_mcp_tool",
-            "mcp_fastsh_run_batch",
+            "Write normal Bash",
+            "@exit",
+            "170000",
             "ToolName: \"run\" | \"run_batch\" | \"session\"",
             "EnableMCPTools: true",
             "jobs:",
@@ -9196,8 +9191,18 @@ model:
             assert!(agy_skill.contains(needle), "{needle}: {agy_skill}");
         }
         assert!(!agy_skill.contains("LOCALAPPDATA"), "{agy_skill}");
+        assert!(
+            agy_skill.len() < 1850,
+            "skill with hooks must stay lean (len={})",
+            agy_skill.len()
+        );
         let agy_skill_no_hooks = render_skill_content(RuleNaming::Antigravity, false);
         assert!(!agy_skill_no_hooks.contains("# allow-shell"), "{agy_skill_no_hooks}");
+        assert!(
+            agy_skill_no_hooks.len() < 1700,
+            "skill without hooks must stay lean (len={})",
+            agy_skill_no_hooks.len()
+        );
         let cc_skill = render_skill_content(RuleNaming::DoubleUnderscore, false);
         assert!(cc_skill.contains("mcp__fastsh__run_batch"), "{cc_skill}");
         assert!(!cc_skill.contains("call_mcp_tool"), "{cc_skill}");
