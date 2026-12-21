@@ -2078,7 +2078,24 @@ fn mr_process_segment(seg: &str, table: &RewriteTable) -> Result<String, String>
         ));
     }
     // Heredocs/herestrings always need the rewrite: deno has no grammar for them.
-    if !has_here && (scan.redirs.len() <= 1 || scan.redirs.len() > MAX_MULTI_REDIRECTS) {
+    if !has_here && scan.redirs.len() == 1 {
+        let r = &scan.redirs[0];
+        // deno_task_shell rejects a redirect operator glued to the previous word
+        // (`echo a>f`, `ls>f`, `cat x<f`). Separate it unless it already follows
+        // whitespace/grouping or carries a standalone numeric fd prefix (`1>f`).
+        if r.unsupported.is_none() && r.start > 0 {
+            let prev = seg.as_bytes()[r.start - 1];
+            if !matches!(prev, b' ' | b'\t' | b'\r' | b'\n' | b'(') {
+                let mut out = String::with_capacity(seg.len() + 1);
+                out.push_str(&seg[..r.start]);
+                out.push(' ');
+                out.push_str(&seg[r.start..]);
+                return Ok(out);
+            }
+        }
+        return Ok(seg.to_string());
+    }
+    if !has_here && (scan.redirs.is_empty() || scan.redirs.len() > MAX_MULTI_REDIRECTS) {
         return Ok(seg.to_string());
     }
     if let Some(err) = scan.redirs.iter().find_map(|r| r.unsupported.clone()) {
@@ -6121,5 +6138,54 @@ mod tests {
         let mut quoted = parser::parse("echo \"lit\" plain").unwrap();
         rewrite_shell_words_into(&mut quoted, &table, true);
         assert_eq!(first(&quoted).as_deref(), Some("echo"));
+    }
+
+    #[test]
+    fn single_glued_redirect_separates_operator_and_parses() {
+        let table = RewriteTable::default();
+        let cases = [
+            ("ls>f", "ls >f"),
+            ("echo a>f", "echo a >f"),
+            ("echo \"a\">f", "echo \"a\" >f"),
+            ("cat x>f", "cat x >f"),
+            ("echo a>>f", "echo a >>f"),
+            ("echo a>/dev/null", "echo a >NUL"),
+            ("echo a>&2", "echo a >&2"),
+            ("cat<f", "cat <f"),
+            ("cat x<f", "cat x <f"),
+            ("echo a;ls>f", "echo a;ls >f"),
+            ("echo a&&echo b>f", "echo a&&echo b >f"),
+            ("echo a|cat>f", "echo a|cat >f"),
+            ("echo a&>f", "echo a &>f"),
+            ("echo foo1>f", "echo foo1 >f"),
+            ("echo ${x}>f", "echo ${x} >f"),
+            ("echo $(echo hi)>f", "echo $(echo hi) >f"),
+            ("(echo a)>f", "(echo a) >f"),
+            // Unchanged forms:
+            ("echo a >f", "echo a >f"),
+            ("echo 1>f", "echo 1>f"),
+            ("echo 'a>b'", "echo 'a>b'"),
+            ("echo \"a>b\"", "echo \"a>b\""),
+            ("echo a\\>b", "echo a\\>b"),
+            ("cat <&3", "cat <&3"),
+        ];
+        for (input, expected) in cases {
+            let normalized = preprocess_command_cow(input);
+            let out = preprocess_multiple_redirects(&normalized, &table)
+                .unwrap_or_else(|e| panic!("{input}: preprocess failed: {e}"));
+            assert_eq!(out, expected, "input: {input}");
+            if input != "cat <&3" {
+                let param = preprocess_param_expansions(&out).unwrap();
+                let arith = preprocess_arithmetic(&param).unwrap();
+                assert!(
+                    parser::parse(&arith).is_ok(),
+                    "input `{input}` -> `{arith}` failed to parse"
+                );
+            }
+        }
+        // Multi-redirect glued form continues to work through the multi-redirect rewrite.
+        let multi = preprocess_multiple_redirects("echo a>f 2>&1", &table).unwrap();
+        assert!(multi.contains(MULTI_REDIR_INTERNAL), "{multi}");
+        assert!(parser::parse(&multi).is_ok(), "multi `{multi}` failed to parse");
     }
 }
