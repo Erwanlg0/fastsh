@@ -1069,6 +1069,7 @@ fn launch_powershell(script: &str, pwsh: Option<PathBuf>) -> Result<Launch, Stri
     };
     // The script becomes a block of its own, so it is parsed whole before any of it runs and error
     // positions match the original text. `-EncodedCommand` would turn every error into XML.
+    // `Out-Default` ends the pipeline before `exit`, which would drop a table still held back.
     // Only a script that asks for `$input` gets it; otherwise programs it starts read stdin.
     let feed = if script.to_ascii_lowercase().contains("$input") {
         "$input|"
@@ -1082,7 +1083,7 @@ fn launch_powershell(script: &str, pwsh: Option<PathBuf>) -> Result<Launch, Stri
          try{{$fastsh_text={source};$null=[ScriptBlock]::Create($fastsh_text);\
          $fastsh_run=[ScriptBlock]::Create($fastsh_text+\"`n`$fastsh_ok=`$?\")}}\
          catch{{[Console]::Error.WriteLine($_.Exception.GetBaseException().Message);exit 1}};\
-         {feed}. $fastsh_run;\
+         {feed}. $fastsh_run|Out-Default;\
          if($LASTEXITCODE){{exit $LASTEXITCODE}};if(!$fastsh_ok){{exit 1}};exit 0"
     );
     Ok(Launch {
@@ -1594,6 +1595,10 @@ mod tests {
                 "end",
                 "",
             ),
+            // PowerShell holds a table like these back until the pipeline ends.
+            ("Get-ChildItem a.txt | Select-Object Name, Length", 0, "a.txt", ""),
+            ("[pscustomobject]@{a=1}; echo end", 0, "end", ""),
+            ("Get-ChildItem a.txt | Select-Object Name; cmd.exe /c exit 7", 7, "a.txt", ""),
             ("Get-Content a.txt; cmd.exe /c exit 3", 3, "hello", ""),
             ("Get-Content missing.txt", 1, "", "Get-Content"),
             ("throw 'boom'; $x = 1", 1, "", "boom"),

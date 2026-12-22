@@ -5048,6 +5048,10 @@ impl ShellCommand for FindCommand {
 
 /// Pre-scans `find` arguments for unsupported predicates so external fallback can run
 /// before the built-in walks the filesystem.
+///
+/// The built-in applies every test and then runs one action. In `-exec grep -q x {} \; -exec rm
+/// {} \;` the first action decides which files the second one gets, so an expression that goes
+/// on after an action belongs to the real `find`.
 pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
     let mut i = 0;
     let mut action = false;
@@ -5059,13 +5063,19 @@ pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
         i += 1;
     }
     while i < args.len() {
+        if action {
+            return Some(format!("find: unsupported flag/expression '{}' after an action", args[i]));
+        }
         match args[i].as_str() {
             "!" | "-not" | "-a" | "-and" => i += 1,
             "-print" => {
                 action = true;
                 i += 1;
             }
-            "-print0" if !action && i + 1 == args.len() => i += 1,
+            "-print0" if i + 1 == args.len() => i += 1,
+            "-type" if args.get(i + 1).is_some_and(|v| find_types(v).is_none()) => {
+                return Some(format!("find: unsupported flag/expression '-type {}'", args[i + 1]));
+            }
             "-maxdepth" | "-mindepth" | "-type" | "-name" | "-iname" | "-path" | "-size"
             | "-newermt" => {
                 i += 2;
@@ -5082,6 +5092,18 @@ pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+/// The kinds in `find -type f` or `-type f,d`, when the built-in can tell all of them apart.
+fn find_types(raw: &str) -> Option<Vec<char>> {
+    raw.split(',')
+        .map(|kind| match kind {
+            "f" => Some('f'),
+            "d" => Some('d'),
+            "l" => Some('l'),
+            _ => None,
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5219,7 +5241,7 @@ pub(super) fn run_find_raw_sync(
 
     let mut max_depth: Option<usize> = None;
     let mut min_depth: usize = 0;
-    let mut type_filter: Option<(bool, char)> = None;
+    let mut type_filters: Vec<(bool, Vec<char>)> = Vec::new();
     let mut name_filters: Vec<(bool, bool, glob::Pattern)> = Vec::new();
     let mut path_filters: Vec<(bool, glob::Pattern)> = Vec::new();
     let mut size_filters: Vec<(bool, SizeFilter)> = Vec::new();
@@ -5231,6 +5253,9 @@ pub(super) fn run_find_raw_sync(
     let mut next_negated = false;
     while i < args.len() {
         let a = &args[i];
+        if printed || exec_cmd.is_some() {
+            return Err(format!("unsupported expression '{a}' after an action"));
+        }
         match a.as_str() {
             "!" | "-not" => {
                 next_negated = !next_negated;
@@ -5253,8 +5278,8 @@ pub(super) fn run_find_raw_sync(
             "-type" => {
                 i += 1;
                 let v = args.get(i).ok_or("-type requires a value")?;
-                let c = v.chars().next().ok_or("empty -type")?;
-                type_filter = Some((next_negated, c));
+                let kinds = find_types(v).ok_or_else(|| format!("unsupported -type '{v}'"))?;
+                type_filters.push((next_negated, kinds));
                 next_negated = false;
                 i += 1;
             }
@@ -5326,7 +5351,7 @@ pub(super) fn run_find_raw_sync(
                 next_negated = false;
                 i += 1;
             }
-            "-print0" if !printed && exec_cmd.is_none() && i + 1 == args.len() => {
+            "-print0" if i + 1 == args.len() => {
                 null_sep = true;
                 i += 1;
             }
@@ -5341,7 +5366,7 @@ pub(super) fn run_find_raw_sync(
 
     let out_paths = Arc::new(Mutex::new(Vec::<String>::new()));
     let walk_errors = Arc::new(Mutex::new(Vec::<String>::new()));
-    let type_filter = Arc::new(type_filter);
+    let type_filters = Arc::new(type_filters);
     let name_filters = Arc::new(name_filters);
     let path_filters = Arc::new(path_filters);
     let size_filters = Arc::new(size_filters);
@@ -5386,7 +5411,7 @@ pub(super) fn run_find_raw_sync(
         wb.build_parallel().run(|| {
             let out_paths = out_paths.clone();
             let walk_errors = walk_errors.clone();
-            let type_filter = type_filter.clone();
+            let type_filters = type_filters.clone();
             let name_filters = name_filters.clone();
             let path_filters = path_filters.clone();
             let size_filters = size_filters.clone();
@@ -5427,14 +5452,15 @@ pub(super) fn run_find_raw_sync(
                 let path = e.path();
                 let ft = e.file_type();
 
-                if let Some((neg, tc)) = *type_filter {
-                    let m = match tc {
-                        'f' => ft.map(|f| f.is_file()).unwrap_or(false),
-                        'd' => ft.map(|f| f.is_dir()).unwrap_or(false),
-                        'l' => ft.map(|f| f.is_symlink()).unwrap_or(false),
-                        _ => false,
-                    };
-                    if m == neg {
+                for (neg, kinds) in type_filters.iter() {
+                    let m = ft.is_some_and(|f| {
+                        kinds.iter().any(|kind| match kind {
+                            'f' => f.is_file(),
+                            'd' => f.is_dir(),
+                            _ => f.is_symlink(),
+                        })
+                    });
+                    if m == *neg {
                         return WalkState::Continue;
                     }
                 }
@@ -6828,6 +6854,53 @@ mod tests {
         assert_eq!((code, out.as_str()), (1, "./a.bin\n"));
         assert!(err.contains("find: 'nonexist'"), "{err}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_with_more_after_an_action_is_left_to_the_real_program() {
+        let dir = canonical_temp_dir("find_actions");
+        write_file(&dir, "a", "X\n");
+        write_file(&dir, "sub/b", "o\n");
+        let find = |expr: &str| {
+            let args: Vec<String> = expr.split(' ').map(str::to_string).collect();
+            let ran = run_find_raw_sync(&args, &dir, &HashMap::new(), &test_ctx());
+            (check_find_unsupported_expr(&args), ran)
+        };
+        for expr in [
+            ". -type f -exec grep -q X {} ; -exec rm {} ;",
+            ". -type f ! -exec grep -q X {} ; -exec rm {} ;",
+            ". -type f -exec grep -l X {} ; -exec rm {} +",
+            ". -type f -exec rm {} + -exec echo {} ;",
+            ". -type f -exec rm {} ; -name none",
+            ". -type f -exec grep -q X {} ; -print",
+            ". -type f -exec grep -q X {} ; -print0",
+            ". -type f -print -exec rm {} ;",
+            ". -print -name a",
+            ". -type p -exec rm {} ;",
+            ". -type f,p -exec rm {} ;",
+            ". -type fd -exec rm {} ;",
+        ] {
+            let (reason, ran) = find(expr);
+            assert!(reason.is_some() && ran.is_err(), "{expr}: {reason:?}");
+            assert!(dir.join("a").exists() && dir.join("sub/b").exists(), "{expr}");
+        }
+        for (expr, stdout) in [
+            (". -type f -exec cat {} ;", "X\no\n"),
+            (". -type f -exec cat {} +", "X\no\n"),
+            (". -name a -a -print", "./a\n"),
+            (". -name a -print0", "./a\0"),
+            // Every `-type` counts, not only the last one.
+            (". ! -type d ! -type f", ""),
+            (". ! -type d ! -type l -exec echo {} ;", "./a\n./sub/b\n"),
+            (". -type f -type d", ""),
+            (". -type f,d", ".\n./a\n./sub\n./sub/b\n"),
+            (". ! -type f,l", ".\n./sub\n"),
+        ] {
+            let (reason, ran) = find(expr);
+            assert_eq!(reason, None, "{expr}");
+            assert_eq!(String::from_utf8(ran.unwrap().stdout).unwrap(), stdout, "{expr}");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

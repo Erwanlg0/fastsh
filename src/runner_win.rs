@@ -351,6 +351,14 @@ fn dir_mtime_ns(dir: &Path) -> Option<u128> {
         .map(|d| d.as_nanos())
 }
 
+/// Two seconds is the coarsest file time in use (FAT). A time in the future counts as recent.
+fn changed_just_now(mtime_ns: Option<u128>) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    mtime_ns.is_some_and(|t| t + 2_000_000_000 > now)
+}
+
 fn resolve_candidate_in_dir(candidate: &Path, exts: &[String]) -> Option<PathBuf> {
     let ext_lower = candidate
         .extension()
@@ -776,8 +784,30 @@ mod git_bash {
                 "{all:?}"
             );
 
-            // A program that later appears on PATH wins over the warm entry.
+            // A program that later appears on PATH wins, also when it came in the same clock tick
+            // as the directory itself.
+            let set_time = |time| {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(&bin)
+                    .unwrap()
+                    .set_modified(time)
+                    .unwrap();
+            };
+            let tick = fs::metadata(&bin).unwrap().modified().unwrap();
             let own = bin.join("base64.cmd");
+            fs::write(&own, []).unwrap();
+            set_time(tick);
+            assert_eq!(find("base64").unwrap(), own);
+
+            // The same with an entry that was kept because the directory was old.
+            fs::remove_file(&own).unwrap();
+            set_time(tick - std::time::Duration::from_secs(3600));
+            assert_eq!(find("base64").unwrap(), git);
+            assert_eq!(find("base64").unwrap(), git);
             fs::write(&own, []).unwrap();
             assert_eq!(find("base64").unwrap(), own);
             fs::remove_dir_all(base).unwrap();
@@ -969,7 +999,9 @@ fn resolve_on_path(
     }
     let resolved = found.ok_or_else(|| format_command_not_found(&raw))?;
 
-    {
+    // A program added in the same clock tick as the last change of its directory leaves the
+    // directory's time as it was, so an answer from a directory changed just now is not kept.
+    if !prefix_dirs.iter().any(|(_, mtime)| changed_just_now(*mtime)) {
         let mut guard = cache.write();
         if guard.len() >= 256 {
             guard.clear();
