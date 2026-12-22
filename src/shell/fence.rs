@@ -24,6 +24,30 @@ pub(crate) fn is_null_device(raw: &str) -> bool {
         || raw.eq_ignore_ascii_case(r"\\?\nul")
 }
 
+/// Resolves an `@N` overflow handle operand. `None` when `raw` is not a handle token;
+/// handles only ever resolve for reads, so every write path shares this refusal.
+pub(crate) fn resolve_spill_operand(
+    raw: &str,
+    access: PathAccess,
+) -> Option<Result<PathBuf, String>> {
+    use crate::ledger::{
+        classify_spill_token, resolve_spill_handle, ParsedSpillToken, SpillLookup,
+    };
+    Some(match classify_spill_token(raw)? {
+        ParsedSpillToken::Invalid(bad) => Err(format!(
+            "[{bad} invalid spill handle — handles are positive integers starting at @1]"
+        )),
+        ParsedSpillToken::Valid(id) if access != PathAccess::Read => {
+            Err(format!("[blocked: spill handle '@{id}' is read-only]"))
+        }
+        ParsedSpillToken::Valid(id) => match resolve_spill_handle(id) {
+            SpillLookup::Found(p) => Ok(p),
+            SpillLookup::Expired(id) => Err(format!("[@{id} expired — re-run the command]")),
+            SpillLookup::Unknown(id) => Err(format!("[@{id} unknown spill handle]")),
+        },
+    })
+}
+
 #[derive(Clone)]
 pub(crate) struct ExecCtx {
     pub stats: Arc<ExecStats>,
@@ -39,21 +63,33 @@ impl ExecCtx {
         raw: &str,
         access: PathAccess,
     ) -> Result<PathBuf, String> {
+        // An unset variable is no name for the folder the script is in. The empty path does not
+        // exist, so a command that reads reports it like any other missing file.
+        if raw.is_empty() {
+            return match access {
+                PathAccess::Read => Ok(PathBuf::new()),
+                _ => Err("'': No such file or directory".to_string()),
+            };
+        }
         // The null device is neither inside nor outside `--root`: never join it onto `cwd`.
         if is_null_device(raw) {
             return Ok(PathBuf::from("NUL"));
+        }
+        if let Some(spill) = resolve_spill_operand(raw, access) {
+            return spill;
         }
         let candidate = resolve_arg_path(cwd, raw);
         let resolved = match &self.root {
             Some(r) => match check_path_within_clean_root(r, &candidate, access) {
                 Ok(p) => p,
                 Err(_) => {
-                    if access == PathAccess::Read && !self.allowed_read_files.is_empty() {
+                    if access == PathAccess::Read {
                         if let Ok(canon) = canonicalize_clean(&candidate) {
                             if self
                                 .allowed_read_files
                                 .iter()
                                 .any(|allowed| paths_equal_ci(allowed, &canon))
+                                || crate::ledger::is_registered_spill_path(&canon)
                             {
                                 return Ok(canon);
                             }
@@ -490,6 +526,9 @@ pub(crate) fn resolve_safe_write_target(
     if is_dev_stderr(raw_path) {
         return Ok(ResolvedWriteTarget::Stderr);
     }
+    if let Some(Err(e)) = resolve_spill_operand(raw_path, PathAccess::Write) {
+        return Err(e);
+    }
     let implies_dir = raw_implies_dir_target(raw_path);
     // `cp f .` / `cp f dir/..` legitimately name directories; only non-directory spellings
     // can alias another file through Win32 trailing dot/space stripping.
@@ -744,11 +783,36 @@ pub(crate) fn resolve_arg_path(cwd: &Path, raw: &str) -> PathBuf {
         return PathBuf::from("NUL");
     }
     let p = normalize_windows_path(raw);
-    if p.is_absolute() || matches!(p.components().next(), Some(Component::Prefix(_))) {
-        p
-    } else {
-        cwd.join(p)
+    if p.is_absolute() {
+        return p;
     }
+    let mut comps = p.components();
+    if let Some(Component::Prefix(pref)) = comps.next() {
+        // Drive-relative path like `C:file` or `C:sub\file` (Disk prefix without RootDir):
+        // resolve against the shell's logical `cwd` when on the same drive so we never open
+        // files relative to the MCP server's OS process working directory.
+        if let std::path::Prefix::Disk(d) = pref.kind() {
+            let cwd_same_drive = match cwd.components().next() {
+                Some(Component::Prefix(cp)) => match cp.kind() {
+                    std::path::Prefix::Disk(cd) | std::path::Prefix::VerbatimDisk(cd) => {
+                        cd.eq_ignore_ascii_case(&d)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if cwd_same_drive {
+                let rest: PathBuf = comps.collect();
+                return if rest.as_os_str().is_empty() {
+                    cwd.to_path_buf()
+                } else {
+                    cwd.join(rest)
+                };
+            }
+        }
+        return p;
+    }
+    cwd.join(p)
 }
 
 #[cfg(test)]

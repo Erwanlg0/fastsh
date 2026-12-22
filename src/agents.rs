@@ -14,10 +14,9 @@ pub enum JsonServerShape {
     /// `{ "type": "local", "command": "<exe>", "args": [...], "tools": ["*"] }`.
     /// An existing user-customized `tools` array is preserved on re-install.
     CopilotLocal,
-    /// Antigravity 2.0: `{ "command": "<exe>", "args": [...], "tools": { "run": {"eager": true},
-    /// "run_batch": {"eager": true}, "session": {"eager": true} } }` so `mcp_fastsh_*` load directly.
-    /// Existing user entries in `tools` are preserved; install clears `"disabled": true`.
-    AntigravityEager,
+    /// Antigravity 2.0: `{ "command": "<exe>", "args": [...] }`. Install clears `"disabled": true`
+    /// and removes `tools.<fastsh tool>.eager: true`, which hides the whole server in App 2.42.0.
+    Antigravity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,7 +241,7 @@ pub const AGENTS: &[AgentSpec] = &[
             detect_mode: DetectMode::AntigravityDual,
             kind: ConfigKindSpec::JsonServers {
                 path: MCP_SERVERS_PATH,
-                shape: JsonServerShape::AntigravityEager,
+                shape: JsonServerShape::Antigravity,
                 ensure_schema_version: None,
             },
         },

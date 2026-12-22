@@ -45,8 +45,10 @@ Paste into rules/instructions for Cursor, Windsurf, Codex CLI, Claude Desktop, o
 - Use zero-spawn built-ins instead of `python -c`: `rg` (`--counts`, `-N -I`), `fd -H --no-ignore -t f`, `fd ... | xargs wc -l | grep -v ' total$' | sort -rn`, `outline`, `slice a:1-80 b:20-90`, `awk`, `jq`, `sed`, `diff`, `stat`, `du`, `compact`.
 - Keep payloads under context budgets: pass `compact: true` for builds/tests/logs/diffs, set explicit `max_output_bytes` (e.g. `4000`–`8000`) on large reads, and narrow reads with `outline --match`, `slice file:a-b`, or `rg --counts`.
 - Read web pages in 2 steps: `fetch <url>` for the `L...` map (1-hour cache), then `--query`, `--section`, `--find`, or `--lines A-B` (< 10 ms; `--fresh` bypasses cache).
-- Run servers/watchers via `session(action="start", cmd="...", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
-- Subset POSIX parser (no `if`/`for`/`while`/`case` loops, shell functions, or PowerShell cmdlets like `Get-ChildItem`; built-in `ls` omits `total` header lines): use `run_batch` (`cmds`) instead of loops. If `fastsh` returns `shell parse error` or `unsupported flag`, fall back immediately to the native shell or bypass a specific built-in with `FASTSH_NO_BUILTIN=<tool>`.
+- Write normal Bash, multi-line if needed (loops, functions, `[[ ]]`, heredocs). What fastsh cannot run itself goes whole to Git Bash, PowerShell (`Get-ChildItem ...`) or cmd before anything executes, or is refused with `shell parse error`. Built-in `ls` omits `total` header lines.
+- `rg` numbers lines for you, but prints them plain into a pipe, a variable or a file, so `rg -o x | sort | uniq -c` counts correctly. Add `-n` to keep the numbers.
+- Run servers, watchers and any job that may pass 2 minutes via `session(action="start", cmd="...", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`. To wait for a job to finish: `session(action="read", id="...", wait_for="@exit", timeout_ms=170000)`. "exited <code>" means the process and every helper it started are gone.
+- If `fastsh` reports `unsupported flag` for a built-in, use the Windows program of that name with `FASTSH_NO_BUILTIN=<tool>`.
 ```
 
 ---
@@ -57,7 +59,7 @@ Print `<FASTSH_EXE>` first (`$env:LOCALAPPDATA\fastsh\fastsh.exe` — clients do
 
 | Client | MCP Config | Rule Placement |
 | --- | --- | --- |
-| **Antigravity** | `%USERPROFILE%\.gemini\config\mcp_config.json` *(primary; also updates legacy `.gemini\antigravity\mcp_config.json` when present, sets eager tool flags)* | `%USERPROFILE%\.gemini\config\rules\fastsh.md` + `%USERPROFILE%\.gemini\config\skills\fastsh\SKILL.md` |
+| **Antigravity** | `%USERPROFILE%\.gemini\config\mcp_config.json` *(primary; also updates legacy `.gemini\antigravity\mcp_config.json` when present)* | `%USERPROFILE%\.gemini\config\rules\fastsh.md` + `%USERPROFILE%\.gemini\config\skills\fastsh\SKILL.md` |
 | **Claude Code** | `%USERPROFILE%\.claude.json` (`claude mcp add fastsh -- "<FASTSH_EXE>" mcp`) | `%USERPROFILE%\.claude\rules\fastsh.md` or `CLAUDE.md` (`CLAUDE_CONFIG_DIR` moves all of these) |
 | **Claude Desktop** | `%APPDATA%\Claude\claude_desktop_config.json` | Project / Custom Instructions |
 | **Cursor** | `%USERPROFILE%\.cursor\mcp.json` or `.cursor/mcp.json` | `.cursor/rules/fastsh.mdc` or `AGENTS.md` |
@@ -90,6 +92,18 @@ Standard JSON clients (`Antigravity`, `Claude Code`, `Claude Desktop`, `Cursor`,
   }
 }
 ```
+
+**Antigravity.** fastsh 1.5.0 and 1.6.0 added `"tools": { "run": { "eager": true }, ... }` to this entry. Antigravity App 2.42.0 then hides every fastsh tool. Run `fastsh install` again to remove those flags; other settings in `tools` are kept.
+
+**When the hook blocks a shell command** (Antigravity, Claude Code, ZCode, AtomCode with `--with-rules`):
+
+- The message names the fastsh call that does the same work, including the working directory.
+- Adding `# allow-shell` to a command always lets it through.
+- The hook blocks nothing while fastsh is out of reach: missing, disabled, its program deleted, the config unreadable, `run` turned off by `disabledTools` / `enabledTools`, any `tools` block in the Antigravity entry, or fastsh switched off or denied in the Claude Code project or settings.
+
+**Files fastsh edits.** Order, comments and formatting outside fastsh's own part stay as they are, and the first change saves `<file>.fastsh.bak`. A reinstall keeps your fastsh arguments, such as `--root`. If a YAML or TOML entry writes them in a way fastsh cannot read completely (anchors, folded text, nested lists), it leaves the file alone and says which line. A file that is not valid JSON is left alone, and `--dry-run` reports the same error with the line to fix.
+
+**Upgrading while agents are running.** `fastsh install` moves the old program aside, so open sessions keep using it until you reload them. If the swap fails, the old program is put back.
 
 **AtomCode on Windows.** Run `fastsh install --only atomcode --with-rules` again to upgrade an older hook. The installer uses Windows PowerShell for executable paths with spaces or special characters. To verify enforcement, run `atomcode hooks test PreToolUse` and check the hook's status and JSON output. AtomCode 5.2.10 can exit successfully even when the hook fails to start.
 
@@ -241,3 +255,11 @@ DSH (`~/.dsh/profiles/web/cordis.patch.yml`) & Strata (`%STRATA_HOME%\data\agent
    - **Cross-origin redirects & `websearch --fetch`:** Enforce `Strict` mode, blocking loopback (`127.0.0.1`, `localhost`, `[::1]`) as well as all private/IMDS/reserved ranges above.
 3. **Built-in opt-outs (`FASTSH_NO_BUILTIN`):**
    - Set `FASTSH_NO_BUILTIN=awk,jq` (comma-separated) or `FASTSH_NO_BUILTIN=1` / `*` to bypass built-in interception and run external `PATH` executables directly when a command requires full GNU/external behavior.
+4. **Known differences from Git Bash:**
+   - `du` adds up file contents, not the disk blocks they take.
+   - `rg` replaces invalid bytes in its output with `U+FFFD`, and `$` matches before `\r\n`.
+   - `sed -i` keeps the `\r\n` line endings of a file.
+   - `grep -m N -A M` prints `M` lines after the last match even if they match too, as GNU grep does since 3.5. Git for Windows ships 3.0, which stops before them.
+   - Shell variables hold text: bytes that are not UTF-8 are replaced, with a warning.
+   - `printf` starts with text such as `---` where Bash asks for `--` first. `%a`, `%n` and `%(...)T` need the real Bash.
+   - A file that another program rewrites in place at the same size, and still holds open, can be read from the cache until that program flushes or closes it. Appended logs are always read fresh.

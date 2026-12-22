@@ -15,6 +15,7 @@ use grep_regex::RegexMatcherBuilder;
 use ignore::WalkBuilder;
 
 use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
+use crate::encoding::StreamDecoder;
 use crate::output;
 use crate::runner_win;
 use crate::shell::fence::{
@@ -22,13 +23,17 @@ use crate::shell::fence::{
 };
 use crate::shell::{
     arg_strings, dispatch_subcommand_raw, format_path_display, lookup_env_ci,
-    raw_implies_dir_target, read_text_inputs, read_text_inputs_with_eol, stdin_is_connected,
+    raw_implies_dir_target, read_stdin, read_text_inputs, read_text_inputs_with_eol, read_text_records,
+    MAX_STDIN,
+    stdin_is_connected,
     utc_ymdhms_from_secs, write_pipes_async, ExecCtx, ExecStats, PathAccess, RegexClassMode,
     RegexClassState, SubcommandOutput,
 };
 use crate::workspace_cache;
 
 const MAX_FMT_WIDTH: usize = 4096;
+/// The widest field that `awk` fills in itself; the real `awk` does wider ones.
+const MAX_AWK_WIDTH: usize = 1 << 20;
 
 fn pipe_bytes(stdout: &mut ShellPipeWriter, stderr: &mut ShellPipeWriter, out: &[u8], err: &[u8]) {
     if !out.is_empty() {
@@ -67,7 +72,7 @@ thread_local! {
     static NESTED_DISPATCH_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn nested_dispatch_depth() -> usize {
+pub(crate) fn nested_dispatch_depth() -> usize {
     NESTED_DISPATCH_DEPTH.with(std::cell::Cell::get)
 }
 
@@ -268,12 +273,13 @@ fn read_raw_inputs(
     let mut out = Vec::with_capacity(targets.len());
     for f in targets {
         let data: Arc<Vec<u8>> = if f == "-" {
-            let mut buf = Vec::new();
-            if let Err(e) = stdin.clone().pipe_to(&mut buf) {
-                let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
-                return Err(2);
+            match read_stdin(stdin, ctx, 0) {
+                Ok(buf) => Arc::new(buf),
+                Err(e) => {
+                    let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
+                    return Err(2);
+                }
             }
-            Arc::new(buf)
         } else if crate::shell::fence::is_null_device(&f) {
             Arc::new(Vec::new())
         } else {
@@ -459,18 +465,19 @@ pub(crate) fn run_cut_sync(
 // ============================================================================
 
 pub struct TrCommand {
-    pub stats: Arc<ExecStats>,
+    pub ctx: ExecCtx,
 }
 
 impl ShellCommand for TrCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
-        self.stats.used_builtin.store(true, Ordering::Relaxed);
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = self.ctx.clone();
         async move {
             let args = arg_strings(&context.args);
             let stdin = context.stdin;
             let mut stdout = context.stdout;
             let mut stderr = context.stderr;
-            let code = tokio::task::spawn_blocking(move || run_tr_sync(&args, stdin, &mut stdout, &mut stderr))
+            let code = tokio::task::spawn_blocking(move || run_tr_sync(&args, &ctx, stdin, &mut stdout, &mut stderr))
                 .await
                 .unwrap_or(1);
             ExecuteResult::from_exit_code(code)
@@ -621,6 +628,7 @@ pub(crate) const TR_SPECS: &[FlagSpec] = &[
 
 pub(crate) fn run_tr_sync(
     args: &[String],
+    ctx: &ExecCtx,
     stdin: ShellPipeReader,
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
@@ -669,11 +677,13 @@ pub(crate) fn run_tr_sync(
         None => Vec::new(),
     };
 
-    let mut raw = Vec::new();
-    if let Err(e) = stdin.pipe_to(&mut raw) {
-        let _ = stderr.write_line(&format!("tr: {e}"));
-        return 1;
-    }
+    let raw = match read_stdin(&stdin, ctx, 0) {
+        Ok(raw) => raw,
+        Err(e) => {
+            let _ = stderr.write_line(&format!("tr: {e}"));
+            return 1;
+        }
+    };
 
     let mut set1_mask = [false; 256];
     for &b in &set1_raw {
@@ -793,11 +803,13 @@ pub(crate) fn run_tee_sync(
     }
     let append = parsed.has("append");
     let files = parsed.into_positionals();
-    let mut data = Vec::new();
-    if let Err(e) = stdin.pipe_to(&mut data) {
-        let _ = stderr.write_line(&format!("tee: {e}"));
-        return 1;
-    }
+    let data = match read_stdin(&stdin, ctx, 0) {
+        Ok(data) => data,
+        Err(e) => {
+            let _ = stderr.write_line(&format!("tee: {e}"));
+            return 1;
+        }
+    };
     let _ = stdout.write_all(&data);
     let mut code = 0;
     for f in files {
@@ -1034,11 +1046,17 @@ pub(crate) fn run_xargs_sync(
     };
     let pos = parsed.into_positionals();
 
-    let mut data = Vec::new();
-    if let Err(e) = stdin.pipe_to(&mut data) {
-        let _ = stderr.write_line(&format!("xargs: {e}"));
-        return 1;
-    }
+    let data = match read_stdin(&stdin, ctx, 0) {
+        Ok(data) => data,
+        Err(e) => {
+            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                return 124;
+            }
+            let _ = stderr.write_line(&format!("xargs: {e}"));
+            return 1;
+        }
+    };
+    // A list that the time limit cut off must not start anything.
     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
         return 124;
     }
@@ -1166,6 +1184,159 @@ pub(crate) fn run_xargs_sync(
 // `nl`, `stat`, `du`, `basename`, `dirname`, `realpath`, `touch`, `printf`, `which`, `env`, `fold`
 // ============================================================================
 
+pub struct SeqCommand {
+    pub(crate) ctx: ExecCtx,
+}
+
+impl ShellCommand for SeqCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        async move {
+            let args = arg_strings(&context.args);
+            let (mut stdout, mut stderr) = (context.stdout, context.stderr);
+            let code = tokio::task::spawn_blocking(move || {
+                let (code, out, err) = run_seq_sync(&args);
+                let _ = stdout.write_all(out.as_bytes());
+                let _ = stderr.write_all(err.as_bytes());
+                code
+            });
+            ExecuteResult::from_exit_code(code.await.unwrap_or(1))
+        }
+        .boxed_local()
+    }
+}
+
+/// A parsed `seq` call. The numbers are integers scaled by `10^scale`, so steps are exact.
+pub(crate) struct SeqPlan {
+    first: i128,
+    step: i128,
+    count: u64,
+    scale: u32,
+    decimals: usize,
+    separator: String,
+    equal_width: bool,
+}
+
+/// More numbers than any script reads; the limit keeps a typo from filling the memory.
+const MAX_SEQ_COUNT: u64 = 10_000_000;
+
+pub(crate) fn parse_seq_args(args: &[String]) -> Result<SeqPlan, String> {
+    let mut separator = "\n".to_string();
+    let mut equal_width = false;
+    let mut i = 0usize;
+    while let Some(arg) = args.get(i) {
+        let is_number =
+            arg[1.min(arg.len())..].starts_with(|c: char| c.is_ascii_digit() || c == '.');
+        if !arg.starts_with('-') || is_number {
+            break;
+        }
+        i += 1;
+        if arg == "--" {
+            break;
+        }
+        if let Some(value) = arg.strip_prefix("--separator=") {
+            separator = value.to_string();
+        } else if arg == "-s" || arg == "--separator" {
+            let value = args
+                .get(i)
+                .ok_or("seq: option requires an argument -- 's'")?;
+            separator = value.clone();
+            i += 1;
+        } else if arg == "-w" || arg == "--equal-width" {
+            equal_width = true;
+        } else if let Some(value) = arg.strip_prefix("-s") {
+            separator = value.to_string();
+        } else {
+            return Err(format!("seq: unsupported flag '{arg}'"));
+        }
+    }
+    let operands = &args[i..];
+    let (first, step, last) = match operands {
+        [last] => ("1", "1", last.as_str()),
+        [first, last] => (first.as_str(), "1", last.as_str()),
+        [first, step, last] => (first.as_str(), step.as_str(), last.as_str()),
+        [] => return Err("seq: missing operand".to_string()),
+        [_, _, _, extra, ..] => return Err(format!("seq: extra operand '{extra}'")),
+    };
+    let decimals_of = |s: &str| s.split_once('.').map_or(0, |(_, frac)| frac.len());
+    let scale = [first, step, last]
+        .into_iter()
+        .map(decimals_of)
+        .max()
+        .unwrap_or(0);
+    let parse = |s: &str| -> Result<i128, String> {
+        let invalid = || format!("seq: invalid floating point argument: '{s}'");
+        let unsigned = s.strip_prefix(['-', '+']).unwrap_or(s);
+        let (whole, frac) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+        let digits = format!("{whole}{frac:0<scale$}");
+        if whole.len() + frac.len() == 0
+            || digits.len() > 30
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(invalid());
+        }
+        let value: i128 = digits.parse().map_err(|_| invalid())?;
+        Ok(if s.starts_with('-') { -value } else { value })
+    };
+    let decimals = decimals_of(first).max(decimals_of(step));
+    let (first, step, last) = (parse(first)?, parse(step)?, parse(last)?);
+    if step == 0 {
+        return Err("seq: invalid Zero increment value: '0'".to_string());
+    }
+    let span = if step > 0 { last - first } else { first - last };
+    let count = if span < 0 { 0 } else { span / step.abs() + 1 };
+    if count > MAX_SEQ_COUNT as i128 {
+        return Err(format!(
+            "seq: more than {MAX_SEQ_COUNT} numbers are not supported by fastsh"
+        ));
+    }
+    Ok(SeqPlan {
+        first,
+        step,
+        count: count as u64,
+        scale: scale as u32,
+        decimals,
+        separator,
+        equal_width,
+    })
+}
+
+pub(crate) fn run_seq_sync(args: &[String]) -> (i32, String, String) {
+    let plan = match parse_seq_args(args) {
+        Ok(plan) => plan,
+        Err(e) => return (1, String::new(), format!("{e}\n")),
+    };
+    let unit = 10i128.pow(plan.scale);
+    let show = |v: i128| {
+        let sign = if v < 0 { "-" } else { "" };
+        let (whole, frac) = (v.abs() / unit, v.abs() % unit);
+        if plan.decimals == 0 {
+            return format!("{sign}{whole}");
+        }
+        let frac = format!("{frac:0width$}", width = plan.scale as usize);
+        format!("{sign}{whole}.{}", &frac[..plan.decimals])
+    };
+    if plan.count == 0 {
+        return (0, String::new(), String::new());
+    }
+    let end = plan.first + plan.step * (plan.count as i128 - 1);
+    let width = show(plan.first).len().max(show(end).len());
+    let mut out = String::new();
+    for n in 0..plan.count {
+        if n > 0 {
+            out.push_str(&plan.separator);
+        }
+        let text = show(plan.first + plan.step * n as i128);
+        match text.strip_prefix('-') {
+            _ if !plan.equal_width => out.push_str(&text),
+            Some(digits) => out.push_str(&format!("-{digits:0>w$}", w = width - 1)),
+            None => out.push_str(&format!("{text:0>width$}")),
+        }
+    }
+    out.push('\n');
+    (0, out, String::new())
+}
+
 pub struct NlCommand {
     pub(crate) ctx: ExecCtx,
 }
@@ -1283,20 +1454,186 @@ impl ShellCommand for StatCommand {
 }
 
 pub(crate) const STAT_SPECS: &[FlagSpec] = &[
+    FlagSpec::str("printf", None, Some("printf")),
     FlagSpec::flag("lines", Some('l'), Some("lines")),
     FlagSpec::str("format", Some('c'), Some("format")),
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-fn system_time_epoch_secs(res: std::io::Result<SystemTime>) -> u64 {
-    res.ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+pub(crate) fn stat_unsupported_format(parsed: &crate::args::ParsedArgs) -> Option<String> {
+    let printf = parsed.last_str("printf");
+    let fmt = printf.or_else(|| parsed.last_str("format"))?;
+    let mut chars = fmt.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && printf.is_some() {
+            chars.next();
+        } else if ch == '%' {
+            match chars.next() {
+                Some(c) if "%snNFxXyYzZwWbBaAuUgGhiodDtT".contains(c) => {}
+                Some(c) => return Some(format!("stat: unsupported format directive %{c}")),
+                None => return Some("stat: incomplete format directive %".into()),
+            }
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct StatDetails {
+    inode: u64,
+    device: u32,
+    links: u32,
+    blocks: u64,
+    change_ns: i128,
+}
+
+#[cfg(windows)]
+fn stat_details(path: &Path) -> std::io::Result<StatDetails> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, FileStandardInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO,
+    };
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let handle = file.as_raw_handle();
+    let mut id = BY_HANDLE_FILE_INFORMATION::default();
+    let mut basic = FILE_BASIC_INFO::default();
+    let mut standard = FILE_STANDARD_INFO::default();
+    // SAFETY: file owns the live handle and each output buffer matches its information class.
+    let ok = unsafe {
+        GetFileInformationByHandle(handle, &mut id) != 0
+            && GetFileInformationByHandleEx(
+                handle,
+                FileBasicInfo,
+                (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            ) != 0
+            && GetFileInformationByHandleEx(
+                handle,
+                FileStandardInfo,
+                (&mut standard as *mut FILE_STANDARD_INFO).cast(),
+                std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+            ) != 0
+    };
+    if !ok {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(StatDetails {
+        inode: (u64::from(id.nFileIndexHigh) << 32) | u64::from(id.nFileIndexLow),
+        device: id.dwVolumeSerialNumber,
+        links: id.nNumberOfLinks,
+        // Git for Windows stat reports allocated space in 1 KiB units, including resident data.
+        blocks: (standard.AllocationSize.max(0) as u64).div_ceil(1024),
+        change_ns: (i128::from(basic.ChangeTime) - 116_444_736_000_000_000) * 100,
+    })
+}
+
+#[cfg(not(windows))]
+fn stat_details(path: &Path) -> std::io::Result<StatDetails> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(path)?;
+    Ok(StatDetails {
+        inode: m.ino(),
+        device: m.dev() as u32,
+        links: m.nlink() as u32,
+        blocks: m.blocks().div_ceil(2),
+        change_ns: i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec()),
+    })
+}
+
+// Git Bash's default noacl mounts report the current token, including for
+// files owned by another Windows account. Local SIDs use the MSYS 0x30000 base.
+#[cfg(windows)]
+fn stat_account() -> Option<(u32, u32, String)> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, LookupAccountSidW,
+        TokenPrimaryGroup, TokenUser, TOKEN_PRIMARY_GROUP, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = std::ptr::null_mut();
+    // SAFETY: the token is owned for both queries. The aligned buffer holds
+    // the returned structure and SID together until we finish reading them.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let _token = OwnedHandle::from_raw_handle(token);
+        let mut ids = [0; 2];
+        let mut user = String::from("UNKNOWN");
+        for (index, class) in [TokenUser, TokenPrimaryGroup].into_iter().enumerate() {
+            let mut buf = [0usize; 64];
+            let mut len = 0;
+            if GetTokenInformation(
+                token,
+                class,
+                buf.as_mut_ptr().cast(),
+                std::mem::size_of_val(&buf) as u32,
+                &mut len,
+            ) == 0
+            {
+                return None;
+            }
+            let sid = if class == TokenUser {
+                (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid
+            } else {
+                (*buf.as_ptr().cast::<TOKEN_PRIMARY_GROUP>()).PrimaryGroup
+            };
+            let last = (*GetSidSubAuthorityCount(sid)).checked_sub(1)?;
+            ids[index] = (*GetSidSubAuthority(sid, u32::from(last))).checked_add(0x30000)?;
+            if class == TokenUser {
+                let mut name = [0u16; 256];
+                let mut domain = [0u16; 256];
+                let mut name_len = name.len() as u32;
+                let mut domain_len = domain.len() as u32;
+                let mut kind = 0;
+                if LookupAccountSidW(
+                    std::ptr::null(),
+                    sid,
+                    name.as_mut_ptr(),
+                    &mut name_len,
+                    domain.as_mut_ptr(),
+                    &mut domain_len,
+                    &mut kind,
+                ) != 0
+                {
+                    user = String::from_utf16_lossy(&name[..name_len as usize]);
+                }
+            }
+        }
+        Some((ids[0], ids[1], user))
+    }
+}
+
+#[cfg(not(windows))]
+fn stat_account() -> Option<(u32, u32, String)> {
+    None
+}
+
+fn stat_timestamp(ns: i128, human: bool) -> String {
+    let secs = ns.div_euclid(1_000_000_000) as i64;
+    if !human {
+        return secs.to_string();
+    }
+    let frac = ns.rem_euclid(1_000_000_000);
+    let (y, m, d, h, min, s, offset, _) = local_ymdhms_from_secs(secs);
+    let sign = if offset < 0 { '-' } else { '+' };
+    let minutes = offset.unsigned_abs() / 60;
+    format!(
+        "{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02}.{frac:09} {sign}{:02}{:02}",
+        minutes / 60,
+        minutes % 60
+    )
 }
 
 fn format_stat_line(
     fmt: &str,
+    printf: bool,
+    details: &StatDetails,
     display_name: &str,
     meta: Option<&fs::Metadata>,
     is_symlink: bool,
@@ -1307,9 +1644,14 @@ fn format_stat_line(
         Some(m) => (m.len(), m.is_dir(), m.is_file(), m.permissions().readonly()),
         None => (0, false, false, false),
     };
-    let epoch = |f: fn(&fs::Metadata) -> std::io::Result<SystemTime>| {
-        meta.map_or(0, |m| system_time_epoch_secs(f(m)))
+    let timestamp = |f: fn(&fs::Metadata) -> std::io::Result<SystemTime>| {
+        meta.and_then(|m| f(m).ok())
+            .map_or(0, |time| match time.duration_since(UNIX_EPOCH) {
+                Ok(d) => d.as_nanos() as i128,
+                Err(e) => -(e.duration().as_nanos() as i128),
+            })
     };
+    static ACCOUNT: std::sync::OnceLock<Option<(u32, u32, String)>> = std::sync::OnceLock::new();
     let mut out = String::new();
     let mut chars = fmt.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -1337,11 +1679,36 @@ fn format_stat_line(
                     };
                     out.push_str(desc);
                 }
-                Some('Y') => out.push_str(&epoch(fs::Metadata::modified).to_string()),
-                Some('X') => out.push_str(&epoch(fs::Metadata::accessed).to_string()),
-                Some('Z') | Some('W') => out.push_str(&epoch(fs::Metadata::created).to_string()),
-                Some('b') => out.push_str(&len.div_ceil(512).to_string()),
-                Some('B') => out.push_str("512"),
+                Some(c @ ('x' | 'X' | 'y' | 'Y' | 'w' | 'W' | 'z' | 'Z')) => {
+                    let ns = match c {
+                        'x' | 'X' => timestamp(fs::Metadata::accessed),
+                        'y' | 'Y' => timestamp(fs::Metadata::modified),
+                        'w' | 'W' => timestamp(fs::Metadata::created),
+                        _ => details.change_ns,
+                    };
+                    out.push_str(&stat_timestamp(ns, c.is_ascii_lowercase()));
+                }
+                Some('b') => out.push_str(&details.blocks.to_string()),
+                Some('B') => out.push_str("1024"),
+                Some('d') => out.push_str(&details.device.to_string()),
+                Some('D') => out.push_str(&format!("{:x}", details.device)),
+                Some('i') => out.push_str(&details.inode.to_string()),
+                Some('h') => out.push_str(&details.links.to_string()),
+                Some('o') => out.push_str("65536"),
+                Some('t') => out.push(if meta.is_none() { '1' } else { '0' }),
+                Some('T') => out.push(if meta.is_none() { '3' } else { '0' }),
+                Some(c @ ('u' | 'g' | 'U' | 'G')) => {
+                    if let Some((uid, gid, user)) = ACCOUNT.get_or_init(stat_account) {
+                        match c {
+                            'u' => out.push_str(&uid.to_string()),
+                            'g' => out.push_str(&gid.to_string()),
+                            'U' => out.push_str(user),
+                            _ => out.push_str("UNKNOWN"),
+                        }
+                    } else {
+                        out.push_str("UNKNOWN");
+                    }
+                }
                 Some('a') => {
                     let mode = if meta.is_none() {
                         "666"
@@ -1372,29 +1739,17 @@ fn format_stat_line(
                     };
                     out.push_str(perm);
                 }
-                Some(other) => {
-                    out.push('%');
-                    out.push(other);
-                }
-                None => out.push('%'),
+                _ => unreachable!("stat format checked before reading files"),
             }
-        } else if ch == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'),
-                Some('\\') => out.push('\\'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
+        } else if printf && ch == '\\' {
+            push_printf_escape(&mut out, &mut chars, false);
         } else {
             out.push(ch);
         }
     }
-    out.push('\n');
+    if !printf {
+        out.push('\n');
+    }
     out
 }
 
@@ -1416,7 +1771,19 @@ pub(crate) fn run_stat_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32,
         );
     }
     let show_lines = parsed.has("lines");
-    let custom_fmt = parsed.last_str("format").map(str::to_string);
+    if let Some(msg) = stat_unsupported_format(&parsed) {
+        return (1, String::new(), format!("{msg}\n"));
+    }
+    let printf = parsed.has("printf");
+    let custom_fmt = parsed
+        .last_str("printf")
+        .or_else(|| parsed.last_str("format"))
+        .map(str::to_string);
+    let need_details = custom_fmt.as_ref().is_some_and(|fmt| {
+        ["%i", "%d", "%D", "%h", "%b", "%z", "%Z"]
+            .iter()
+            .any(|spec| fmt.contains(spec))
+    });
     let paths = parsed.into_positionals();
     if paths.is_empty() {
         return (1, String::new(), "stat: missing operand\n".to_string());
@@ -1428,7 +1795,14 @@ pub(crate) fn run_stat_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32,
         if crate::shell::fence::is_null_device(&p) {
             // Never `symlink_metadata("NUL")` (`os error 1`) or fence-join it.
             match custom_fmt {
-                Some(ref fmt) => out.push_str(&format_stat_line(fmt, &p, None, false)),
+                Some(ref fmt) => {
+                    let null = StatDetails {
+                        inode: (1 << 16) | 3,
+                        links: 1,
+                        ..Default::default()
+                    };
+                    out.push_str(&format_stat_line(fmt, printf, &null, &p, None, false));
+                }
                 None if show_lines => out.push_str(&format!("{p}\tchar\t0\t0 lines\n")),
                 None => out.push_str(&format!("{p}\tchar\t0 bytes\n")),
             }
@@ -1448,7 +1822,26 @@ pub(crate) fn run_stat_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32,
         match fs::metadata(&full) {
             Ok(meta) => {
                 if let Some(ref fmt) = custom_fmt {
-                    out.push_str(&format_stat_line(fmt, &p, Some(&meta), is_symlink));
+                    let details = if need_details {
+                        match stat_details(&full) {
+                            Ok(info) => info,
+                            Err(e) => {
+                                err.push_str(&format!("stat: {p}: {e}\n"));
+                                code = 1;
+                                continue;
+                            }
+                        }
+                    } else {
+                        StatDetails::default()
+                    };
+                    out.push_str(&format_stat_line(
+                        fmt,
+                        printf,
+                        &details,
+                        &p,
+                        Some(&meta),
+                        is_symlink,
+                    ));
                 } else {
                     let kind = if meta.is_dir() {
                         "dir"
@@ -1539,6 +1932,24 @@ fn normalize_drive_upper_path(p: &Path) -> PathBuf {
     }
 }
 
+/// Sizes as `du -h` and `sort -h` write them: `4.2K`, `35M`, `8.5G`, rounded up.
+fn gnu_human_size(bytes: u64) -> String {
+    let mut size = bytes as f64;
+    let mut unit = "";
+    for next in ["K", "M", "G", "T"] {
+        if size.ceil() < 1024.0 {
+            break;
+        }
+        size /= 1024.0;
+        unit = next;
+    }
+    let tenths = (size * 10.0).ceil() / 10.0;
+    match unit.is_empty() || tenths >= 10.0 {
+        true => format!("{}{unit}", size.ceil()),
+        false => format!("{tenths:.1}{unit}"),
+    }
+}
+
 pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
     let parsed = match PosixArgParser::parse("du", DU_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -1592,7 +2003,7 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         if !meta.is_dir() {
             let sz = meta.len();
             let disp = if human {
-                crate::web::format_bytes(sz as usize)
+                gnu_human_size(sz)
             } else {
                 format!("{}", sz.div_ceil(1024))
             };
@@ -1662,7 +2073,7 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         }
         for (dir, sz) in rows {
             let disp = if human {
-                crate::web::format_bytes(sz as usize)
+                gnu_human_size(sz)
             } else {
                 format!("{}", sz.div_ceil(1024))
             };
@@ -1694,7 +2105,7 @@ pub enum PathUtilKind {
     Realpath,
 }
 
-fn exec_blocking_triple<F>(
+pub(crate) fn exec_blocking_triple<F>(
     context: ShellCommandContext,
     f: F,
 ) -> LocalBoxFuture<'static, ExecuteResult>
@@ -1793,6 +2204,9 @@ pub(crate) fn run_path_util_sync(
                     .unwrap_or_else(|| ".".to_string())
             };
             (0, format!("{d}\n"), String::new())
+        }
+        PathUtilKind::Realpath if raw.is_empty() => {
+            (1, String::new(), "realpath: '': No such file or directory\n".to_string())
         }
         PathUtilKind::Realpath => match ctx.resolve_path(cwd, raw, PathAccess::Read) {
             Ok(resolved) => {
@@ -1944,12 +2358,12 @@ impl ShellCommand for PrintfCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.stats.used_builtin.store(true, Ordering::Relaxed);
         let args = arg_strings(&context.args);
-        let (code, out, err) = run_printf_sync(&args);
+        let printed = run_printf_sync(&args);
         let stdout = context.stdout;
         let stderr = context.stderr;
         async move {
-            write_pipes_async(stdout, stderr, out.into_bytes(), err.into_bytes()).await;
-            ExecuteResult::from_exit_code(code)
+            write_pipes_async(stdout, stderr, printed.out, printed.err.into_bytes()).await;
+            ExecuteResult::from_exit_code(printed.code)
         }
         .boxed_local()
     }
@@ -1957,32 +2371,21 @@ impl ShellCommand for PrintfCommand {
 
 const PRINTF_SPECS: &[FlagSpec] = &[FlagSpec::flag("help", Some('h'), Some("help"))];
 
-pub(crate) fn run_printf_sync(args: &[String]) -> (i32, String, String) {
-    if args.is_empty() {
-        return (0, String::new(), String::new());
-    }
-    if args[0] == "--help" || (args.len() == 1 && args[0] == "-h") {
-        return (
-            0,
-            PosixArgParser::format_usage(
+pub(crate) fn run_printf_sync(args: &[String]) -> crate::printf::Printed {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        return crate::printf::Printed {
+            code: 0,
+            out: PosixArgParser::format_usage(
                 "printf",
                 "FORMAT [ARGUMENT...]",
                 "Format and print data.",
                 PRINTF_SPECS,
-            ),
-            String::new(),
-        );
+            )
+            .into_bytes(),
+            err: String::new(),
+        };
     }
-    let slice = if args[0] == "--" { &args[1..] } else { args };
-    if slice.is_empty() {
-        return (0, String::new(), String::new());
-    }
-    let formatted = format_printf(&slice[0], &slice[1..]);
-    (0, formatted, String::new())
-}
-
-pub fn format_printf(fmt: &str, args: &[String]) -> String {
-    format_printf_inner(fmt, args, true, true)
+    crate::printf::run_command(args)
 }
 
 fn parse_printf_i64(val: &str) -> i64 {
@@ -2206,7 +2609,7 @@ fn unescape_printf_b_arg(arg: &str) -> (String, bool) {
 }
 
 fn format_printf_arg_padded(rendered: String, left_align: bool, zero_pad: bool, width: usize) -> String {
-    let width = width.min(MAX_FMT_WIDTH);
+    let width = width.min(MAX_AWK_WIDTH);
     let char_len = rendered.chars().count();
     if width <= char_len {
         return rendered;
@@ -2227,203 +2630,215 @@ fn format_printf_arg_padded(rendered: String, left_align: bool, zero_pad: bool, 
     }
 }
 
-fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool, repeat_fmt: bool) -> String {
+/// `awk`'s `printf`: the escapes are decoded already and the format is used once.
+fn format_awk_printf(fmt: &str, args: &[String]) -> String {
     let mut out = String::new();
     let mut arg_idx = 0usize;
-    loop {
-        let start_arg_idx = arg_idx;
-        let mut chars = fmt.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if unescape_fmt && ch == '\\' {
-                let _ = push_printf_escape(&mut out, &mut chars, false);
-            } else if ch == '%' {
-                if chars.peek() == Some(&'%') {
-                    chars.next();
-                    out.push('%');
-                    continue;
+    let mut chars = fmt.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '%' {
+            if chars.peek() == Some(&'%') {
+                chars.next();
+                out.push('%');
+                continue;
+            }
+            let mut left_align = false;
+            let mut zero_pad = false;
+            let mut plus_sign = false;
+            let mut space_sign = false;
+            let mut alt_form = false;
+            while let Some(&f) = chars.peek() {
+                match f {
+                    '-' => left_align = true,
+                    '0' => zero_pad = true,
+                    '+' => plus_sign = true,
+                    ' ' => space_sign = true,
+                    '#' => alt_form = true,
+                    _ => break,
                 }
-                let mut left_align = false;
-                let mut zero_pad = false;
-                let mut plus_sign = false;
-                let mut space_sign = false;
-                let mut alt_form = false;
-                while let Some(&f) = chars.peek() {
-                    match f {
-                        '-' => left_align = true,
-                        '0' => zero_pad = true,
-                        '+' => plus_sign = true,
-                        ' ' => space_sign = true,
-                        '#' => alt_form = true,
-                        _ => break,
-                    }
-                    chars.next();
-                }
-                if left_align {
+                chars.next();
+            }
+            if left_align {
+                zero_pad = false;
+            }
+            let width: usize = if chars.peek() == Some(&'*') {
+                chars.next();
+                let w_arg = args.get(arg_idx).map(String::as_str).unwrap_or("0");
+                arg_idx += 1;
+                let w_val = parse_printf_i64(w_arg);
+                if w_val < 0 {
+                    left_align = true;
                     zero_pad = false;
-                }
-                let width: usize = if chars.peek() == Some(&'*') {
-                    chars.next();
-                    let w_arg = args.get(arg_idx).map(String::as_str).unwrap_or("0");
-                    arg_idx += 1;
-                    let w_val = parse_printf_i64(w_arg);
-                    if w_val < 0 {
-                        left_align = true;
-                        zero_pad = false;
-                        w_val.unsigned_abs().min(MAX_FMT_WIDTH as u64) as usize
-                    } else {
-                        (w_val as u64).min(MAX_FMT_WIDTH as u64) as usize
-                    }
+                    w_val.unsigned_abs().min(MAX_AWK_WIDTH as u64) as usize
                 } else {
-                    let mut width_str = String::new();
-                    while let Some(&c) = chars.peek() {
-                        if c.is_ascii_digit() {
-                            width_str.push(c);
-                            chars.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    if width_str.is_empty() {
-                        0
-                    } else {
-                        width_str.parse::<usize>().unwrap_or(MAX_FMT_WIDTH).min(MAX_FMT_WIDTH)
-                    }
-                };
-                let mut prec: Option<usize> = None;
-                if chars.peek() == Some(&'.') {
-                    chars.next();
-                    if chars.peek() == Some(&'*') {
-                        chars.next();
-                        let p_arg = args.get(arg_idx).map(String::as_str).unwrap_or("0");
-                        arg_idx += 1;
-                        let p_val = parse_printf_i64(p_arg);
-                        if p_val >= 0 {
-                            prec = Some((p_val as u64).min(MAX_FMT_WIDTH as u64) as usize);
-                        }
-                    } else {
-                        let mut prec_str = String::new();
-                        while let Some(&c) = chars.peek() {
-                            if c.is_ascii_digit() {
-                                prec_str.push(c);
-                                chars.next();
-                            } else {
-                                break;
-                            }
-                        }
-                        let parsed_prec = if prec_str.is_empty() {
-                            0
-                        } else {
-                            prec_str.parse::<usize>().unwrap_or(MAX_FMT_WIDTH).min(MAX_FMT_WIDTH)
-                        };
-                        prec = Some(parsed_prec);
-                    }
+                    (w_val as u64).min(MAX_AWK_WIDTH as u64) as usize
                 }
-                // Optional length modifiers like l/ll/h
+            } else {
+                let mut width_str = String::new();
                 while let Some(&c) = chars.peek() {
-                    if matches!(c, 'l' | 'h' | 'z') {
+                    if c.is_ascii_digit() {
+                        width_str.push(c);
                         chars.next();
                     } else {
                         break;
                     }
                 }
-                let kind = chars.next().unwrap_or('s');
-                let val = args.get(arg_idx).map(String::as_str).unwrap_or("");
-                arg_idx += 1;
-                let int_zero_pad = zero_pad && prec.is_none();
-                match kind {
-                    'd' | 'i' => {
-                        let n = parse_printf_i64(val);
-                        let digits = apply_int_precision(n.unsigned_abs().to_string(), prec);
-                        let s = if n < 0 {
-                            format!("-{digits}")
-                        } else if plus_sign {
-                            format!("+{digits}")
-                        } else if space_sign {
-                            format!(" {digits}")
+                if width_str.is_empty() {
+                    0
+                } else {
+                    width_str.parse::<usize>().unwrap_or(MAX_AWK_WIDTH).min(MAX_AWK_WIDTH)
+                }
+            };
+            let mut prec: Option<usize> = None;
+            if chars.peek() == Some(&'.') {
+                chars.next();
+                if chars.peek() == Some(&'*') {
+                    chars.next();
+                    let p_arg = args.get(arg_idx).map(String::as_str).unwrap_or("0");
+                    arg_idx += 1;
+                    let p_val = parse_printf_i64(p_arg);
+                    if p_val >= 0 {
+                        prec = Some((p_val as u64).min(MAX_FMT_WIDTH as u64) as usize);
+                    }
+                } else {
+                    let mut prec_str = String::new();
+                    while let Some(&c) = chars.peek() {
+                        if c.is_ascii_digit() {
+                            prec_str.push(c);
+                            chars.next();
                         } else {
-                            digits
-                        };
-                        out.push_str(&format_printf_arg_padded(s, left_align, int_zero_pad, width));
-                    }
-                    'u' => {
-                        let n = parse_printf_u64(val);
-                        let digits = apply_int_precision(n.to_string(), prec);
-                        out.push_str(&format_printf_arg_padded(digits, left_align, int_zero_pad, width));
-                    }
-                    'x' => {
-                        let n = parse_printf_u64(val);
-                        let digits = apply_int_precision(format!("{n:x}"), prec);
-                        let raw = if alt_form && n != 0 {
-                            format!("0x{digits}")
-                        } else {
-                            digits
-                        };
-                        out.push_str(&format_printf_arg_padded(raw, left_align, int_zero_pad, width));
-                    }
-                    'X' => {
-                        let n = parse_printf_u64(val);
-                        let digits = apply_int_precision(format!("{n:X}"), prec);
-                        let raw = if alt_form && n != 0 {
-                            format!("0X{digits}")
-                        } else {
-                            digits
-                        };
-                        out.push_str(&format_printf_arg_padded(raw, left_align, int_zero_pad, width));
-                    }
-                    'o' => {
-                        let n = parse_printf_u64(val);
-                        let digits = apply_int_precision(format!("{n:o}"), prec);
-                        let raw = if alt_form && n != 0 && !digits.starts_with('0') {
-                            format!("0{digits}")
-                        } else {
-                            digits
-                        };
-                        out.push_str(&format_printf_arg_padded(raw, left_align, int_zero_pad, width));
-                    }
-                    'f' | 'F' => {
-                        let n = val.trim().parse::<f64>().unwrap_or(0.0);
-                        let p = prec.unwrap_or(6);
-                        let raw = format!("{n:.p$}");
-                        let s = if !raw.starts_with('-') && plus_sign {
-                            format!("+{raw}")
-                        } else if !raw.starts_with('-') && space_sign {
-                            format!(" {raw}")
-                        } else {
-                            raw
-                        };
-                        out.push_str(&format_printf_arg_padded(s, left_align, zero_pad, width));
-                    }
-                    'c' => {
-                        let c_str = val.chars().next().map(|c| c.to_string()).unwrap_or_default();
-                        out.push_str(&format_printf_arg_padded(c_str, left_align, false, width));
-                    }
-                    'b' => {
-                        let (decoded, stop) = unescape_printf_b_arg(val);
-                        let s = if let Some(p) = prec {
-                            decoded.chars().take(p).collect::<String>()
-                        } else {
-                            decoded
-                        };
-                        out.push_str(&format_printf_arg_padded(s, left_align, false, width));
-                        if stop {
-                            return out;
+                            break;
                         }
                     }
-                    _ => {
-                        let s = if let Some(p) = prec {
-                            val.chars().take(p).collect::<String>()
-                        } else {
-                            val.to_string()
-                        };
-                        out.push_str(&format_printf_arg_padded(s, left_align, false, width));
+                    let parsed_prec = if prec_str.is_empty() {
+                        0
+                    } else {
+                        prec_str.parse::<usize>().unwrap_or(MAX_FMT_WIDTH).min(MAX_FMT_WIDTH)
+                    };
+                    prec = Some(parsed_prec);
+                }
+            }
+            // Optional length modifiers like l/ll/h
+            while let Some(&c) = chars.peek() {
+                if matches!(c, 'l' | 'h' | 'z') {
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            let kind = chars.next().unwrap_or('s');
+            let val = args.get(arg_idx).map(String::as_str).unwrap_or("");
+            arg_idx += 1;
+            let int_zero_pad = zero_pad && prec.is_none();
+            match kind {
+                'd' | 'i' => {
+                    let n = parse_printf_i64(val);
+                    let digits = apply_int_precision(n.unsigned_abs().to_string(), prec);
+                    let s = if n < 0 {
+                        format!("-{digits}")
+                    } else if plus_sign {
+                        format!("+{digits}")
+                    } else if space_sign {
+                        format!(" {digits}")
+                    } else {
+                        digits
+                    };
+                    out.push_str(&format_printf_arg_padded(s, left_align, int_zero_pad, width));
+                }
+                'u' => {
+                    let n = parse_printf_u64(val);
+                    let digits = apply_int_precision(n.to_string(), prec);
+                    out.push_str(&format_printf_arg_padded(digits, left_align, int_zero_pad, width));
+                }
+                'x' => {
+                    let n = parse_printf_u64(val);
+                    let digits = apply_int_precision(format!("{n:x}"), prec);
+                    let raw = if alt_form && n != 0 {
+                        format!("0x{digits}")
+                    } else {
+                        digits
+                    };
+                    out.push_str(&format_printf_arg_padded(raw, left_align, int_zero_pad, width));
+                }
+                'X' => {
+                    let n = parse_printf_u64(val);
+                    let digits = apply_int_precision(format!("{n:X}"), prec);
+                    let raw = if alt_form && n != 0 {
+                        format!("0X{digits}")
+                    } else {
+                        digits
+                    };
+                    out.push_str(&format_printf_arg_padded(raw, left_align, int_zero_pad, width));
+                }
+                'o' => {
+                    let n = parse_printf_u64(val);
+                    let digits = apply_int_precision(format!("{n:o}"), prec);
+                    let raw = if alt_form && n != 0 && !digits.starts_with('0') {
+                        format!("0{digits}")
+                    } else {
+                        digits
+                    };
+                    out.push_str(&format_printf_arg_padded(raw, left_align, int_zero_pad, width));
+                }
+                'f' | 'F' => {
+                    let n = val.trim().parse::<f64>().unwrap_or(0.0);
+                    let p = prec.unwrap_or(6);
+                    let raw = format!("{n:.p$}");
+                    let s = if !raw.starts_with('-') && plus_sign {
+                        format!("+{raw}")
+                    } else if !raw.starts_with('-') && space_sign {
+                        format!(" {raw}")
+                    } else {
+                        raw
+                    };
+                    out.push_str(&format_printf_arg_padded(s, left_align, zero_pad, width));
+                }
+                'e' | 'E' => {
+                    let n = val.trim().parse::<f64>().unwrap_or(0.0);
+                    let raw = format!("{n:.*e}", prec.unwrap_or(6));
+                    // C writes the exponent with a sign and at least two digits.
+                    let (mantissa, exp) = raw.split_once('e').unwrap_or((&raw, "0"));
+                    let exp = exp.parse::<i32>().unwrap_or(0);
+                    let mut s = format!("{mantissa}e{exp:+03}");
+                    if kind == 'E' {
+                        s = s.to_uppercase();
+                    }
+                    if plus_sign && !s.starts_with('-') {
+                        s.insert(0, '+');
+                    }
+                    out.push_str(&format_printf_arg_padded(s, left_align, zero_pad, width));
+                }
+                'q' => {
+                    let quoted = quote_for_shell(val);
+                    out.push_str(&format_printf_arg_padded(quoted, left_align, false, width));
+                }
+                'c' => {
+                    let c_str = val.chars().next().map(|c| c.to_string()).unwrap_or_default();
+                    out.push_str(&format_printf_arg_padded(c_str, left_align, false, width));
+                }
+                'b' => {
+                    let (decoded, stop) = unescape_printf_b_arg(val);
+                    let s = if let Some(p) = prec {
+                        decoded.chars().take(p).collect::<String>()
+                    } else {
+                        decoded
+                    };
+                    out.push_str(&format_printf_arg_padded(s, left_align, false, width));
+                    if stop {
+                        return out;
                     }
                 }
-            } else {
-                out.push(ch);
+                _ => {
+                    let s = if let Some(p) = prec {
+                        val.chars().take(p).collect::<String>()
+                    } else {
+                        val.to_string()
+                    };
+                    out.push_str(&format_printf_arg_padded(s, left_align, false, width));
+                }
             }
-        }
-        if !repeat_fmt || arg_idx >= args.len() || arg_idx == start_arg_idx {
-            break;
+        } else {
+            out.push(ch);
         }
     }
     out
@@ -2839,6 +3254,186 @@ fn format_date_pattern(fmt: &str, secs: i64, utc: bool) -> Result<String, String
     Ok(out)
 }
 
+/// Seconds since the epoch of a civil time, in UTC or in the local time zone.
+fn epoch_from_civil(utc: bool, (y, m, d): (i64, i64, i64), day_secs: i64) -> i64 {
+    // Months and days out of range carry over, like in `mktime`.
+    let (y, m) = (y + (m - 1).div_euclid(12), (m - 1).rem_euclid(12) + 1);
+    let naive = (days_from_civil(y, m, 1) + d - 1) * 86_400 + day_secs;
+    if utc {
+        return naive;
+    }
+    let offset = |at: i64| local_ymdhms_from_secs(at).6 as i64;
+    naive - offset(naive - offset(naive))
+}
+
+/// Reads the date of `date -d`: `@N`, `now`, `today`, `yesterday`, `tomorrow`, ISO dates with
+/// an optional time and zone, and steps such as `3 days ago`, `+1 week` or `last month`.
+fn parse_date_text(text: &str, now: i64, mut utc: bool) -> Option<i64> {
+    let text = text.trim();
+    if let Some(secs) = text.strip_prefix('@') {
+        return secs.parse().ok();
+    }
+    let civil = |at: i64, utc: bool| -> ((i64, i64, i64), i64) {
+        let at = if utc {
+            at
+        } else {
+            at + local_ymdhms_from_secs(at).6 as i64
+        };
+        let (y, m, d, h, mi, s) = utc_ymdhms_from_secs(at);
+        let clock = h * 3600 + mi * 60 + s;
+        ((y, m, d), clock)
+    };
+    let (mut day, mut clock) = civil(now, utc);
+    let lower = text.to_ascii_lowercase();
+    let mut words: Vec<&str> = lower.split_whitespace().collect();
+    let mut extra_secs = 0i64;
+    let first = words.first().copied()?;
+    let (date, time) = match first.split_once('t') {
+        Some((date, time)) if date.len() == 10 => (date, Some(time)),
+        _ => (first, None),
+    };
+    if date.len() == 10 && date.as_bytes()[4] == b'-' && date.as_bytes()[7] == b'-' {
+        let mut parts = date.split('-').map(|p| p.parse::<i64>());
+        day = (
+            parts.next()?.ok()?,
+            parts.next()?.ok()?,
+            parts.next()?.ok()?,
+        );
+        if !(1..=12).contains(&day.1) || !(1..=31).contains(&day.2) {
+            return None;
+        }
+        words.remove(0);
+        clock = 0;
+        let spaced = time.is_none() && words.first().is_some_and(|w| w.contains(':'));
+        let time = if spaced { Some(words.remove(0)) } else { time };
+        if let Some(time) = time {
+            let split = time.find(['z', '+', '-']).unwrap_or(time.len());
+            let (hms, mut zone) = time.split_at(split);
+            if zone.is_empty() && matches!(words.first(), Some(&("utc" | "gmt" | "z"))) {
+                words.remove(0);
+                zone = "z";
+            }
+            let hms = hms.split('.').next()?;
+            let parts: Option<Vec<i64>> = hms.split(':').map(|p| p.parse().ok()).collect();
+            clock = match parts?[..] {
+                [h @ 0..=23, m @ 0..=59] => h * 3600 + m * 60,
+                [h @ 0..=23, m @ 0..=59, s @ 0..=60] => h * 3600 + m * 60 + s,
+                _ => return None,
+            };
+            if !zone.is_empty() {
+                utc = true;
+                let digits: String = zone.chars().filter(char::is_ascii_digit).collect();
+                let offset = match digits.len() {
+                    0 => 0,
+                    2 => digits.parse::<i64>().ok()? * 3600,
+                    4 => {
+                        let n = digits.parse::<i64>().ok()?;
+                        (n / 100) * 3600 + (n % 100) * 60
+                    }
+                    _ => return None,
+                };
+                extra_secs = if zone.starts_with('-') {
+                    offset
+                } else {
+                    -offset
+                };
+            } else if words.first().is_some_and(|w| w.starts_with(['+', '-'])) {
+                // GNU reads a sign after a time as a time zone.
+                return None;
+            }
+        }
+    }
+    let mut i = 0usize;
+    while i < words.len() {
+        let word = words[i];
+        i += 1;
+        match word {
+            "now" | "today" => continue,
+            "yesterday" => {
+                day.2 -= 1;
+                continue;
+            }
+            "tomorrow" => {
+                day.2 += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let digits_end = word
+            .char_indices()
+            .skip(1)
+            .find(|(_, c)| !c.is_ascii_digit())
+            .map_or(word.len(), |(at, _)| at);
+        let (mut count, attached) = match word {
+            "last" => (-1, ""),
+            "next" => (1, ""),
+            "+" | "-" => {
+                let n = words.get(i)?.parse::<i64>().ok()?;
+                i += 1;
+                (if word == "-" { -n } else { n }, "")
+            }
+            _ => match word[..digits_end].parse::<i64>() {
+                Ok(n) => (n, &word[digits_end..]),
+                Err(_) => (1, word),
+            },
+        };
+        let unit = if attached.is_empty() {
+            i += 1;
+            *words.get(i - 1)?
+        } else {
+            attached
+        };
+        if words.get(i) == Some(&"ago") {
+            i += 1;
+            count = -count;
+        }
+        match unit.strip_suffix('s').unwrap_or(unit) {
+            "sec" | "second" => extra_secs += count,
+            "min" | "minute" => extra_secs += count * 60,
+            "hour" => extra_secs += count * 3600,
+            "day" => day.2 += count,
+            "week" => day.2 += count * 7,
+            "fortnight" => day.2 += count * 14,
+            "month" => day.1 += count,
+            "year" => day.0 += count,
+            _ => return None,
+        }
+    }
+    Some(epoch_from_civil(utc, day, clock) + extra_secs)
+}
+
+/// `printf %q`: spells `arg` so that a shell reads it back unchanged.
+pub(crate) fn quote_for_shell(arg: &str) -> String {
+    if arg.is_empty() {
+        return "''".to_string();
+    }
+    if arg.chars().any(char::is_control) {
+        let mut out = String::from("$'");
+        for c in arg.chars() {
+            match c {
+                '\n' => out.push_str("\\n"),
+                '\t' => out.push_str("\\t"),
+                '\r' => out.push_str("\\r"),
+                '\x1b' => out.push_str("\\E"),
+                '\'' | '\\' => out.extend(['\\', c]),
+                c if c.is_control() => out.push_str(&format!("\\{:03o}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        return out;
+    }
+    let mut out = String::new();
+    for (i, c) in arg.chars().enumerate() {
+        let special = " !\"$&'()*,;<>?[\\]^`{|}".contains(c) || i == 0 && matches!(c, '#' | '~');
+        if special {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub(crate) fn run_date_sync(args: &[String]) -> (i32, String, String) {
     #[derive(Clone, Copy)]
     enum DateFmt {
@@ -2858,11 +3453,27 @@ pub(crate) fn run_date_sync(args: &[String]) -> (i32, String, String) {
     let mut mode = DateFmt::Default;
     let mut utc = false;
     let mut custom_fmt: Option<String> = None;
-    for a in args {
-        if a == "-h" || a == "--help" {
+    let mut date_text: Option<String> = None;
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        let attached = a
+            .strip_prefix("--date=")
+            .or_else(|| a.strip_prefix("-d").filter(|v| !v.is_empty()));
+        if let Some(v) = attached {
+            date_text = Some(v.to_string());
+        } else if matches!(a.as_str(), "-d" | "--date" | "-ud") {
+            utc |= a == "-ud";
+            match args.next() {
+                Some(v) => date_text = Some(v.clone()),
+                None => {
+                    let msg = format!("date: option '{a}' requires an argument\n");
+                    return (1, String::new(), msg);
+                }
+            }
+        } else if a == "-h" || a == "--help" {
             return (
                 0,
-                "usage: date [-u|--utc] [-I[date|minutes|seconds]|--iso-8601[=SPEC]] [+FORMAT]\n"
+                "usage: date [-u|--utc] [-d DATE] [-I[date|minutes|seconds]|--iso-8601[=SPEC]] [+FORMAT]\n"
                     .to_string(),
                 String::new(),
             );
@@ -2918,6 +3529,13 @@ pub(crate) fn run_date_sync(args: &[String]) -> (i32, String, String) {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
+    let secs = match &date_text {
+        None => secs,
+        Some(text) => match parse_date_text(text, secs, utc) {
+            Some(secs) => secs,
+            None => return (1, String::new(), format!("date: invalid date '{text}'\n")),
+        },
+    };
     // `-u` ISO output keeps the historical `Z` suffix; local time uses `+HH:MM`.
     let iso_zone = if utc { "Z" } else { "%:z" };
     let fmt: Cow<'_, str> = match (&custom_fmt, mode) {
@@ -3252,7 +3870,7 @@ fn wrap_fold_line(line: &str, width: usize, break_spaces: bool, by_bytes: bool, 
     }
 }
 
-const FOLD_SPECS: &[FlagSpec] = &[
+pub(crate) const FOLD_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("spaces", Some('s'), Some("spaces")),
     FlagSpec::flag("bytes", Some('b'), Some("bytes")),
     FlagSpec::usize_range("width", Some('w'), Some("width"), 1, usize::MAX),
@@ -3289,13 +3907,16 @@ pub(crate) fn run_fold_sync(
     let by_bytes = parsed.has("bytes");
     let files = parsed.into_positionals();
 
-    let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "fold", stderr) {
+    let lines = match read_text_records(&files, cwd, ctx, &stdin, "fold", stderr) {
         Ok(l) => l,
         Err(c) => return c,
     };
     let mut out = String::new();
-    for line in lines {
+    for (line, _, terminated) in lines {
         wrap_fold_line(line.trim_end_matches('\r'), width, break_spaces, by_bytes, &mut out);
+        if !terminated {
+            out.pop();
+        }
     }
     pipe_bytes(stdout, stderr, out.as_bytes(), b"");
     0
@@ -3326,7 +3947,7 @@ impl ShellCommand for CompactCommand {
     }
 }
 
-const COMPACT_SPECS: &[FlagSpec] = &[FlagSpec::flag("help", Some('h'), Some("help"))];
+pub(crate) const COMPACT_SPECS: &[FlagSpec] = &[FlagSpec::flag("help", Some('h'), Some("help"))];
 
 pub(crate) fn run_compact_sync(
     args: &[String],
@@ -3858,30 +4479,131 @@ struct AwkFatal {
 struct AwkTextCursor {
     text: String,
     pos: usize,
+    /// The rest of a pipe, read when the text runs out.
+    more: Option<AwkStream>,
+}
+
+/// A pipe whose text is not all there yet.
+struct AwkStream {
+    pipe: ShellPipeReader,
+    ctx: ExecCtx,
+    decoder: StreamDecoder,
+    /// How much of the unread text is known to hold no `rs`.
+    searched: usize,
+    rs: char,
+}
+
+impl AwkStream {
+    fn new(pipe: ShellPipeReader, ctx: ExecCtx) -> Self {
+        Self {
+            pipe,
+            decoder: StreamDecoder::new(ctx.fallback_preference()),
+            ctx,
+            searched: 0,
+            rs: '\n',
+        }
+    }
+
+    /// Waits for more and adds it to `text`. `Ok(false)` once the pipe has ended.
+    fn read_on(&mut self, text: &mut String) -> std::io::Result<bool> {
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            let n = match self.pipe.read(&mut chunk) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                n => n?,
+            };
+            if self.ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other("stopped before the end of the input"));
+            }
+            if text.len() > MAX_STDIN {
+                return Err(std::io::Error::other("a record of more than 4 GiB"));
+            }
+            let invalid = self.decoder.push(&chunk[..n], n == 0, text);
+            self.ctx.record_lossy_replacements(invalid);
+            return Ok(n > 0);
+        }
+    }
 }
 
 impl AwkTextCursor {
     fn new(text: String) -> Self {
-        Self { text, pos: 0 }
+        Self {
+            text,
+            pos: 0,
+            more: None,
+        }
+    }
+
+    fn from_pipe(pipe: ShellPipeReader, ctx: ExecCtx) -> Self {
+        Self {
+            more: Some(AwkStream::new(pipe, ctx)),
+            ..Self::new(String::new())
+        }
     }
 
     fn has_record(&self) -> bool {
         self.pos < self.text.len()
     }
 
-    /// Next `\n`-terminated record without its line ending (trailing `\r` removed too).
-    fn next_record(&mut self) -> Option<&str> {
+    /// Whether the next record is only complete once more of the pipe has been read.
+    fn must_wait(&mut self, rs: char) -> bool {
+        let Some(more) = &mut self.more else {
+            return false;
+        };
+        if more.rs != rs {
+            more.rs = rs;
+            more.searched = 0;
+        }
+        let unread = &self.text[self.pos..];
+        if unread[more.searched..].contains(rs) {
+            // Searched again from the start of the record that follows.
+            more.searched = 0;
+            return false;
+        }
+        more.searched = unread.len();
+        true
+    }
+
+    fn wait(&mut self) -> std::io::Result<()> {
+        if let Some(more) = &mut self.more {
+            // What has been used is not needed any more, however long the pipe goes on.
+            self.text.drain(..self.pos);
+            self.pos = 0;
+            if !more.read_on(&mut self.text)? {
+                self.more = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Next record without its separator. CRLF input reads as LF, as in gawk's text mode.
+    fn next_record(&mut self, rs: char) -> Option<Cow<'_, str>> {
         if !self.has_record() {
             return None;
         }
         let rest = &self.text[self.pos..];
-        let (line, advance) = match memchr::memchr(b'\n', rest.as_bytes()) {
-            Some(nl) => (&rest[..nl], nl + 1),
+        let end = if rs == '\n' {
+            memchr::memchr(b'\n', rest.as_bytes())
+        } else {
+            rest.find(rs)
+        };
+        let (record, advance) = match end {
+            Some(end) => (&rest[..end], end + rs.len_utf8()),
             None => (rest, rest.len()),
         };
         self.pos += advance;
-        Some(line.trim_end_matches('\r'))
+        Some(if rs == '\n' {
+            Cow::Borrowed(record.trim_end_matches('\r'))
+        } else if record.contains('\r') {
+            Cow::Owned(record.replace("\r\n", "\n"))
+        } else {
+            Cow::Borrowed(record)
+        })
     }
+}
+
+fn is_awk_input(name: &str) -> bool {
+    matches!(name, "-" | "/dev/stdin")
 }
 
 /// Result of one `getline` read.
@@ -3950,10 +4672,19 @@ struct AwkIo {
     ctx: Option<ExecCtx>,
     cwd: PathBuf,
     stdin: Option<ShellPipeReader>,
+    /// Where `AwkVm::out` and `AwkVm::err_out` go while the program still runs.
+    stdout: Option<ShellPipeWriter>,
+    stderr: Option<ShellPipeWriter>,
     /// Main-input operands not opened yet (`-` is stdin).
     main_files: VecDeque<String>,
-    /// Main-input operand currently being read; shared by the rule loop and `getline`.
+    /// Main-input file currently being read; shared by the rule loop and `getline`.
     main_cur: Option<AwkTextCursor>,
+    /// Whether the main input is `input` instead.
+    main_is_input: bool,
+    /// The command's own input, once opened. Whoever asks for it gets its next record.
+    input: Option<AwkTextCursor>,
+    /// Whether a `getline` named it since the last `close`.
+    input_named: bool,
     /// Main-input failure seen by a `getline` (which only returns -1); the rule loop or the
     /// end of the run reports it with its original exit code.
     main_err: Option<AwkFatal>,
@@ -3973,6 +4704,9 @@ struct AwkVm {
     fnr: usize,
     fs: String,
     ofs: String,
+    ors: String,
+    rs: char,
+    exit_status: i32,
     subsep: String,
     out: String,
     /// Text sent to `/dev/stderr` by redirected `print` / `printf`, plus stream warnings.
@@ -3998,6 +4732,9 @@ impl Default for AwkVm {
             fnr: 0,
             fs: " ".to_string(),
             ofs: " ".to_string(),
+            ors: "\n".to_string(),
+            rs: '\n',
+            exit_status: 0,
             subsep: "\x1c".to_string(),
             out: String::new(),
             err_out: String::new(),
@@ -4019,23 +4756,44 @@ impl AwkVm {
             .is_some_and(|s| s.abort_flag.load(Ordering::Relaxed))
     }
 
-    /// Reads and decodes one whole input (`-` or `/dev/stdin` is the command's stdin, read at
-    /// most once). File operands go through the `--root` read fence.
-    fn load_input_text(&mut self, name: &str) -> Result<String, AwkFatal> {
+    /// Where the main input is read from.
+    fn main_cursor(&mut self) -> &mut Option<AwkTextCursor> {
+        if self.io.main_is_input {
+            &mut self.io.input
+        } else {
+            &mut self.io.main_cur
+        }
+    }
+
+    /// Opens the command's own input unless that has been done.
+    fn open_own_input(&mut self) -> Result<(), AwkFatal> {
+        if self.io.input.is_none() {
+            self.io.input = Some(self.open_input("-")?);
+        }
+        Ok(())
+    }
+
+    /// Opens one input (`-` is the command's stdin, taken only once). A pipe is read as its
+    /// records are needed, anything else at once. File operands go through the `--root` read
+    /// fence.
+    fn open_input(&mut self, name: &str) -> Result<AwkTextCursor, AwkFatal> {
         let Some(ctx) = self.io.ctx.as_ref() else {
             return Err(AwkFatal {
                 msg: format!("awk: {name}: input is unavailable"),
                 code: 2,
             });
         };
-        let bytes: Arc<Vec<u8>> = if name == "-" || name == "/dev/stdin" {
-            let mut raw = Vec::new();
-            if let Some(stdin) = self.io.stdin.take() {
-                stdin.pipe_to(&mut raw).map_err(|e| AwkFatal {
+        let bytes: Arc<Vec<u8>> = if name == "-" {
+            let raw = match self.io.stdin.take() {
+                Some(pipe @ ShellPipeReader::OsPipe(_)) => {
+                    return Ok(AwkTextCursor::from_pipe(pipe, ctx.clone()));
+                }
+                Some(stdin) => read_stdin(&stdin, ctx, 0).map_err(|e| AwkFatal {
                     msg: format!("awk: {name}: {e}"),
                     code: 2,
-                })?;
-            }
+                })?,
+                None => Vec::new(),
+            };
             Arc::new(raw)
         } else if crate::shell::fence::is_null_device(name) {
             Arc::new(Vec::new())
@@ -4052,7 +4810,39 @@ impl AwkVm {
         };
         let dec = crate::encoding::decode_bytes_smart(&bytes, ctx.fallback_preference(), true);
         ctx.record_lossy_replacements(dec.invalid_sequences);
-        Ok(dec.text)
+        Ok(AwkTextCursor::new(dec.text))
+    }
+
+    /// Reads on in a pipe until `cursor` has its next record or the pipe ends. What the program
+    /// has printed goes out first, because the wait may be long.
+    fn fill(&mut self, cursor: &mut AwkTextCursor) -> Result<(), AwkFatal> {
+        while cursor.must_wait(self.rs) {
+            self.flush_out();
+            cursor.wait().map_err(|e| AwkFatal {
+                msg: format!("awk: -: {e}"),
+                code: 2,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn flush_out(&mut self) {
+        // The real `awk` keeps back only its normal output.
+        if let (Some(stderr), false) = (&mut self.io.stderr, self.err_out.is_empty()) {
+            let _ = stderr.write_all(self.err_out.as_bytes());
+            self.err_out.clear();
+        }
+        if let (Some(stdout), false) = (&mut self.io.stdout, self.out.is_empty()) {
+            let _ = stdout.write_all(self.out.as_bytes());
+            self.out.clear();
+        }
+    }
+
+    fn is_directory(&self, name: &str) -> bool {
+        self.io.ctx.as_ref().is_some_and(|ctx| {
+            ctx.resolve_path(&self.io.cwd, name, PathAccess::Read)
+                .is_ok_and(|path| path.is_dir())
+        })
     }
 
     /// Makes sure the main-input cursor points at an unread record, opening the next operand
@@ -4062,17 +4852,35 @@ impl AwkVm {
             return Err(pending);
         }
         loop {
-            if self.io.main_cur.as_ref().is_some_and(|c| c.has_record()) {
-                return Ok(true);
+            if let Some(mut cursor) = self.main_cursor().take() {
+                self.fill(&mut cursor)?;
+                let has_record = cursor.has_record();
+                *self.main_cursor() = Some(cursor);
+                if has_record {
+                    return Ok(true);
+                }
             }
             self.io.main_cur = None;
+            self.io.main_is_input = false;
             let Some(name) = self.io.main_files.pop_front() else {
                 return Ok(false);
             };
-            let text = self.load_input_text(&name)?;
+            if self.is_directory(&name) {
+                self.err_out.push_str(&format!(
+                    "awk: warning: command line argument `{name}' is a directory: skipped\n"
+                ));
+                continue;
+            }
+            if is_awk_input(&name) {
+                self.open_own_input()?;
+                self.io.main_is_input = true;
+            } else {
+                self.io.main_cur = Some(self.open_input(&name)?);
+            }
+            self.vars
+                .insert("FILENAME".to_string(), AwkVal::Str(name.clone()));
             self.fnr = 0;
             self.pinned &= !awk_pin("FNR");
-            self.io.main_cur = Some(AwkTextCursor::new(text));
         }
     }
 
@@ -4088,14 +4896,14 @@ impl AwkVm {
         if !self.ensure_main_record()? {
             return Ok(false);
         }
-        let Some(mut cur) = self.io.main_cur.take() else {
+        let Some(mut cur) = self.main_cursor().take() else {
             return Ok(false);
         };
-        if let Some(line) = cur.next_record() {
+        if let Some(line) = cur.next_record(self.rs) {
             self.bump_record_counters();
-            self.split_fields(line);
+            self.split_fields(&line);
         }
-        self.io.main_cur = Some(cur);
+        *self.main_cursor() = Some(cur);
         Ok(true)
     }
 
@@ -4105,12 +4913,12 @@ impl AwkVm {
         if !self.ensure_main_record()? {
             return Ok(None);
         }
+        let rs = self.rs;
         let line = self
-            .io
-            .main_cur
+            .main_cursor()
             .as_mut()
-            .and_then(|c| c.next_record())
-            .map(str::to_string);
+            .and_then(|c| c.next_record(rs))
+            .map(Cow::into_owned);
         if line.is_some() {
             self.bump_record_counters();
         }
@@ -4123,17 +4931,22 @@ impl AwkVm {
         if name.is_empty() {
             return Ok(AwkGetline::Error);
         }
-        if !self.io.readers.contains_key(name) {
+        let is_input = is_awk_input(name);
+        if is_input {
+            self.io.input_named = true;
+            if let Err(fatal) = self.open_own_input() {
+                self.err_out.push_str(&format!("{}\n", fatal.msg));
+                return Ok(AwkGetline::Error);
+            }
+        } else if !self.io.readers.contains_key(name) {
             if self.io.readers.len() >= MAX_AWK_OPEN_STREAMS {
                 return Err(format!(
                     "awk: too many open getline files (max {MAX_AWK_OPEN_STREAMS}); close(file) the ones no longer needed"
                 ));
             }
-            match self.load_input_text(name) {
-                Ok(text) => {
-                    self.io
-                        .readers
-                        .insert(name.to_string(), AwkTextCursor::new(text));
+            match self.open_input(name) {
+                Ok(cursor) => {
+                    self.io.readers.insert(name.to_string(), cursor);
                 }
                 Err(fatal) => {
                     // A `--root` refusal (code 1) is worth one visible line; a merely missing
@@ -4146,12 +4959,25 @@ impl AwkVm {
                 }
             }
         }
-        let line = self
-            .io
-            .readers
-            .get_mut(name)
-            .and_then(|c| c.next_record())
-            .map(str::to_string);
+        let taken = if is_input {
+            self.io.input.take().map(|cursor| (String::new(), cursor))
+        } else {
+            self.io.readers.remove_entry(name)
+        };
+        let Some((name, mut cursor)) = taken else {
+            return Ok(AwkGetline::Eof);
+        };
+        let filled = self.fill(&mut cursor);
+        let line = cursor.next_record(self.rs).map(Cow::into_owned);
+        if is_input {
+            self.io.input = Some(cursor);
+        } else {
+            self.io.readers.insert(name, cursor);
+        }
+        if let Err(fatal) = filled {
+            self.err_out.push_str(&format!("{}\n", fatal.msg));
+            return Ok(AwkGetline::Error);
+        }
         Ok(line.map_or(AwkGetline::Eof, AwkGetline::Record))
     }
 
@@ -4275,8 +5101,10 @@ impl AwkVm {
     /// Returns 0, or -1 when nothing was open under that name or the final write failed.
     fn close_stream(&mut self, name: &str) -> i32 {
         let writer = self.io.writers.remove(name);
-        let reader = self.io.readers.remove(name);
-        if writer.is_none() && reader.is_none() {
+        // What is left of the command's own input can still be asked for.
+        let was_read = self.io.readers.remove(name).is_some()
+            || is_awk_input(name) && std::mem::take(&mut self.io.input_named);
+        if writer.is_none() && !was_read {
             return -1;
         }
         if let Some(AwkOutSink::File(mut f)) = writer {
@@ -4327,6 +5155,7 @@ impl AwkVm {
         }
         self.io.readers.clear();
         self.io.main_cur = None;
+        self.io.input = None;
         first_err
     }
 
@@ -4340,7 +5169,7 @@ impl AwkVm {
             }
             vals.join(&self.ofs)
         };
-        line.push('\n');
+        line.push_str(&self.ors);
         Ok(line)
     }
 
@@ -4351,9 +5180,9 @@ impl AwkVm {
         let fmt = self.eval_expr(fmt_expr, 0)?.to_awk_str().into_owned();
         let mut vals = Vec::with_capacity(exprs.len().saturating_sub(1));
         for e in &exprs[1..] {
-            vals.push(self.eval_expr(e, 0)?.to_awk_str().into_owned());
+            vals.push(self.eval_expr(e, 0)?);
         }
-        Ok(format_printf_inner(&fmt, &vals, false, false))
+        awk_format(&fmt, &vals)
     }
 
     /// `print`/`printf` with or without a redirect: the text is rendered first, then the
@@ -4387,6 +5216,7 @@ impl AwkVm {
             return cached.clone();
         }
         let compiled = RegexMatcherBuilder::new()
+            .dot_matches_new_line(true)
             .build(pat)
             .map(Arc::new)
             .map_err(|e| format!("awk: invalid regex /{pat}/: {e}"));
@@ -4420,7 +5250,7 @@ impl AwkVm {
         let mut cursor = 0usize;
         Self::write_field_slot(&mut self.fields, &mut cursor, line);
         if self.fs == " " {
-            for part in line.split_whitespace() {
+            for part in line.split([' ', '\t', '\n']).filter(|p| !p.is_empty()) {
                 Self::write_field_slot(&mut self.fields, &mut cursor, part);
             }
         } else if self.fs.chars().count() == 1 {
@@ -4467,11 +5297,12 @@ impl AwkVm {
         self.pinned &= !awk_pin("NF");
     }
 
+    /// A field past `NF` is the empty string: unlike an unassigned variable it is not `== 0`.
     fn field_val(&self, idx: usize) -> AwkVal {
         if idx < self.field_count {
             self.fields[idx].clone()
         } else {
-            AwkVal::Uninit
+            AwkVal::Str(String::new())
         }
     }
 
@@ -4562,6 +5393,9 @@ impl AwkVm {
         match name {
             "FS" if !self.vars.contains_key("FS") => AwkVal::Str(self.fs.clone()),
             "OFS" if !self.vars.contains_key("OFS") => AwkVal::Str(self.ofs.clone()),
+            "ORS" if !self.vars.contains_key("ORS") => AwkVal::Str(self.ors.clone()),
+            "RS" if !self.vars.contains_key("RS") => AwkVal::Str(self.rs.to_string()),
+            "RSTART" | "RLENGTH" if !self.vars.contains_key(name) => AwkVal::Num(0.0),
             "SUBSEP" if !self.vars.contains_key("SUBSEP") => AwkVal::Str(self.subsep.clone()),
             _ => self.vars.get(name).cloned().unwrap_or(AwkVal::Uninit),
         }
@@ -4573,6 +5407,10 @@ impl AwkVm {
             self.fs = val.to_awk_str().into_owned();
         } else if name == "OFS" {
             self.ofs = val.to_awk_str().into_owned();
+        } else if name == "ORS" {
+            self.ors = val.to_awk_str().into_owned();
+        } else if name == "RS" {
+            self.rs = val.to_awk_str().chars().next().unwrap_or('\n');
         } else if name == "SUBSEP" {
             self.subsep = val.to_awk_str().into_owned();
         } else if name == "NR" {
@@ -4616,7 +5454,7 @@ impl AwkVm {
             AwkLValue::Var(name) => Ok((self.get_var(name), None, None)),
             AwkLValue::Field(idx_expr) => {
                 let raw = self.eval_expr(idx_expr, depth + 1)?.as_num();
-                let idx = if raw < 0.0 || !raw.is_finite() { 0 } else { raw as usize };
+                let idx = awk_field_number(raw)?;
                 Ok((self.field_val(idx), None, Some(idx)))
             }
             AwkLValue::ArrElem { arr, keys } => {
@@ -4661,12 +5499,21 @@ impl AwkVm {
             AwkExpr::Var(name) => Ok(self.get_var(name)),
             AwkExpr::Field(idx_expr) => {
                 let raw = self.eval_expr(idx_expr, depth + 1)?.as_num();
-                let idx = if raw < 0.0 || !raw.is_finite() { 0 } else { raw as usize };
-                Ok(self.field_val(idx))
+                Ok(self.field_val(awk_field_number(raw)?))
             }
             AwkExpr::Index { arr, keys } => {
                 let key = self.eval_keys(keys, depth + 1)?;
-                Ok(self.get_arr(arr, &key))
+                if !self.arrays.contains_key(arr) {
+                    self.arrays.insert(arr.clone(), HashMap::new());
+                }
+                let elements = self.arrays.get_mut(arr).expect("inserted above");
+                Ok(match elements.get(&key) {
+                    Some(value) => value.clone(),
+                    None => {
+                        elements.insert(key, AwkVal::Uninit);
+                        AwkVal::Uninit
+                    }
+                })
             }
             AwkExpr::In { keys, arr } => {
                 let key = self.eval_keys(keys, depth + 1)?;
@@ -4747,7 +5594,7 @@ impl AwkVm {
                 AwkAssignOp::Pow => a.powf(b),
                 AwkAssignOp::Assign => unreachable!(),
             };
-            let nv = AwkVal::Num(v);
+            let nv = AwkVal::Num(awk_nan_sign(v, a, b));
             self.eval_lvalue_set(target, key_opt, idx_opt, nv.clone())?;
             Ok(nv)
         }
@@ -4836,7 +5683,7 @@ impl AwkVm {
                     AwkBinOp::Pow => a.powf(b),
                     _ => unreachable!(),
                 };
-                Ok(AwkVal::Num(v))
+                Ok(AwkVal::Num(awk_nan_sign(v, a, b)))
             }
         }
     }
@@ -4892,16 +5739,36 @@ impl AwkVm {
                 Ok(AwkVal::Num(s.chars().count() as f64))
             }
             "tolower" => {
+                // C maps one character to one character: `İ` to `i`, and every `Σ` to `σ`.
+                // Roman numerals and circled letters are no letters to C.
+                let lower = |c: char| match c {
+                    '\u{2160}'..='\u{217F}' | '\u{24B6}'..='\u{24E9}' => Some(c),
+                    _ => c.to_lowercase().next(),
+                };
                 let s = match args.first() {
-                    Some(a) => self.eval_expr(a, depth + 1)?.to_awk_str().to_lowercase(),
-                    None => self.field_str(0).to_lowercase(),
+                    Some(a) => {
+                        let value = self.eval_expr(a, depth + 1)?;
+                        value.to_awk_str().chars().filter_map(lower).collect()
+                    }
+                    None => self.field_str(0).chars().filter_map(lower).collect(),
                 };
                 Ok(AwkVal::Str(s))
             }
             "toupper" => {
+                // A character without a single capital form stays: `ß`, not `SS`.
+                let upper = |c: char| {
+                    if matches!(c, '\u{2160}'..='\u{217F}' | '\u{24B6}'..='\u{24E9}') {
+                        return c;
+                    }
+                    let mut capitals = c.to_uppercase();
+                    capitals.next().filter(|_| capitals.len() == 0).unwrap_or(c)
+                };
                 let s = match args.first() {
-                    Some(a) => self.eval_expr(a, depth + 1)?.to_awk_str().to_uppercase(),
-                    None => self.field_str(0).to_uppercase(),
+                    Some(a) => {
+                        let value = self.eval_expr(a, depth + 1)?;
+                        value.to_awk_str().chars().map(upper).collect()
+                    }
+                    None => self.field_str(0).chars().map(upper).collect(),
                 };
                 Ok(AwkVal::Str(s))
             }
@@ -4912,6 +5779,22 @@ impl AwkVm {
                 };
                 Ok(AwkVal::Num(v))
             }
+            "sqrt" | "exp" | "log" | "sin" | "cos" | "atan2" => {
+                let mut values = [0.0f64; 2];
+                for (slot, a) in values.iter_mut().zip(args) {
+                    *slot = self.eval_expr(a, depth + 1)?.as_num();
+                }
+                let [x, y] = values;
+                let v = match name {
+                    "sqrt" => x.sqrt(),
+                    "exp" => x.exp(),
+                    "log" => x.ln(),
+                    "sin" => x.sin(),
+                    "cos" => x.cos(),
+                    _ => x.atan2(y),
+                };
+                Ok(AwkVal::Num(awk_nan_sign(v, x, y)))
+            }
             "sprintf" => {
                 let Some(fmt_e) = args.first() else {
                     return Err("awk: sprintf requires a format string".into());
@@ -4919,9 +5802,9 @@ impl AwkVm {
                 let fmt = self.eval_expr(fmt_e, depth + 1)?.to_awk_str().into_owned();
                 let mut vals = Vec::with_capacity(args.len().saturating_sub(1));
                 for a in &args[1..] {
-                    vals.push(self.eval_expr(a, depth + 1)?.to_awk_str().into_owned());
+                    vals.push(self.eval_expr(a, depth + 1)?);
                 }
-                Ok(AwkVal::Str(format_printf_inner(&fmt, &vals, false, false)))
+                Ok(AwkVal::Str(awk_format(&fmt, &vals)?))
             }
             "substr" => {
                 if args.len() < 2 {
@@ -4998,7 +5881,10 @@ impl AwkVm {
                 let parts: Vec<String> = if s.is_empty() {
                     Vec::new()
                 } else if !force_regex && sep == " " {
-                    s.split_whitespace().map(|x| x.to_string()).collect()
+                    s.split([' ', '\t', '\n'])
+                        .filter(|p| !p.is_empty())
+                        .map(|x| x.to_string())
+                        .collect()
                 } else if !force_regex && sep.chars().count() == 1 {
                     let delim = sep.chars().next().unwrap();
                     s.split(delim).map(|x| x.to_string()).collect()
@@ -5062,7 +5948,7 @@ impl AwkVm {
                     }
                     Some(AwkExpr::Field(idx_e)) => {
                         let raw = self.eval_expr(idx_e, depth + 1)?.as_num();
-                        let idx = if raw < 0.0 || !raw.is_finite() { 0 } else { raw as usize };
+                        let idx = awk_field_number(raw)?;
                         (self.field_str(idx).into_owned(), SubTarget::Field(idx))
                     }
                     Some(other) => {
@@ -5089,6 +5975,9 @@ impl AwkVm {
                     res.push_str(orig.get(last..).unwrap_or(""));
                 } else {
                     res = orig;
+                }
+                if count == 0 {
+                    return Ok(AwkVal::Num(0.0));
                 }
                 match target_dest {
                     SubTarget::WholeLine => self.split_fields(&res),
@@ -5228,11 +6117,10 @@ impl AwkVm {
                 AwkStmt::Continue => self.continue_flag = true,
                 AwkStmt::Next => self.next_flag = true,
                 AwkStmt::Exit(code_expr) => {
-                    let c = match code_expr {
-                        Some(e) => self.eval_expr(e, 0)?.as_num() as i32,
-                        None => 0,
-                    };
-                    self.exit_code = Some(c);
+                    if let Some(e) = code_expr {
+                        self.exit_status = self.eval_expr(e, 0)?.as_num() as i32 & 0xff;
+                    }
+                    self.exit_code = Some(self.exit_status);
                 }
                 AwkStmt::ExprStmt(expr) => {
                     let _ = self.eval_expr(expr, 0)?;
@@ -5241,6 +6129,13 @@ impl AwkVm {
         }
         Ok(())
     }
+}
+
+fn awk_field_number(raw: f64) -> Result<usize, String> {
+    if raw <= -1.0 || raw.is_nan() {
+        return Err(format!("awk: attempt to access field {}", raw.trunc()));
+    }
+    Ok(raw as usize)
 }
 
 fn awk_pin(name: &str) -> u8 {
@@ -5261,12 +6156,26 @@ fn awk_record_no_seed(val: &AwkVal) -> usize {
     }
 }
 
+/// The sign of a fresh "not a number" depends on the processor: x86 sets it, ARM does not. gawk's
+/// recorded output has it set, so `sqrt(-1)` prints `-nan` on both.
+fn awk_nan_sign(v: f64, a: f64, b: f64) -> f64 {
+    if v.is_nan() && !a.is_nan() && !b.is_nan() {
+        f64::NAN.copysign(-1.0)
+    } else {
+        v
+    }
+}
+
 fn fmt_awk_num(v: f64) -> String {
     let v = norm_zero(v);
-    if v.is_finite() && (v - v.round()).abs() < 1e-12 && v.abs() < 1e15 {
-        format!("{}", v.round() as i64)
+    if v.is_nan() {
+        if v.is_sign_negative() { "-nan" } else { "+nan" }.to_string()
+    } else if v.is_infinite() {
+        if v < 0.0 { "-inf" } else { "+inf" }.to_string()
+    } else if v.fract() == 0.0 {
+        format!("{v:.0}")
     } else {
-        format!("{v}")
+        awk_general(v)
     }
 }
 
@@ -5389,6 +6298,11 @@ fn split_top_semicolons(toks: &[AwkTok]) -> Result<Vec<Vec<AwkTok>>, String> {
 }
 
 fn tokenize_awk(src: &str) -> Result<Vec<AwkTok>, String> {
+    awk_tokens(src, false)
+}
+
+/// `with_pipes` is for looking at programs that only the real awk runs.
+fn awk_tokens(src: &str, with_pipes: bool) -> Result<Vec<AwkTok>, String> {
     let mut toks = Vec::new();
     let bytes = src.as_bytes();
     let mut i = 0;
@@ -5552,6 +6466,12 @@ fn tokenize_awk(src: &str) -> Result<Vec<AwkTok>, String> {
             continue;
         }
 
+        if ch == '|' && with_pipes {
+            toks.push(AwkTok::Sym("|".to_string()));
+            i += 1;
+            expect_regex = true;
+            continue;
+        }
         if ch == '|' {
             // A lone `|` can only be a command pipe; `||` was consumed just above.
             return Err(
@@ -5985,6 +6905,14 @@ impl<'a> AwkExprParser<'a> {
         }
         if self.eat_sym("(") {
             self.parse_call_args(name, depth)
+        } else if name == "length" {
+            Ok((
+                AwkExpr::Call {
+                    name,
+                    args: Vec::new(),
+                },
+                1,
+            ))
         } else if self.eat_sym("[") {
             self.parse_subscript_keys(name, depth)
         } else {
@@ -6115,9 +7043,9 @@ fn parse_awk_program(src: &str) -> Result<Vec<AwkRule>, String> {
                     && (matches!(&toks[i], AwkTok::Sym(s) if s == ";")
                         || matches!(&toks[i], AwkTok::Newline))
                 {
-                    let cont = pat_toks
-                        .last()
-                        .is_some_and(|t| matches!(t, AwkTok::Sym(s) if s == ","));
+                    let cont = pat_toks.last().is_some_and(
+                        |t| matches!(t, AwkTok::Sym(s) if matches!(s.as_str(), "," | "&&" | "||")),
+                    );
                     if cont {
                         i += 1;
                         continue;
@@ -6154,6 +7082,7 @@ fn parse_awk_program(src: &str) -> Result<Vec<AwkRule>, String> {
             } else if pat_toks.len() == 1 {
                 if let AwkTok::Regex(r) = &pat_toks[0] {
                     let rm = RegexMatcherBuilder::new()
+                        .dot_matches_new_line(true)
                         .build(r)
                         .map_err(|e| format!("awk: invalid regex /{r}/: {e}"))?;
                     AwkPat::Regex(rm)
@@ -6520,6 +7449,897 @@ pub(crate) const AWK_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
+// ----------------------------------------------------------------------------
+// Which programs the built-in awk may run
+//
+// The built-in runs a program only when every construct in it is one it is known to evaluate the
+// way gawk does. Everything else goes to the real awk before anything is read or written.
+// ----------------------------------------------------------------------------
+
+/// Variables gawk gives a meaning to. A program naming one the built-in does not provide is not
+/// run natively.
+const AWK_SPECIAL_NAMES: &[&str] = &[
+    "ARGC",
+    "ARGV",
+    "ARGIND",
+    "BINMODE",
+    "CONVFMT",
+    "ENVIRON",
+    "ERRNO",
+    "FIELDWIDTHS",
+    "FPAT",
+    "FUNCTAB",
+    "IGNORECASE",
+    "LINT",
+    "OFMT",
+    "PREC",
+    "PROCINFO",
+    "ROUNDMODE",
+    "RT",
+    "SYMTAB",
+    "TEXTDOMAIN",
+];
+/// Special names the built-in provides, but only to be read.
+const AWK_READ_ONLY_NAMES: &[&str] = &["NR", "FNR", "RSTART", "RLENGTH", "FILENAME"];
+/// Keywords the built-in does not parse.
+const AWK_UNSUPPORTED_WORDS: &[&str] = &[
+    "function",
+    "func",
+    "getline",
+    "do",
+    "switch",
+    "case",
+    "default",
+    "nextfile",
+    "return",
+    "BEGINFILE",
+    "ENDFILE",
+];
+/// Every gawk function name. A program may not use one as a variable.
+const AWK_FUNCTION_NAMES: &[&str] = &[
+    "and",
+    "asort",
+    "asorti",
+    "atan2",
+    "bindtextdomain",
+    "close",
+    "compl",
+    "cos",
+    "dcgettext",
+    "dcngettext",
+    "exp",
+    "fflush",
+    "gensub",
+    "gsub",
+    "index",
+    "int",
+    "isarray",
+    "length",
+    "log",
+    "lshift",
+    "match",
+    "mktime",
+    "or",
+    "patsplit",
+    "rand",
+    "rshift",
+    "sin",
+    "split",
+    "sprintf",
+    "sqrt",
+    "srand",
+    "strftime",
+    "strtonum",
+    "sub",
+    "substr",
+    "system",
+    "systime",
+    "tolower",
+    "toupper",
+    "typeof",
+    "xor",
+];
+
+/// Whether the regex means the same to the built-in. `longest` is for uses where the matched text
+/// matters, not only whether there is a match.
+fn awk_regex_is_exact(pat: &str, longest: bool) -> Result<(), String> {
+    if !awk_regex_escapes_are_exact(pat) {
+        return Err(format!("regex /{pat}/"));
+    }
+    crate::shell::sed_pattern_is_exact(pat, true, longest).map_err(|_| format!("regex /{pat}/"))?;
+    RegexMatcherBuilder::new()
+        .build(pat)
+        .map(|_| ())
+        .map_err(|_| format!("regex /{pat}/"))
+}
+
+/// Rejects what a Rust regex reads differently from gawk: `(?`, escapes such as `\b` (a
+/// backspace to gawk) or `[\d]`, and nested classes or set operators inside `[...]`.
+fn awk_regex_escapes_are_exact(pat: &str) -> bool {
+    if pat.contains("(?") {
+        return false;
+    }
+    let mut chars = pat.chars().peekable();
+    let mut in_class = false;
+    let mut class_start = false;
+    while let Some(c) = chars.next() {
+        let first = std::mem::take(&mut class_start);
+        match c {
+            '\\' => {
+                let Some(next) = chars.next() else {
+                    return false;
+                };
+                let safe = next.is_ascii_punctuation()
+                    || matches!(next, 'n' | 't')
+                    || (!in_class && matches!(next, 'w' | 'W' | 's' | 'S' | 'f' | 'v'));
+                if !safe || (in_class && matches!(next, '<' | '>')) {
+                    return false;
+                }
+            }
+            '[' if !in_class => {
+                in_class = true;
+                chars.next_if_eq(&'^');
+                class_start = true;
+            }
+            '[' if chars.peek() == Some(&':') => {
+                // `[:name:]`
+                for inner in chars.by_ref() {
+                    if inner == ']' {
+                        break;
+                    }
+                }
+            }
+            '[' => return false,
+            ']' if in_class && !first => in_class = false,
+            '&' | '-' | '~' if in_class && chars.peek() == Some(&c) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// The conversion letters of a `printf` format, one per argument it consumes (`*` for a width,
+/// `.` for a precision), or `None` when it uses something the built-in formats differently.
+fn awk_format_conversions(fmt: &str) -> Option<Vec<char>> {
+    let mut out = Vec::new();
+    let mut chars = fmt.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            continue;
+        }
+        if chars.next_if_eq(&'%').is_some() {
+            continue;
+        }
+        // The other two flags, ` ` and `#`, are rare and have many special cases.
+        while chars.next_if(|c| "-+0".contains(*c)).is_some() {}
+        for (part, max) in [MAX_AWK_WIDTH, MAX_FMT_WIDTH].into_iter().enumerate() {
+            if part == 1 && chars.next_if_eq(&'.').is_none() {
+                break;
+            }
+            if chars.next_if_eq(&'*').is_some() {
+                out.push(['*', '.'][part]);
+            } else {
+                let mut size = 0;
+                while let Some(digit) = chars.next_if(char::is_ascii_digit) {
+                    size = (size * 10 + digit as usize - '0' as usize).min(max + 1);
+                }
+                if size > max {
+                    return None;
+                }
+            }
+        }
+        let conversion = chars.next()?;
+        if !"diouxXcsfFeE".contains(conversion) || conversion == 'u' {
+            return None;
+        }
+        out.push(conversion);
+    }
+    Some(out)
+}
+
+/// Whether escapes write bytes that are not UTF-8, such as `"\377"`. Where strings begin and
+/// end does not matter: a quote in a regex or a comment would be taken for one.
+fn awk_has_partial_character(src: &str) -> bool {
+    let mut bytes = Vec::new();
+    let mut chars = src.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            continue;
+        }
+        match chars.next() {
+            Some(d @ '0'..='7') => {
+                bytes.push(decode_octal_byte(d, &mut chars, false) as u8);
+            }
+            Some('x') => bytes.extend(decode_printf_hex(&mut chars, 2).map(|v| v as u8)),
+            // Any other escape stands for a character of its own.
+            _ => bytes.push(b' '),
+        }
+    }
+    std::str::from_utf8(&bytes).is_err()
+}
+
+/// Number constants gawk reads differently: hex, leading-zero octal, and a number run together
+/// with a name.
+fn awk_has_unusual_number(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'0'..=b'9' if i == 0 || !(is_awk_word(bytes[i - 1]) || bytes[i - 1] == b'.') => {
+                if bytes[i] == b'0' && bytes.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+                    return true;
+                }
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                    i += 1;
+                }
+                if matches!(bytes.get(i), Some(b'e' | b'E'))
+                    && bytes
+                        .get(i + 1)
+                        .is_some_and(|c| c.is_ascii_digit() || matches!(c, b'+' | b'-'))
+                {
+                    i += 2;
+                    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                        i += 1;
+                    }
+                }
+                if bytes.get(i).is_some_and(|&c| is_awk_word(c)) {
+                    return true;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_awk_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[derive(Default)]
+struct AwkGate<'a> {
+    real_awk: bool,
+    scalars: std::collections::HashSet<&'a str>,
+    arrays: std::collections::HashSet<&'a str>,
+}
+
+impl<'a> AwkGate<'a> {
+    fn block(&mut self, stmts: &'a [AwkStmt], main: bool) -> Result<(), String> {
+        stmts.iter().try_for_each(|s| self.stmt(s, main))
+    }
+
+    fn stmt(&mut self, stmt: &'a AwkStmt, main: bool) -> Result<(), String> {
+        match stmt {
+            AwkStmt::Print(args, redirect) => {
+                self.exprs(args)?;
+                redirect.iter().try_for_each(|r| self.expr(&r.target))
+            }
+            AwkStmt::Printf(args, redirect) => {
+                self.format(args)?;
+                redirect.iter().try_for_each(|r| self.expr(&r.target))
+            }
+            AwkStmt::Delete { arr, keys } => {
+                self.arrays.insert(arr);
+                keys.iter().try_for_each(|k| self.exprs(k))
+            }
+            AwkStmt::If {
+                cond,
+                then_b,
+                else_b,
+            } => {
+                self.expr(cond)?;
+                self.block(then_b, main)?;
+                self.block(else_b, main)
+            }
+            // `AwkStmt::ForIn` is judged by the caller: only its order can differ.
+            AwkStmt::ForIn { var, arr, body } => {
+                self.scalars.insert(var);
+                self.arrays.insert(arr);
+                self.block(body, main)
+            }
+            AwkStmt::ForC {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                for s in init.iter().chain(step) {
+                    self.stmt(s, main)?;
+                }
+                cond.iter().try_for_each(|c| self.expr(c))?;
+                self.block(body, main)
+            }
+            AwkStmt::While { cond, body } => {
+                self.expr(cond)?;
+                self.block(body, main)
+            }
+            AwkStmt::Next if !main => Err("`next` in BEGIN or END".into()),
+            AwkStmt::Exit(code) => code.iter().try_for_each(|c| self.expr(c)),
+            AwkStmt::ExprStmt(e) => self.expr(e),
+            AwkStmt::Break | AwkStmt::Continue | AwkStmt::Next | AwkStmt::Noop => Ok(()),
+        }
+    }
+
+    fn exprs(&mut self, exprs: &'a [AwkExpr]) -> Result<(), String> {
+        exprs.iter().try_for_each(|e| self.expr(e))
+    }
+
+    fn format(&mut self, args: &'a [AwkExpr]) -> Result<(), String> {
+        let Some(AwkExpr::Str(fmt)) = args.first() else {
+            return Err("a printf format that is not a string constant".into());
+        };
+        let wanted = awk_format_conversions(fmt).ok_or("this printf format")?;
+        if wanted.len() > args.len() - 1 {
+            return Err("a printf with too few arguments".into());
+        }
+        self.exprs(&args[1..])
+    }
+
+    /// A regex operand: a `/constant/` or a string constant.
+    fn pattern(&mut self, expr: &AwkExpr, longest: bool) -> Result<(), String> {
+        match expr {
+            AwkExpr::Regex(p) | AwkExpr::Str(p) => awk_regex_is_exact(p, longest),
+            _ => Err("a regex computed at run time".into()),
+        }
+    }
+
+    fn lvalue(
+        &mut self,
+        target: &'a AwkLValue,
+        assigned: Option<&'a AwkExpr>,
+    ) -> Result<(), String> {
+        match target {
+            AwkLValue::Var(name) => {
+                if AWK_READ_ONLY_NAMES.contains(&name.as_str()) {
+                    return Err(format!("assigning {name}"));
+                }
+                let constant = match assigned {
+                    Some(AwkExpr::Str(value)) => Some(value.as_str()),
+                    _ => None,
+                };
+                match (name.as_str(), constant) {
+                    ("FS", Some(fs)) if !fs.is_empty() => {
+                        if fs.chars().count() > 1 {
+                            awk_regex_is_exact(fs, true)?;
+                        }
+                    }
+                    ("RS", Some(rs)) if rs.chars().count() == 1 && rs != "\r" => {}
+                    ("FS" | "RS", _) => return Err(format!("this {name}")),
+                    _ => {}
+                }
+                self.scalars.insert(name);
+                Ok(())
+            }
+            AwkLValue::Field(index) => self.expr(index),
+            AwkLValue::ArrElem { arr, keys } => {
+                self.arrays.insert(arr);
+                self.exprs(keys)
+            }
+        }
+    }
+
+    fn expr(&mut self, expr: &'a AwkExpr) -> Result<(), String> {
+        match expr {
+            AwkExpr::Num(_) | AwkExpr::Str(_) => Ok(()),
+            AwkExpr::Regex(p) => awk_regex_is_exact(p, false),
+            AwkExpr::Var(name) => {
+                self.scalars.insert(name);
+                Ok(())
+            }
+            AwkExpr::Field(inner) | AwkExpr::Unary { expr: inner, .. } => self.expr(inner),
+            AwkExpr::Index { arr, keys } | AwkExpr::In { keys, arr } => {
+                self.arrays.insert(arr);
+                self.exprs(keys)
+            }
+            AwkExpr::PreInc { target, .. } | AwkExpr::PostInc { target, .. } => {
+                self.lvalue(target, None)
+            }
+            AwkExpr::BinOp { op, lhs, rhs } => {
+                self.expr(lhs)?;
+                if matches!(op, AwkBinOp::Match | AwkBinOp::NotMatch) {
+                    self.pattern(rhs, false)
+                } else {
+                    self.expr(rhs)
+                }
+            }
+            AwkExpr::Ternary {
+                cond,
+                then_e,
+                else_e,
+            } => {
+                self.expr(cond)?;
+                self.expr(then_e)?;
+                self.expr(else_e)
+            }
+            AwkExpr::Assign { target, op, rhs } => {
+                let constant = (*op == AwkAssignOp::Assign).then_some(rhs.as_ref());
+                self.lvalue(target, constant)?;
+                self.expr(rhs)
+            }
+            AwkExpr::Call { name, args } => self.call(name, args),
+            AwkExpr::Getline(gl) => {
+                if self.real_awk {
+                    return Err("getline".into());
+                }
+                if let Some(target) = &gl.target {
+                    self.lvalue(target, None)?;
+                }
+                gl.file.iter().try_for_each(|f| self.expr(f))
+            }
+        }
+    }
+
+    fn call(&mut self, name: &str, args: &'a [AwkExpr]) -> Result<(), String> {
+        let arity = |min: usize, max: usize| {
+            if (min..=max).contains(&args.len()) {
+                Ok(())
+            } else {
+                Err(format!("{name} with {} arguments", args.len()))
+            }
+        };
+        match name {
+            "length" => {
+                arity(0, 1)?;
+                match args.first() {
+                    // An array or a scalar: the other uses of the name decide.
+                    Some(AwkExpr::Var(_)) | None => Ok(()),
+                    Some(other) => self.expr(other),
+                }
+            }
+            "tolower" | "toupper" | "int" | "sqrt" | "exp" | "log" | "sin" | "cos" => {
+                arity(1, 1)?;
+                self.exprs(args)
+            }
+            "atan2" => {
+                arity(2, 2)?;
+                self.exprs(args)
+            }
+            "sprintf" => {
+                arity(1, 64)?;
+                self.format(args)
+            }
+            "substr" => {
+                arity(2, 3)?;
+                self.exprs(args)
+            }
+            "index" => {
+                arity(2, 2)?;
+                self.exprs(args)
+            }
+            "match" => {
+                arity(2, 2)?;
+                self.expr(&args[0])?;
+                self.pattern(&args[1], true)
+            }
+            "split" => {
+                arity(2, 3)?;
+                self.expr(&args[0])?;
+                let AwkExpr::Var(array) = &args[1] else {
+                    return Err("this split target".into());
+                };
+                self.arrays.insert(array);
+                match args.get(2) {
+                    None => Ok(()),
+                    Some(AwkExpr::Str(s)) if s.chars().count() == 1 => Ok(()),
+                    Some(AwkExpr::Str(s)) if s.is_empty() => Err("split into characters".into()),
+                    Some(pattern) => self.pattern(pattern, true),
+                }
+            }
+            "sub" | "gsub" => {
+                arity(2, 3)?;
+                self.pattern(&args[0], true)?;
+                // gawk's backslash rules in a replacement go beyond `\&`.
+                match &args[1] {
+                    AwkExpr::Str(r) if !r.replace("\\&", "").contains('\\') => {}
+                    _ => return Err("this replacement".into()),
+                }
+                match args.get(2) {
+                    None => Ok(()),
+                    Some(AwkExpr::Var(v)) => {
+                        self.scalars.insert(v);
+                        Ok(())
+                    }
+                    Some(t @ (AwkExpr::Field(_) | AwkExpr::Index { .. })) => self.expr(t),
+                    Some(_) => Err("this sub target".into()),
+                }
+            }
+            "close" | "fflush" if !self.real_awk => self.exprs(args),
+            _ => Err(format!("the function {name}")),
+        }
+    }
+}
+
+/// `Ok` when the built-in runs `src` as gawk would. `real_awk` is false when there is nothing to
+/// hand over to; the built-in's long-standing `getline`, `close`, `fflush` and sorted
+/// `for (k in a)` stay usable then.
+fn awk_check_program(src: &str, real_awk: bool) -> Result<(), String> {
+    if awk_has_unusual_number(src) {
+        return Err("this number constant".into());
+    }
+    if awk_has_partial_character(src) {
+        return Err("a string with a byte that is no character".into());
+    }
+    let tokens = tokenize_awk(src)?;
+    for (i, token) in tokens.iter().enumerate() {
+        match token {
+            AwkTok::Ident(name) => {
+                let name = name.as_str();
+                if AWK_SPECIAL_NAMES.contains(&name)
+                    || (AWK_UNSUPPORTED_WORDS.contains(&name) && (real_awk || name != "getline"))
+                {
+                    return Err(name.to_string());
+                }
+                if name != "length"
+                    && AWK_FUNCTION_NAMES.contains(&name)
+                    && !matches!(tokens.get(i + 1), Some(AwkTok::Sym(s)) if s == "(")
+                {
+                    return Err(format!("{name} without parentheses"));
+                }
+                if real_awk
+                    && name == "for"
+                    && matches!(tokens.get(i + 3), Some(AwkTok::Ident(k)) if k == "in")
+                {
+                    return Err("for (key in array), whose order is gawk's own".into());
+                }
+            }
+            AwkTok::Regex(pattern) => awk_regex_is_exact(pattern, false)?,
+            _ => {}
+        }
+    }
+    let rules = parse_awk_program(src)?;
+    let mut gate = AwkGate {
+        real_awk,
+        ..Default::default()
+    };
+    for rule in &rules {
+        match &rule.pat {
+            AwkPat::Expr(e) => gate.expr(e)?,
+            AwkPat::Range(from, to) => {
+                gate.expr(from)?;
+                gate.expr(to)?;
+            }
+            AwkPat::Always | AwkPat::Begin | AwkPat::End | AwkPat::Regex(_) => {}
+        }
+        gate.block(&rule.body, !matches!(rule.pat, AwkPat::Begin | AwkPat::End))?;
+    }
+    // gawk refuses a name used both ways.
+    match gate.scalars.intersection(&gate.arrays).next() {
+        Some(name) => Err(format!("{name} used as both a scalar and an array")),
+        None => Ok(()),
+    }
+}
+
+/// The checks that concern the command line rather than the program.
+fn awk_check_operands(
+    field_sep: Option<&str>,
+    assignments: &[&str],
+    operands: &[String],
+) -> Result<(), String> {
+    if let Some(fs) = field_sep {
+        // gawk reads `-Ft` as a tab.
+        if fs.is_empty() || fs == "t" {
+            return Err(format!("-F '{fs}'"));
+        }
+        if fs.chars().count() > 1 {
+            awk_regex_is_exact(&unescape_awk_string(fs), true)?;
+        }
+    }
+    let is_name = |name: &str| {
+        name.bytes().all(is_awk_word) && name.bytes().next().is_some_and(|b| !b.is_ascii_digit())
+    };
+    for assignment in assignments {
+        let Some((name, value)) = assignment.split_once('=') else {
+            return Err(format!("-v {assignment}"));
+        };
+        let value = unescape_awk_string(value);
+        let exact = match name {
+            "FS" => {
+                !value.is_empty() && field_sep.is_none() && awk_regex_is_exact(&value, true).is_ok()
+            }
+            "RS" => value.chars().count() == 1 && value != "\r",
+            "NF" | "SUBSEP" => false,
+            _ => {
+                is_name(name)
+                    && !AWK_SPECIAL_NAMES.contains(&name)
+                    && !AWK_READ_ONLY_NAMES.contains(&name)
+                    && !AWK_FUNCTION_NAMES.contains(&name)
+            }
+        };
+        if !exact {
+            return Err(format!("-v {name}"));
+        }
+    }
+    // A `name=value` operand assigns a variable when the input reaches it.
+    if operands
+        .iter()
+        .any(|o| o.split_once('=').is_some_and(|(name, _)| is_name(name)))
+    {
+        return Err("a var=value operand".into());
+    }
+    Ok(())
+}
+
+/// How an awk command uses its input.
+pub(crate) struct AwkInput {
+    pub reads: bool,
+    pub stops_early: bool,
+}
+
+/// Also answers for programs that only the real awk runs.
+pub(crate) fn awk_input(args: &[String]) -> AwkInput {
+    let options = ParseOptions {
+        stop_at_first_positional: true,
+        ..Default::default()
+    };
+    let mentions = |words: &[&str]| args.iter().any(|a| words.iter().any(|w| a.contains(w)));
+    let unknown = || AwkInput {
+        reads: true,
+        stops_early: mentions(&["exit", "getline"]),
+    };
+    let Ok(parsed) = PosixArgParser::parse("awk", AWK_SPECS, args, options) else {
+        return unknown();
+    };
+    let nothing = AwkInput {
+        reads: false,
+        stops_early: false,
+    };
+    if parsed.has("help") {
+        return nothing;
+    }
+    let has_program_file = !parsed.strs("progfile").is_empty();
+    let positionals = parsed.into_positionals();
+    let skipped = usize::from(!has_program_file);
+    let operands = positionals.get(skipped..).unwrap_or_default();
+    // `name=value` sets a variable. Without a file name awk reads its input.
+    let is_file = |operand: &&String| {
+        let name = operand.split_once('=').map(|(name, _)| name);
+        let assigns = name.is_some_and(|name| {
+            name.bytes().all(is_awk_word)
+                && name.bytes().next().is_some_and(|b| !b.is_ascii_digit())
+        });
+        !assigns && !operand.is_empty()
+    };
+    let mut files = operands.iter().filter(is_file).peekable();
+    let has_files = files.peek().is_some();
+    if has_files && !files.any(|f| f == "-" || f == "/dev/stdin") {
+        return nothing;
+    }
+    if has_program_file {
+        return unknown();
+    }
+    let Some(tokens) = positionals.first().and_then(|p| awk_tokens(p, true).ok()) else {
+        return unknown();
+    };
+    awk_program_input(&tokens)
+}
+
+/// Rules other than `BEGIN` read the whole input, unless they `exit`.
+fn awk_program_input(tokens: &[AwkTok]) -> AwkInput {
+    let is_sym = |at: usize, sym: &str| matches!(tokens.get(at), Some(AwkTok::Sym(s)) if s == sym);
+    // `getline < "file"` and `"command" | getline` leave the input alone.
+    let reads_record = |at: usize| {
+        let mut next = at + 1;
+        if is_sym(next, "$") {
+            next += 1;
+        }
+        if matches!(tokens.get(next), Some(AwkTok::Ident(_) | AwkTok::Num(_))) {
+            next += 1;
+        }
+        if is_sym(next, "[") {
+            next += tokens[next..]
+                .iter()
+                .take_while(|t| !matches!(t, AwkTok::Sym(s) if s == "]"))
+                .count()
+                + 1;
+        }
+        let from_input =
+            matches!(tokens.get(next + 1), Some(AwkTok::Str(s)) if s == "-" || s == "/dev/stdin");
+        !(at > 0 && is_sym(at - 1, "|")) && (!is_sym(next, "<") || from_input)
+    };
+    let mut depth = 0usize;
+    // The word that the current rule starts with.
+    let mut rule: Option<&str> = None;
+    let (mut has_main, mut takes_record, mut exits) = (false, false, false);
+    for (at, token) in tokens.iter().enumerate() {
+        match token {
+            AwkTok::Newline => {}
+            AwkTok::Sym(s) if s == ";" => {}
+            AwkTok::Sym(s) if s == "}" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    rule = None;
+                }
+            }
+            _ => {
+                let start = match token {
+                    AwkTok::Ident(name) => name.as_str(),
+                    _ => "",
+                };
+                if rule.is_none() {
+                    rule = Some(start);
+                    has_main |= !matches!(start, "BEGIN" | "function" | "func");
+                }
+                match token {
+                    AwkTok::Sym(s) if s == "{" => depth += 1,
+                    AwkTok::Ident(name) if name == "exit" => exits |= rule != Some("END"),
+                    AwkTok::Ident(name) if name == "getline" => takes_record |= reads_record(at),
+                    // The command that it starts gets the input.
+                    AwkTok::Ident(name) if name == "system" => takes_record = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    AwkInput {
+        reads: has_main || takes_record,
+        stops_early: if has_main { exits } else { takes_record },
+    }
+}
+
+/// Why these `awk` arguments need the real awk, if they do.
+pub(crate) fn awk_needs_real(args: &[String]) -> Option<String> {
+    let options = ParseOptions {
+        stop_at_first_positional: true,
+        ..Default::default()
+    };
+    let parsed = match PosixArgParser::parse("awk", AWK_SPECS, args, options) {
+        Ok(parsed) => parsed,
+        Err(e) => return Some(e),
+    };
+    if parsed.has("help") {
+        return None;
+    }
+    let reason = |what: String| Some(format!("awk: the built-in does not run {what}"));
+    let program_files = parsed.strs("progfile");
+    if !program_files
+        .iter()
+        .all(|f| crate::shell::fence::is_null_device(f))
+    {
+        return reason("a program file".into());
+    }
+    if !program_files.is_empty() {
+        return None;
+    }
+    let field_sep = parsed.last_str("field_sep").map(str::to_string);
+    let assignments: Vec<String> = parsed.strs("var").into_iter().map(str::to_string).collect();
+    let positionals = parsed.into_positionals();
+    let (program, operands) = positionals.split_first()?;
+    let assignments: Vec<&str> = assignments.iter().map(String::as_str).collect();
+    awk_check_operands(field_sep.as_deref(), &assignments, operands)
+        .and_then(|()| awk_check_program(program, true))
+        .err()
+        .and_then(reason)
+}
+
+/// gawk's `%.6g`, which is how it turns a non-integer into text.
+fn awk_general(v: f64) -> String {
+    let scientific = format!("{v:.5e}");
+    let Some((mantissa, exponent)) = scientific.split_once('e') else {
+        return scientific;
+    };
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let trim = |s: String| {
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            s
+        }
+    };
+    if !(-4..6).contains(&exponent) {
+        let sign = if exponent < 0 { '-' } else { '+' };
+        format!("{}e{sign}{:02}", trim(mantissa.to_string()), exponent.abs())
+    } else {
+        trim(format!("{v:.*}", (5 - exponent) as usize))
+    }
+}
+
+/// `printf` / `sprintf`: numbers are formatted from their full value, not from their text.
+fn awk_format(fmt: &str, values: &[AwkVal]) -> Result<String, String> {
+    let conversions = awk_format_conversions(fmt).unwrap_or_default();
+    // Conversions rewritten to `%s` because the text is already decided.
+    let mut as_text = vec![false; conversions.len()];
+    let mut args: Vec<String> = Vec::with_capacity(values.len());
+    for (i, value) in values.iter().enumerate() {
+        let conversion = conversions.get(i).copied();
+        args.push(match conversion {
+            Some('s') | None => value.to_awk_str().into_owned(),
+            Some('c') => {
+                as_text[i] = true;
+                match value {
+                    AwkVal::Num(n) | AwkVal::NumStr(_, n) => char::from_u32(*n as u32)
+                        .map(String::from)
+                        .unwrap_or_default(),
+                    other => other
+                        .to_awk_str()
+                        .chars()
+                        .next()
+                        .unwrap_or('\0')
+                        .to_string(),
+                }
+            }
+            Some(part @ ('*' | '.')) => {
+                let size = value.as_num() as i32;
+                let max = if part == '.' { MAX_FMT_WIDTH } else { MAX_AWK_WIDTH };
+                if size.unsigned_abs() as usize > max {
+                    return Err(format!(
+                        "awk: printf: the width or precision {size} is over fastsh's limit of {max}"
+                    ));
+                }
+                size.to_string()
+            }
+            Some(c) => {
+                let n = value.as_num();
+                let integer = !matches!(c, 'f' | 'F' | 'e' | 'E');
+                if !n.is_finite() || (integer && n.abs() >= i64::MAX as f64) {
+                    as_text[i] = true;
+                    fmt_awk_num(n.trunc())
+                } else if integer {
+                    format!("{}", norm_zero(n.trunc()))
+                } else {
+                    format!("{n}")
+                }
+            }
+        });
+    }
+    if !as_text.contains(&true) {
+        return Ok(format_awk_printf(fmt, &args));
+    }
+    let mut rewritten = String::with_capacity(fmt.len());
+    let mut chars = fmt.chars().peekable();
+    let mut index = 0;
+    let mut unused = Vec::new();
+    while let Some(c) = chars.next() {
+        rewritten.push(c);
+        if c != '%' {
+            continue;
+        }
+        if chars.next_if_eq(&'%').is_some() {
+            rewritten.push('%');
+            continue;
+        }
+        let mut spec = String::new();
+        for next in chars.by_ref() {
+            if next == '*' {
+                index += 1;
+            }
+            if !next.is_ascii_alphabetic() {
+                spec.push(next);
+                continue;
+            }
+            if as_text.get(index).copied().unwrap_or(false) {
+                // A precision would cut the text short.
+                let precision = spec.split_off(spec.find('.').unwrap_or(spec.len()));
+                if precision.contains('*') {
+                    unused.push(index - 1);
+                }
+                spec.push('s');
+            } else {
+                spec.push(next);
+            }
+            index += 1;
+            break;
+        }
+        rewritten.push_str(&spec);
+    }
+    let mut position = 0..;
+    args.retain(|_| !position.next().is_some_and(|i| unused.contains(&i)));
+    Ok(format_awk_printf(&rewritten, &args))
+}
+
 pub(crate) fn run_awk_sync(
     args: &[String],
     cwd: &Path,
@@ -6562,6 +8382,8 @@ pub(crate) fn run_awk_sync(
             ctx: Some(ctx.clone()),
             cwd: cwd.to_path_buf(),
             stdin: Some(stdin),
+            stdout: Some(stdout.clone()),
+            stderr: Some(stderr.clone()),
             ..Default::default()
         },
         ..Default::default()
@@ -6586,6 +8408,9 @@ pub(crate) fn run_awk_sync(
     }
 
     let progfiles: Vec<String> = parsed.strs("progfile").into_iter().map(str::to_string).collect();
+    let vm_field_sep = parsed.last_str("field_sep").map(str::to_string);
+    let assignment_args: Vec<String> = parsed.strs("var").into_iter().map(str::to_string).collect();
+    let assignments: Vec<&str> = assignment_args.iter().map(String::as_str).collect();
     let pos = parsed.into_positionals();
     let (prog_src, files): (String, Vec<String>) = if !progfiles.is_empty() {
         let mut combined = String::new();
@@ -6621,10 +8446,23 @@ pub(crate) fn run_awk_sync(
     } else {
         let Some(first) = pos.first() else {
             let _ = stderr.write_line("awk: missing program");
-            return 2;
+            return 1;
         };
         (first.clone(), pos[1..].to_vec())
     };
+
+    // The real awk takes anything else first; here there is none, or it was refused.
+    let field_sep = vm_field_sep.as_deref();
+    if let Err(what) = awk_check_operands(field_sep, &assignments, &files)
+        .and_then(|()| awk_check_program(&prog_src, false))
+    {
+        if parse_awk_program(&prog_src).is_ok() {
+            let _ = stderr.write_line(&format!(
+                "awk: the built-in does not run {what}, and no other awk is available here"
+            ));
+            return 2;
+        }
+    }
 
     let rules = match parse_awk_program(&prog_src) {
         Ok(r) => r,
@@ -6634,11 +8472,11 @@ pub(crate) fn run_awk_sync(
         }
     };
 
-    vm.io.main_files = if files.is_empty() {
-        VecDeque::from(["-".to_string()])
-    } else {
-        files.into()
-    };
+    // awk passes over an empty name.
+    vm.io.main_files = files.into_iter().filter(|f| !f.is_empty()).collect();
+    if vm.io.main_files.is_empty() {
+        vm.io.main_files.push_back("-".to_string());
+    }
 
     let outcome = awk_run_rules(&mut vm, &rules);
     // Redirect writers are flushed and closed on every way out, error exits included.
@@ -6649,6 +8487,11 @@ pub(crate) fn run_awk_sync(
     let pending_exit = match outcome {
         Ok(pending_exit) => pending_exit,
         Err(fatal) => {
+            pipe_bytes(stdout, stderr, vm.out.as_bytes(), b"");
+            // The next command had enough, or the time was up, which is reported elsewhere.
+            if vm.aborted() {
+                return 124;
+            }
             let _ = stderr.write_line(&fatal.msg);
             return fatal.code;
         }
@@ -6728,6 +8571,9 @@ fn awk_run_rules(vm: &mut AwkVm, rules: &[AwkRule]) -> Result<Option<i32>, AwkFa
                     vm.exec_block(&r.body, 0).map_err(runtime)?;
                 }
             }
+            if vm.out.len() >= AWK_OUT_BUF_BYTES {
+                vm.flush_out();
+            }
         }
     }
 
@@ -6752,42 +8598,94 @@ mod tests {
     use super::*;
 
     #[test]
-    fn printf_formatting_reuse_and_no_arg_unescaping() {
-        let out = format_printf(
-            "%-5s %03d %x\\n",
-            &["hi".into(), "7".into(), "255".into()],
+    fn awk_programs_tell_how_they_use_their_input() {
+        for (program, operands, reads, stops_early) in [
+            ("{print}", "", true, false),
+            ("{print; exit}", "", true, true),
+            ("/exit/{print \"getline\"}", "", true, false),
+            ("{n++} END{exit n}", "", true, false),
+            ("END{print NR}", "", true, false),
+            ("NR==1", "", true, false),
+            ("BEGIN{print 1}", "", false, false),
+            ("BEGIN {\n  print 1\n}\n", "", false, false),
+            ("BEGIN{exit 3}", "", false, false),
+            ("BEGIN{getline; print}", "", true, true),
+            ("BEGIN{getline x; print}", "", true, true),
+            ("BEGIN{getline a[1]; print}", "", true, true),
+            ("BEGIN{while((getline l < \"f\")>0) n++}", "", false, false),
+            ("BEGIN{getline a[1] < \"f\"}", "", false, false),
+            ("BEGIN{getline l < \"-\"}", "", true, true),
+            ("BEGIN{\"date\" | getline d}", "", false, false),
+            ("BEGIN{system(\"cat\")}", "", true, true),
+            ("BEGIN{print 1} {print}", "", true, false),
+            ("function f(x){return x}\nBEGIN{f(1)}", "", false, false),
+            ("{print}", "v=1", true, false),
+            ("{print}", "v=1 file", false, false),
+            ("{print}", "file -", true, false),
+            ("{print; exit}", "file", false, false),
+        ] {
+            let mut args = vec![program.to_string()];
+            args.extend(operands.split_whitespace().map(str::to_string));
+            let input = awk_input(&args);
+            assert_eq!((input.reads, input.stops_early), (reads, stops_early), "{program} {operands}");
+        }
+    }
+
+    #[test]
+    fn replay_stat_format_and_printf() {
+        let dir = std::env::temp_dir().join(format!("fastsh_stat_fmt_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f"), "hello").unwrap();
+        let run = |flag: &str, format: &str| {
+            run_stat_sync(
+                &[flag.into(), format.into(), "f".into()],
+                &dir,
+                &test_exec_ctx(),
+            )
+        };
+        let (rc, text, err) = run(
+            "-c",
+            "%x|%y|%z|%w|%X|%Y|%Z|%W|%U|%G|%u|%g|%h|%i|%o|%d|%t|%T|%b|%B",
         );
-        assert_eq!(out, "hi    007 ff\n");
+        assert_eq!(rc, 0, "{err}");
+        let fields: Vec<_> = text.trim_end().split('|').collect();
+        let time = RegexMatcherBuilder::new()
+            .build(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{9} [+-]\d{4}$")
+            .unwrap();
+        for field in &fields[..4] {
+            assert!(time.is_match(field.as_bytes()).unwrap(), "{field}");
+        }
+        assert!(fields[8..10]
+            .iter()
+            .all(|f| !f.is_empty() && !f.contains('%')));
+        for field in fields[4..8].iter().chain(&fields[10..]) {
+            assert!(field.parse::<u64>().is_ok(), "{field}");
+        }
+        assert_eq!(fields[12], "1");
+        assert_eq!(&fields[16..18], &["0", "0"]);
+        assert_eq!(fields[19], "1024");
+        assert_eq!(run("--printf", r"%n\t%s\n%%").1, "f\t5\n%");
+        assert_eq!(run("-c", r"%n\n").1, "f\\n\n");
+        let (rc, text, err) = run("-c", "%Q");
+        assert_eq!(rc, 1);
+        assert!(text.is_empty() && err.contains("%Q"), "{err}");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
-        let reused = format_printf("%s,", &["a".into(), "b".into(), "c".into()]);
-        assert_eq!(reused, "a,b,c,");
-
-        // In awk printf (unescape_fmt = false, repeat_fmt = false), %s values must never be escape-decoded.
-        let awk_out = format_printf_inner("%s\n", &[r"a\nb".into()], false, false);
+    #[test]
+    fn awk_printf_uses_its_format_once_and_leaves_values_alone() {
+        // In awk printf, %s values must never be escape-decoded.
+        let awk_out = format_awk_printf("%s\n", &[r"a\nb".into()]);
         assert_eq!(awk_out, "a\\nb\n");
 
         // awk printf must NOT repeat format string across extra args (Issue #19)
-        let awk_no_repeat =
-            format_printf_inner("%s,", &["a".into(), "b".into(), "c".into()], false, false);
+        let awk_no_repeat = format_awk_printf("%s,", &["a".into(), "b".into(), "c".into()]);
         assert_eq!(awk_no_repeat, "a,");
     }
 
     #[test]
-    fn printf_and_awk_byte_escapes_forming_utf8_emit_the_character() {
-        // POSIX `\ddd` and bash `\xHH` write bytes, so a run of escapes that spells a UTF-8
-        // sequence must print that character, not one Latin-1 char per byte.
-        let out = format_printf(r"\303\251|\xc3\xa9|\xC3\xA9|\303\xa9|\xe2\x9c\x93|\xf0\x9f\x98\x80\n", &[]);
-        assert_eq!(out, "é|é|é|é|✓|😀\n");
-
-        let b_arg = format_printf("%b|%b", &[r"\0303\0251".into(), r"\xe2\x82\xac".into()]);
-        assert_eq!(b_arg, "é|€");
-
-        // Bytes that do not form a valid sequence keep the one-char-per-byte fallback without
-        // swallowing a valid sequence that follows, and octal values mask to one byte (& 0xFF).
-        let edge = format_printf(r"\xc3A|\xe9|\x41|\xc3\xc3\xa9|\xc0\x80|\xed\xa0\x80|\777\n", &[]);
-        assert_eq!(edge, "\u{c3}A|\u{e9}|A|\u{c3}é|\u{c0}\u{80}|\u{ed}\u{a0}\u{80}|\u{ff}\n");
-
-        // Sibling `awk` string literal escapes share the same UTF-8 byte-run decoder.
+    fn awk_byte_escapes_forming_utf8_emit_the_character() {
+        // A run of byte escapes that spells a UTF-8 sequence is that character.
         assert_eq!(
             unescape_awk_string(r"\303\251|\xe2\x9c\x93|\xf0\x9f\x98\x80|\xc3A|\xz"),
             "é|✓|😀|\u{c3}A|xz"
@@ -6806,12 +8704,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn printf_handles_over_1024_reuse_passes_and_awk_fs_split_regex() {
-        let many: Vec<String> = (1..=1500).map(|i| i.to_string()).collect();
-        let out = format_printf("%s\n", &many);
-        assert_eq!(out.lines().count(), 1500);
-        assert!(out.ends_with("1500\n"));
-
+    async fn awk_fs_split_regex_and_preset_nr() {
         let res = crate::shell::run_command(
             r#"printf '%s\n' 'a:b12c:d' | awk -v FS=: -v OFS='|' '{ n = split($2, arr, /[0-9]+/); print $1, arr[1], arr[2], n }'"#,
             None,
@@ -6830,25 +8723,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn printf_awk_and_nl_width_and_precision_are_capped() {
-        let p_w = format_printf("%999999999s", &["x".into()]);
-        assert_eq!(p_w.len(), MAX_FMT_WIDTH);
-        assert!(p_w.ends_with('x'));
-
-        let p_p = format_printf("%.999999999f", &["1.5".into()]);
-        assert!(p_p.len() <= MAX_FMT_WIDTH + 16);
-        assert!(p_p.starts_with("1.500"));
-
+    async fn awk_and_nl_width_and_precision_are_capped() {
         let awk_p = crate::shell::run_command(
-            "awk 'BEGIN { printf \"%999999999s\", \"ok\" }'",
+            "awk 'BEGIN { printf \"%9999s\", \"ok\" }'",
             None,
             None,
         )
         .await
         .unwrap();
         assert_eq!(awk_p.exit_code, 0, "stderr: {}", awk_p.stderr);
-        assert_eq!(awk_p.stdout.len(), MAX_FMT_WIDTH);
+        assert_eq!(awk_p.stdout.len(), 9999);
         assert!(awk_p.stdout.ends_with("ok"));
+        let line = "awk 'BEGIN { printf \"%*s\", 9999, \"ok\" }'";
+        let from_arg = crate::shell::run_command(line, None, None).await.unwrap();
+        assert_eq!((from_arg.exit_code, from_arg.stdout.len()), (0, 9999));
+        for format in ["\"%*s\", 9999999", "\"%.*s\", 9999"] {
+            let line = format!("awk 'BEGIN {{ printf {format}, \"ok\" }}'");
+            let refused = crate::shell::run_command(&line, None, None).await.unwrap();
+            assert_eq!((refused.exit_code, refused.stdout.as_str()), (2, ""), "{line}");
+            assert!(refused.stderr.contains("limit"), "{}", refused.stderr);
+        }
 
         let nl_w = crate::shell::run_command("printf 'hello\\n' | nl -w 999999999", None, None)
             .await
@@ -6977,7 +8871,12 @@ mod tests {
             "awk -v bad_no_eq '{print}'",
             deep_awk.as_str(),
         ] {
-            let r = crate::shell::run_command(bad_cmd, None, None).await.unwrap();
+            // Under --root nothing is handed to a host awk, so this is the built-in's own answer.
+            let root = std::env::temp_dir();
+            let cwd = root.to_string_lossy().into_owned();
+            let r = crate::shell::run_command_with_root(bad_cmd, Some(&cwd), None, Some(&root))
+                .await
+                .unwrap();
             assert_eq!(r.exit_code, 2, "expected exit 2 for `{bad_cmd}`, got out=`{}` err=`{}`", r.stdout, r.stderr);
         }
     }
@@ -7137,9 +9036,6 @@ mod tests {
         assert_eq!(pf_res.exit_code, 0, "stderr: {}", pf_res.stderr);
         assert_eq!(pf_res.stdout, "9007199254740993 -255 0xff a\tb\ncCD AB \\x41\n");
 
-        let pf_stop = format_printf("%b-%s", &[r"hi\cignored".into(), "never".into()]);
-        assert_eq!(pf_stop, "hi");
-
         // 4. tr: 3-digit octals, full POSIX [:class:], binary/CP932 byte preservation
         let tr_oct = crate::shell::run_command("printf 'a b\\n' | tr ' ' '\\012'", None, None)
             .await
@@ -7180,7 +9076,7 @@ mod tests {
         let mut writer = tr_w;
         writer.write_all(&[0x8a, 0xbf, b'a', b'b', 0xff]).unwrap();
         drop(writer);
-        let tr_code = run_tr_sync(&["a".into(), "A".into()], tr_r, &mut out_w, &mut err_w);
+        let tr_code = run_tr_sync(&["a".into(), "A".into()], &ctx_plain, tr_r, &mut out_w, &mut err_w);
         drop(out_w);
         drop(err_w);
         let mut tr_out = Vec::new();
@@ -7373,7 +9269,6 @@ mod tests {
             ("printf -- '-%s' ok", "-ok"),
             ("printf -- '-h'", "-h"),
             ("printf '-h %s' x", "-h x"),
-            ("printf --", ""),
             ("printf '%*s' 4 a", "   a"),
             ("printf '%*s' -4 a", "a   "),
             ("printf '%.*s' 3 hello", "hel"),
@@ -7391,14 +9286,6 @@ mod tests {
             assert!(r.stdout.starts_with("usage: "), "cmd={help_cmd} out={}", r.stdout);
             assert!(r.stderr.is_empty(), "cmd={help_cmd} stderr={}", r.stderr);
         }
-
-        let clamped_w = format_printf("%*s", &["999999999".into(), "x".into()]);
-        assert_eq!(clamped_w.len(), MAX_FMT_WIDTH);
-        assert!(clamped_w.ends_with('x'));
-
-        let clamped_p = format_printf("%.*f", &["999999999".into(), "1.5".into()]);
-        assert!(clamped_p.len() <= MAX_FMT_WIDTH + 16);
-        assert!(clamped_p.starts_with("1.500"));
     }
 
     #[tokio::test]
@@ -7435,14 +9322,9 @@ mod tests {
         assert_eq!(isl.len(), 25, "local ISO carries +HH:MM offset: {isl}");
         assert!(matches!(&isl[19..20], "+" | "-") && &isl[22..23] == ":", "{isl}");
 
-        let r_unknown = crate::shell::run_command("date +%Q", None, None).await.unwrap();
-        assert_eq!(r_unknown.exit_code, 1);
-        assert!(r_unknown.stdout.is_empty());
-        assert!(
-            r_unknown.stderr.contains("unsupported format specifier '%Q'"),
-            "{}",
-            r_unknown.stderr
-        );
+        let (code, out, err) = run_date_sync(&["+%Q".to_string()]);
+        assert_eq!((code, out.as_str()), (1, ""));
+        assert!(err.contains("unsupported format specifier '%Q'"), "{err}");
 
         let r_esc = crate::shell::run_command("date -u +%%Y-%Y-%Z", None, None).await.unwrap();
         assert_eq!(r_esc.exit_code, 0, "{}", r_esc.stderr);
@@ -7596,15 +9478,16 @@ mod tests {
         assert!(parse_awk_program(&cross_prec).is_err());
 
         // End-to-end via `awk -f` temp file (matches issue #50 repro)
-        let awk_file = std::env::temp_dir().join(format!(
-            "fastsh_awk_depth_repro_{}.awk",
-            std::process::id()
-        ));
+        let awk_dir = std::env::temp_dir();
+        let awk_name = format!("fastsh_awk_depth_repro_{}.awk", std::process::id());
+        let awk_file = awk_dir.join(&awk_name);
         std::fs::write(&awk_file, &plus_25k).unwrap();
-        let r_awk = crate::shell::run_command(
-            &format!("awk -f \"{}\"", awk_file.display()),
+        // Under --root the built-in reads the file itself instead of handing it to a host awk.
+        let r_awk = crate::shell::run_command_with_root(
+            &format!("awk -f {awk_name}"),
+            Some(&awk_dir.to_string_lossy()),
             None,
-            None,
+            Some(&awk_dir),
         )
         .await
         .unwrap();
@@ -7988,6 +9871,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn human_sizes_match_gnu_du() {
+        // Expected values printed by GNU `du -h --apparent-size`.
+        let cases = [
+            (0, "0"),
+            (100, "100"),
+            (1_024, "1.0K"),
+            (1_605, "1.6K"),
+            (10_189, "10K"),
+            (19_867, "20K"),
+            (242_341, "237K"),
+            (17_455_104, "17M"),
+            (37_418_496, "36M"),
+            (9_101_800_000, "8.5G"),
+        ];
+        for (bytes, text) in cases {
+            assert_eq!(gnu_human_size(bytes), text, "{bytes}");
+        }
+    }
+
     #[tokio::test]
     async fn du_single_pass_totals_keep_depth_and_summary_labels() {
         let dir = ScratchDir::new("du_tree");
@@ -8003,7 +9906,7 @@ mod tests {
             ("du -d 1 .", "3\t.\n2\ta\n0\tb\n"),
             ("du -d 0 ./a", "2\ta\n"),
             ("du -s ./a b", "2\t./a\n0\tb\n"),
-            ("du -sh .", "2.0KB\t.\n"),
+            ("du -sh .", "2.1K\t.\n"),
         ] {
             let r = crate::shell::run_command_with_root(cmd, Some(&cwd), None, Some(base))
                 .await
@@ -8533,5 +10436,238 @@ mod tests {
             .unwrap();
         assert_eq!(r_nl.exit_code, 0, "stderr={}", r_nl.stderr);
         assert_eq!(r_nl.stdout, "1:a:1\r\n2:b:2\n3:c:3\r\n4:d:4\n");
+    }
+
+    /// What Git for Windows' gawk printed and returned for each command, recorded from the real
+    /// program. The built-in must run every one itself and agree byte for byte.
+    const AWK_RECORDED: &[(&str, i32, &str)] = &[
+        ("awk '{print $1, $3}' f", 0, "alice NY\nbob LA\ncarol NY\ndave SF\n"),
+        ("awk '{print $5 == 0, $5 == \"\", ($5 < 1), $5 + 0}' w", 0, "0 1 1 0\n0 1 1 0\n0 1 1 0\n0 1 1 0\n0 1 1 0\n0 1 1 0\n"),
+        ("awk 'BEGIN{print (u == 0), (u == \"\"), -u, u \"|\"}' f", 0, "1 1 0 |\n"),
+        ("awk 'BEGIN{print 1/3, 100/7, 1e6, 1e16, 2^53, -2^70, 0.1+0.2, 1234567.8, 1e-7}' f", 0, "0.333333 14.2857 1000000 10000000000000000 9007199254740992 -1180591620717411303424 0.3 1.23457e+06 1e-07\n"),
+        ("awk 'BEGIN{print sqrt(160), exp(1), log(10), sin(1), cos(1), atan2(1,1), log(0), exp(1000)}' f", 0, "12.6491 2.71828 2.30259 0.841471 0.540302 0.785398 -inf +inf\n"),
+        ("awk 'BEGIN{print sqrt(-1), log(-2)}' f", 0, "-nan -nan\n"),
+        ("awk 'BEGIN{x=exp(1000); print x-x, x*0, x%2, -log(-1); x-=x; print x}' f", 0, "-nan -nan -nan +nan\n-nan\n"),
+        ("awk '{s+=$4} END{print s, s/NR; printf \"%.2f|%d|%i|%s\\n\", s, s, s, s/NR}' f", 0, "4110.75 1027.69\n4110.75|4110|4110|1027.69\n"),
+        ("awk '{printf \"%-6s|%5d|%08.3f|%+d|%x|%X|%o|%e\\n\", $1, $2, $4, $2, $2, $2, $2, $4}' f", 0, "alice |   30|1200.500|+30|1e|1E|36|1.200500e+03\nbob   |   25|0900.000|+25|19|19|31|9.000000e+02\ncarol |   35|2000.250|+35|23|23|43|2.000250e+03\ndave  |   40|0010.000|+40|28|28|50|1.000000e+01\n"),
+        ("awk 'BEGIN{printf \"%c%c|%c|\\n\", \"hello\", 233, 65}' f", 0, "hé|A|\n"),
+        ("awk 'BEGIN{printf \"%d|%.2f|%s|%d\\n\", exp(1000), exp(1000), exp(1000), 1e22}' f", 0, "+inf|+inf|+inf|10000000000000000000000\n"),
+        ("awk 'BEGIN{printf \"%*d|%-*s|%.*f\\n\", 5, 42, 4, \"a\", 2, 3.14159}' f", 0, "   42|a   |3.14\n"),
+        ("awk 'BEGIN{x=sprintf(\"%03d-%s\", 7, \"z\"); print x, length(x)}' f", 0, "007-z 5\n"),
+        ("awk 'BEGIN{printf \"%.*c:%s|%*.*c:%s\\n\", 2, 65, \"end\", 4, 2, 65, \"end\"}' f", 0, "A:end|   A:end\n"),
+        ("awk 'BEGIN{printf \"%.*d:%s\\n\", 2, 1e30, \"end\"}' f", 0, "1000000000000000019884624838656:end\n"),
+        ("awk 'BEGIN{print tolower(\"ⅠİⒶ\"), toupper(\"ⅰⓐ\")}' f", 0, "ⅠiⒶ ⅰⓐ\n"),
+        ("awk '{print $1+0, ($1 ? \"t\" : \"f\"), ($1 == 0), ($1 == \"1e2\")}' w", 0, "10 t 0 0\n3 t 0 0\n-1 t 0 0\n100 t 0 1\n0 t 0 0\n0.5 t 0 0\n"),
+        ("awk '{print ($2 < 100), ($2 < \"100\"), ($2 == \"30\"), ($2 == 30.0)}' f", 0, "1 0 1 1\n1 0 0 0\n1 0 0 0\n1 0 0 0\n"),
+        ("awk '{$2 = $2 + 1; print}' f", 0, "alice 31 NY 1200.5\nbob 26 LA 900\ncarol 36 NY 2000.25\ndave 41 SF 10\n"),
+        ("awk '{$6 = \"new\"; print; print NF}' f", 0, "alice 30 NY 1200.5  new\n6\nbob 25 LA 900  new\n6\ncarol 35 NY 2000.25  new\n6\ndave 40 SF 10  new\n6\n"),
+        ("awk '{NF = 2; print; NF += 2; print $0 \"|\"}' f", 0, "alice 30\nalice 30  |\nbob 25\nbob 25  |\ncarol 35\ncarol 35  |\ndave 40\ndave 40  |\n"),
+        ("awk 'BEGIN{OFS=\"-\"} {$1=$1; print}' w", 0, "10-9\n3-4\n-1-+2\n1e2-100\n0x10-16\n.5-5.\n"),
+        ("awk 'BEGIN{OFS=\":\"; x=\"p q\"; $0=x; print NF, $2; $3=\"r\"; print; NF=1; print}' f", 0, "2:q\np:q:r\np\n"),
+        ("awk 'BEGIN{ORS=\";\"} {print $1}' f", 0, "alice;bob;carol;dave;"),
+        ("awk -v ORS='|' -v OFS='\\t' '{print $1, $2}' f", 0, "alice\t30|bob\t25|carol\t35|dave\t40|"),
+        ("awk 'BEGIN{RS=\";\"} {print NR \"<\" $0 \">\" NF}' crlf", 0, "1<a>1\n2<b\nc>2\n3<d\n>1\n"),
+        ("awk 'BEGIN{RS=\",\"; ORS=\"|\"} 1' csv", 0, "name|qty|price\napple|3|0.5\npear|10|1.25\n|0|\n|"),
+        ("awk -v RS=e '{print NF, $1}' g", 0, "3 bob\n3 d\n1 z\n"),
+        ("awk -F, '{print NF, $2}' csv", 0, "3 qty\n3 3\n3 10\n3 0\n"),
+        ("awk -F '\\t' '{print NF, $2}' w", 0, "1 \n2 4  \n1 \n1 \n1 \n1 \n"),
+        ("awk -F ' ' '{print NF, $1}' w", 0, "2 10\n2 3\n2 -1\n2 1e2\n2 0x10\n2 .5\n"),
+        ("awk -F '[|+]' '{print NF, $2}' re", 0, "1 \n1 \n1 \n1 \n2 1\n"),
+        ("awk -F . '{print NF, $1}' re", 0, "2 a\n1 axb\n1 [x]\n1 ^y\n1 1+1\n"),
+        ("awk -v FS=, '{print NF, $2}' csv", 0, "3 qty\n3 3\n3 10\n3 0\n"),
+        ("awk 'BEGIN{FS=\"[,;]\"} {print NF}' csv", 0, "3\n3\n3\n3\n"),
+        ("awk '{print length, length($1), length()}' f", 0, "18 5 18\n13 3 13\n19 5 19\n13 4 13\n"),
+        ("awk 'length > 12' f", 0, "alice 30 NY 1200.5\nbob 25 LA 900\ncarol 35 NY 2000.25\ndave 40 SF 10\n"),
+        ("awk '{seen[$3]++} END{print length(seen), length(never)}' f", 0, "3 0\n"),
+        ("awk 'BEGIN{ if (a[\"x\"] == \"\") n = 1; print length(a), (\"x\" in a), n }' f", 0, "1 1 1\n"),
+        ("awk 'END{print FILENAME, NR, FNR, NF, $0}' f", 0, "f 4 4 4 dave 40 SF 10\n"),
+        ("awk 'BEGIN{print FILENAME \"|\" RSTART \"|\" RLENGTH + 0}' f", 0, "|0|0\n"),
+        ("awk 'BEGIN{print match(\"foobar\", /o+/), RSTART, RLENGTH; print match(\"x\", /z/), RSTART, RLENGTH}' f", 0, "2 2 2\n0 0 -1\n"),
+        ("awk '{ if (match($0, /[0-9]+\\.[0-9]+/)) print substr($0, RSTART, RLENGTH) }' f", 0, "1200.5\n2000.25\n"),
+        ("awk 'BEGIN{print substr(\"hello\",0,2), substr(\"hello\",-1,4), substr(\"hello\",9), substr(\"hello\",1.5,1.5) \"|\"}' f", 0, "he hell  h|\n"),
+        ("awk '{print toupper($1), tolower($3), substr($1,2,3), index($0,\"N\")}' f", 0, "ALICE ny lic 10\nBOB la ob 0\nCAROL ny aro 10\nDAVE sf ave 0\n"),
+        ("awk 'BEGIN{n=split(\"a:b::c\", x, \":\"); print n, x[1], x[3] \"|\", x[4]; print split(\"  a  b \", y), y[1]}' f", 0, "4 a | c\n2 a\n"),
+        ("awk 'BEGIN{s=\"aaa\"; print sub(/a/, \"b\", s), s; print gsub(/a/, \"[&]\", s), s}' f", 0, "1 baa\n2 b[a][a]\n"),
+        ("awk '{$1=\"a b\"; sub(/zz/,\"\"); print NF, $0; gsub(/qq/, \"x\", $2); print NF}' f", 0, "4 a b 30 NY 1200.5\n4\n4 a b 25 LA 900\n4\n4 a b 35 NY 2000.25\n4\n4 a b 40 SF 10\n4\n"),
+        ("awk 'BEGIN{s=\"abc\"; gsub(/x*/, \"-\", s); print s; s=\"abc\"; gsub(/b*/, \"-\", s); print s}' f", 0, "-a-b-c-\n-a-c-\n"),
+        ("awk 'BEGIN{x=\"a\\nb\"; print (x ~ /a.b/), (x ~ /a$/), (x ~ /^b/)}' f", 0, "1 0 0\n"),
+        ("awk '$0 ~ \"a\\\\.b\" {print \"dot\", $0} /[\\]]/ {print \"br\"}' re", 0, "dot a.b\nbr\n"),
+        ("awk '/a\\.b/ || /^\\[x\\]$/ || /\\^y/ || /1\\+1/' re", 0, "a.b\n[x]\n^y\n1+1\n"),
+        ("awk '{gsub(/[[:space:]]+/, \"_\"); print}' w", 0, "10_9\n_3_4_\n-1_+2\n1e2_100\n0x10_16\n.5_5.\n"),
+        ("awk '!seen[$3]++ {print $3}' f", 0, "NY\nLA\nSF\n"),
+        ("awk '{a[NR]=$0} END{for(i=NR;i>0;i--) print a[i]}' f", 0, "dave 40 SF 10\ncarol 35 NY 2000.25\nbob 25 LA 900\nalice 30 NY 1200.5\n"),
+        ("awk 'NR==FNR{a[$1]; next} {print}' g", 0, ""),
+        ("awk '/bob/,/carol/ {n++} END{print n}' f", 0, "2\n"),
+        ("awk '$2 > 26 &&\n$2 < 40 ||\n$1 == \"dave\" { print $1 }' f", 0, "alice\ncarol\ndave\n"),
+        ("awk 'BEGIN{i=0; while (i<5) { i++; if (i==2) continue; if (i==4) break; print i } }' f", 0, "1\n3\n"),
+        ("awk '{exit 3} END{exit}' f", 3, ""),
+        ("awk 'BEGIN{exit 2} END{print \"end\"}' f", 2, "end\n"),
+        ("awk '{print $(NF-9)}' f", 2, ""),
+        ("awk 'BEGIN{ a = b = 5; a += b += 2; print a, b; print -2^2, !0 + 1, 2^-1, 2^3^2, -7 % 3 }' f", 0, "12 7\n-4 2 0.5 512 -1\n"),
+        ("awk 'BEGIN{print 1/0}' f", 2, ""),
+        ("awk 'BEGIN{ x[1,\"a\"] = 2; if ((1,\"a\") in x) print \"yes\"; delete x[1,\"a\"]; print length(x) }' f", 0, "yes\n0\n"),
+        ("awk '{print} END{print NR}' empty", 0, "0\n"),
+        ("awk 'BEGIN{print tolower(\"\u{130}\u{3a3}A\") \"\\303\\251\"}' f", 0, "i\u{3c3}a\u{e9}\n"),
+        ("awk 'BEGIN{printf \"%5000s|\", \"x\"}' f | wc -c", 0, "5001\n"),
+    ];
+
+    #[tokio::test]
+    async fn awk_native_results_match_recorded_gawk() {
+        let dir = std::env::temp_dir().join(format!("fastsh_awk_table_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("f"),
+            "alice 30 NY 1200.5\nbob 25 LA 900\ncarol 35 NY 2000.25\ndave 40 SF 10\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("w"),
+            "10 9\n  3\t4  \n-1 +2\n1e2 100\n0x10 16\n.5 5.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("csv"),
+            "name,qty,price\napple,3,0.5\npear,10,1.25\n,0,\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("re"), "a.b\naxb\n[x]\n^y\n1+1\n").unwrap();
+        std::fs::write(dir.join("g"), "bob x\nzed y\nalice z\n").unwrap();
+        std::fs::write(dir.join("crlf"), "a;b\r\nc;d\r\n").unwrap();
+        std::fs::write(dir.join("empty"), "").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let mut wrong = Vec::new();
+        for (cmd, code, stdout) in AWK_RECORDED {
+            let r = crate::shell::run_command(cmd, Some(&cwd), None)
+                .await
+                .unwrap();
+            if r.stderr.contains("falling back") {
+                wrong.push(format!("{cmd}: handed over"));
+            } else if (r.exit_code, r.stdout.as_str()) != (*code, *stdout) {
+                wrong.push(format!(
+                    "{cmd}: exit {} {:?}, gawk {code} {stdout:?}",
+                    r.exit_code, r.stdout
+                ));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn awk_hands_over_what_it_does_not_run_like_gawk() {
+        let programs = [
+            "function f(){return 1} BEGIN{print f()}",
+            "{for (k in a) print k}",
+            "{getline; print}",
+            "BEGIN{\"date\" | getline d; print d}",
+            "{print | \"sort\"}",
+            "BEGIN{system(\"echo\")}",
+            "BEGIN{print rand()}",
+            "BEGIN{srand(1)}",
+            "BEGIN{print gensub(/a/,\"b\",\"g\",\"a\")}",
+            "BEGIN{print strftime()}",
+            "BEGIN{print systime()}",
+            "BEGIN{print ENVIRON[\"HOME\"]}",
+            "BEGIN{print ARGC}",
+            "BEGIN{print ARGV[0]}",
+            "BEGIN{OFMT=\"%.2f\"; print 1.234}",
+            "BEGIN{CONVFMT=\"%.2f\"}",
+            "BEGIN{IGNORECASE=1} /a/",
+            "BEGIN{RS=\"\"} {print}",
+            "BEGIN{RS=\"ab\"} {print}",
+            "BEGIN{FS=\"\"} {print NF}",
+            "{FS=$1} {print NF}",
+            "{print RT}",
+            "BEGIN{print PROCINFO[\"pid\"]}",
+            "BEGIN{FIELDWIDTHS=\"1 2\"} {print $1}",
+            "BEGIN{SYMTAB[\"x\"]=1}",
+            "BEGIN{do { } while (0)}",
+            "BEGIN{switch (1) { case 1: break }}",
+            "{nextfile}",
+            "BEGINFILE{print}",
+            "ENDFILE{print}",
+            "BEGIN{close(\"x\")}",
+            "BEGIN{fflush()}",
+            "BEGIN{printf \"%g\\n\", 1}",
+            "BEGIN{printf \"%s\"}",
+            "BEGIN{printf \"% e\", 1.5}",
+            "BEGIN{printf \"%#.0f\", 1}",
+            "BEGIN{printf \"%#.0o\", 0}",
+            "BEGIN{printf \"%.5000f\", 1}",
+            "BEGIN{printf \"%2000000s\", 1}",
+            "BEGIN{printf \"%s\", \"\\777\"}",
+            "BEGIN{if (0 ~ /\"/) print 0; print \"\\777\"}",
+            "BEGIN{print \"\\777\"} # a \" in a comment",
+            "BEGIN{print \"a\\377\"}",
+            "BEGIN{print \"\\xe9\"}",
+            "BEGIN{f=\"%d\"; printf f, 1}",
+            "BEGIN{print sprintf(\"%'d\", 1)}",
+            "BEGIN{re=\"a\"; if (\"a\" ~ re) print}",
+            "BEGIN{re=\"a\"; gsub(re, \"b\")}",
+            "BEGIN{gsub(/a|ab/, \"x\")}",
+            "/\\bx/",
+            "/[\\d]/",
+            "/\\y/",
+            "BEGIN{gsub(/a/, \"\\\\1\")}",
+            "BEGIN{split(\"abc\", a, \"\")}",
+            "BEGIN{print substr(\"a\")}",
+            "BEGIN{print match(\"a\", /a/, m)}",
+            "BEGIN{print log}",
+            "BEGIN{print toupper}",
+            "BEGIN{print and(1,2)}",
+            "BEGIN{print strtonum(\"0x1\")}",
+            "BEGIN{print isarray(a)}",
+            "BEGIN{x=1; x[1]=2}",
+            "BEGIN{print 0x10}",
+            "BEGIN{print 010}",
+            "BEGIN{NR=5; print NR}",
+            "BEGIN{FILENAME=\"a\"}",
+            "BEGIN{next}",
+            "BEGIN{print 2**3}",
+            "BEGIN{ \"unterminated }",
+            "BEGIN{print (1}",
+            "{",
+            "@include \"x\"",
+        ];
+        let command_lines: &[&[&str]] = &[
+            &["-f", "p.awk"],
+            &["{print}", "x=1"],
+            &["-v", "OFMT=%d", "{print}"],
+            &["-v", "IGNORECASE=1", "{print}"],
+            &["-v", "bad", "{print}"],
+            &["-F", "", "{print}"],
+            &["-F", "t", "{print}"],
+            &["--posix", "{print}"],
+            &["-W", "version", "{print}"],
+        ];
+        let kept: Vec<String> = programs
+            .iter()
+            .map(|p| vec![p.to_string()])
+            .chain(
+                command_lines
+                    .iter()
+                    .map(|c| c.iter().map(|a| a.to_string()).collect()),
+            )
+            .filter(|args| awk_needs_real(args).is_none())
+            .map(|args| args.join(" "))
+            .collect();
+        assert!(kept.is_empty(), "run natively: {kept:#?}");
+    }
+
+    #[tokio::test]
+    async fn awk_without_a_host_awk_refuses_what_it_cannot_run_and_writes_nothing() {
+        let dir = std::env::temp_dir().join(format!("fastsh_awk_fenced_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let cmd = "awk 'BEGIN { print \"a\"; print \"b\" > \"out.txt\"; system(\"echo c\") }'";
+        let r = crate::shell::run_command_with_root(cmd, Some(&cwd), None, Some(&dir))
+            .await
+            .unwrap();
+        let wrote = dir.join("out.txt").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((r.exit_code, r.stdout.as_str()), (2, ""), "{}", r.stderr);
+        assert!(r.stderr.contains("no other awk is available"), "{}", r.stderr);
+        assert!(!wrote);
     }
 }

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
@@ -32,6 +33,13 @@ pub fn configured_max_output_bytes(default_bytes: usize) -> usize {
     env_max_output_bytes().unwrap_or(default_bytes)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolKind {
+    Run,
+    Batch,
+    Session,
+}
+
 /// Returns the default MCP wire MTU for a normalized client slug.
 /// Confirmed large-window hosts (`claude-code`, `claude-desktop`, `codex`, `cursor`)
 /// get `16,384 B`; Antigravity and unknown/unidentified clients default conservatively
@@ -60,7 +68,6 @@ pub(crate) fn json_escaped_len(s: &str) -> usize {
 /// Returns the Antigravity JSON-escaped wire byte ceiling (`Some(9200)`) when `raw_cap` is
 /// enabled and at or below the default conservative `8,800 B` cap, or `None` when capping is
 /// disabled (`0`) or the caller explicitly requested `> 8,800 B`.
-#[allow(dead_code)]
 pub(crate) fn antigravity_wire_cap(raw_cap: usize) -> Option<usize> {
     if raw_cap > 0 && raw_cap <= DEFAULT_CONSERVATIVE_MCP_MTU_BYTES {
         Some(ANTIGRAVITY_MAX_WIRE_BYTES)
@@ -69,7 +76,6 @@ pub(crate) fn antigravity_wire_cap(raw_cap: usize) -> Option<usize> {
     }
 }
 
-#[allow(dead_code)]
 fn max_prefix_within_wire_budget(s: &str, limit_wire: usize) -> usize {
     let mut used = 0usize;
     for (idx, ch) in s.char_indices() {
@@ -84,7 +90,6 @@ fn max_prefix_within_wire_budget(s: &str, limit_wire: usize) -> usize {
     s.len()
 }
 
-#[allow(dead_code)]
 fn trim_utf8_fence_safe_to_wire_budget(text: &str, max_wire_bytes: usize) -> String {
     if max_wire_bytes == 0 {
         return String::new();
@@ -122,7 +127,6 @@ fn trim_utf8_fence_safe_to_wire_budget(text: &str, max_wire_bytes: usize) -> Str
 
 /// Converges `render(budget)` in up to 3 passes so `json_escaped_len(&out) <= max_wire_bytes`
 /// without penalizing clean prose, with a UTF-8 + code-fence-safe final trim guarantee.
-#[allow(dead_code)]
 pub(crate) fn enforce_wire_budget<F: FnMut(usize) -> String>(
     raw_cap: usize,
     max_wire_bytes: usize,
@@ -164,6 +168,34 @@ pub(crate) fn enforce_wire_budget<F: FnMut(usize) -> String>(
         }
     }
     trim_utf8_fence_safe_to_wire_budget(&out, max_wire_bytes)
+}
+
+/// Turn-cost budget planner shared across `run`, `run_batch`, and `session`.
+/// - Explicit `max_output_bytes` always wins (`0` = unlimited).
+/// - `FASTSH_MAX_OUTPUT_BYTES` env override wins next.
+/// - Base cap is `host_default_run_mtu(client)` for all 3 tools.
+/// - Exact-intent lift (`2x` = `32,768 B`) applies ONLY to exact-read commands (`Slice` / `ExactRead`,
+///   or batches where every job is exact-read) on 16 KB hosts; 8,800 B hosts never lift.
+pub fn plan_budget(
+    client: &str,
+    tool: ToolKind,
+    all_exact_read: bool,
+    explicit: Option<usize>,
+    env_override: Option<usize>,
+) -> usize {
+    if let Some(cap) = explicit {
+        return cap;
+    }
+    if let Some(cap) = env_override {
+        return cap;
+    }
+    let base = host_default_run_mtu(client);
+    match tool {
+        ToolKind::Run | ToolKind::Batch if all_exact_read && base >= DEFAULT_RUN_MAX_OUTPUT_BYTES => {
+            base.saturating_mul(2)
+        }
+        _ => base,
+    }
 }
 
 fn is_fastsh_overflow_filename(name: &str) -> bool {
@@ -227,11 +259,122 @@ fn gc_overflow_files_in_dir(dir: &std::path::Path, max_age_secs: u64, max_files:
     }
 }
 
+pub fn save_overflow_file_registered(
+    text: &str,
+) -> Result<(PathBuf, Option<u64>, usize, usize), std::io::Error> {
+    save_overflow_file_registered_with_writer(|w| w.write_all(text.as_bytes()))
+}
+
+/// Saves `text` without an `@N` handle: for internal files such as `$FILE_<id>` job inputs.
 pub fn save_overflow_file(text: &str) -> Result<PathBuf, std::io::Error> {
     save_overflow_file_with_writer(|w| w.write_all(text.as_bytes()))
 }
 
-/// Creates a unique spill file and streams its content through `write_fn`, so callers with
+/// Path, `@N` handle, bytes and lines of one saved full output.
+type SavedSpill = (PathBuf, Option<u64>, usize, usize);
+
+thread_local! {
+    /// `Some` while one tool result is being rendered; holds the file it already saved.
+    static SHARED_SPILL: RefCell<Option<Option<SavedSpill>>> = const { RefCell::new(None) };
+}
+
+/// Runs every render pass of ONE tool result (budget retries included) so that they all point at
+/// the same saved file and `@N` handle instead of saving the full output again on each pass.
+pub(crate) fn with_shared_spill<T>(render: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Option<SavedSpill>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHARED_SPILL.set(self.0.take());
+        }
+    }
+    let _restore = Restore(SHARED_SPILL.replace(Some(None)));
+    render()
+}
+
+/// Renders a tool result within `cap` raw bytes and, for conservative caps, within the
+/// JSON-escaped wire ceiling (see [`antigravity_wire_cap`]).
+pub(crate) fn render_within_wire<F: FnMut(usize) -> FormattedOutput>(
+    cap: usize,
+    mut render: F,
+) -> FormattedOutput {
+    with_shared_spill(|| {
+        let mut out = render(cap);
+        if let Some(wire_cap) = antigravity_wire_cap(cap) {
+            if json_escaped_len(&out.text) > wire_cap {
+                let mut spilled = out.spilled;
+                out.text = enforce_wire_budget(cap, wire_cap, |b| {
+                    let pass = render(b);
+                    spilled |= pass.spilled;
+                    pass.text
+                });
+                out.spilled = spilled;
+                out.sent_bytes = out.text.len();
+            }
+        }
+        out
+    })
+}
+
+/// Streams content into a unique spill file and registers it as an `@N` handle.
+/// Returns `(path, handle, bytes, lines)`.
+pub fn save_overflow_file_registered_with_writer<F>(
+    write_fn: F,
+) -> Result<(PathBuf, Option<u64>, usize, usize), std::io::Error>
+where
+    F: FnOnce(&mut dyn Write) -> Result<(), std::io::Error>,
+{
+    if let Some(saved) = SHARED_SPILL.with_borrow(|s| s.clone().flatten()) {
+        return Ok(saved);
+    }
+    let mut bytes = 0usize;
+    let mut newlines = 0usize;
+    let mut open_line = false;
+    let path = save_overflow_file_with_writer(|w| {
+        let mut counted = CountingWriter {
+            inner: w,
+            bytes: 0,
+            newlines: 0,
+            open_line: false,
+        };
+        write_fn(&mut counted)?;
+        (bytes, newlines, open_line) = (counted.bytes, counted.newlines, counted.open_line);
+        Ok(())
+    })?;
+    let id = crate::ledger::register_spill(path.clone());
+    let saved = (path, id, bytes, newlines + usize::from(open_line));
+    SHARED_SPILL.with_borrow_mut(|s| {
+        if let Some(slot) = s.as_mut() {
+            *slot = Some(saved.clone());
+        }
+    });
+    Ok(saved)
+}
+
+struct CountingWriter<'a> {
+    inner: &'a mut dyn Write,
+    bytes: usize,
+    newlines: usize,
+    open_line: bool,
+}
+
+impl Write for CountingWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        let done = &buf[..n];
+        self.bytes += n;
+        self.newlines += memchr::memchr_iter(b'\n', done).count();
+        if let Some(&last) = done.last() {
+            self.open_line = last != b'\n';
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Creates a unique file and streams its content through `write_fn`, so callers with
 /// several pieces (stdout + stderr, batch jobs) never render a full-body copy just to spill it.
 pub fn save_overflow_file_with_writer<F>(write_fn: F) -> Result<PathBuf, std::io::Error>
 where
@@ -1214,6 +1357,54 @@ pub(crate) fn truncate_head_tail_strict(text: &str, max_bytes: usize, note: &str
     fit_head_tail_with_note(text, max_bytes, note)
 }
 
+fn close_unclosed_fence_str(s: &str) -> std::borrow::Cow<'_, str> {
+    if let Some((_, close)) = scan_unclosed_fence(s) {
+        let trimmed = s.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            std::borrow::Cow::Owned(close)
+        } else {
+            std::borrow::Cow::Owned(format!("{trimmed}\n{close}"))
+        }
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
+fn close_unclosed_fence(s: String) -> String {
+    match close_unclosed_fence_str(&s) {
+        Cow::Borrowed(_) => s,
+        Cow::Owned(closed) => closed,
+    }
+}
+
+/// Strict final envelope guard for error messages, session envelopes, and lists:
+/// enforces valid UTF-8, balanced Markdown fences, and `len() <= max_bytes` (when > 0)
+/// without creating spill files for tiny envelopes. Caps at or below the conservative MTU also
+/// stay within the JSON-escaped wire ceiling (see [`antigravity_wire_cap`]).
+pub fn cap_strict_envelope(text: String, max_bytes: usize) -> String {
+    let capped = cap_strict_envelope_raw(text, max_bytes);
+    match antigravity_wire_cap(max_bytes) {
+        Some(wire_cap) if json_escaped_len(&capped) > wire_cap => {
+            trim_utf8_fence_safe_to_wire_budget(&capped, wire_cap)
+        }
+        _ => capped,
+    }
+}
+
+fn cap_strict_envelope_raw(text: String, max_bytes: usize) -> String {
+    let cleaned = strip_ansi(&text);
+    if max_bytes == 0 {
+        return close_unclosed_fence_str(&cleaned).into_owned();
+    }
+    if cleaned.len() <= max_bytes {
+        let closed = close_unclosed_fence_str(&cleaned);
+        if closed.len() <= max_bytes {
+            return closed.into_owned();
+        }
+    }
+    fit_head_utf8_fence_safe(&cleaned, max_bytes)
+}
+
 pub fn cap_mcp_output(text: String, max_bytes: usize) -> String {
     // No ESC byte: reuse the owned input instead of copying it.
     let cleaned = if text.as_bytes().contains(&0x1b) {
@@ -1221,14 +1412,28 @@ pub fn cap_mcp_output(text: String, max_bytes: usize) -> String {
     } else {
         text
     };
-    if max_bytes == 0 || cleaned.len() <= max_bytes {
-        return cleaned;
+    if max_bytes == 0 {
+        return close_unclosed_fence(cleaned);
     }
-    let saved_note = match save_overflow_file(&cleaned) {
-        Ok(p) => format!(
-            "full output saved to: {} — inspect with rg/head/slice",
-            p.display()
-        ),
+    if cleaned.len() <= max_bytes {
+        let closed = close_unclosed_fence_str(&cleaned);
+        if closed.len() <= max_bytes {
+            return closed.into_owned();
+        }
+        return fit_head_utf8_fence_safe(&cleaned, max_bytes);
+    }
+    let saved_note = match save_overflow_file_registered(&cleaned) {
+        Ok((p, Some(id), bytes, lines)) => {
+            let total_lines = lines.max(1);
+            let end = 200usize.min(total_lines);
+            format!(
+                "spilled {bytes}B, {lines} lines → @{id} · next: slice @{id}:1-{end} · grep: rg -n PAT @{id} · file: {}",
+                p.display()
+            )
+        }
+        Ok((p, None, bytes, lines)) => {
+            format!("spilled {bytes}B, {lines} lines · file: {}", p.display())
+        }
         Err(e) => format!("failed to save full output: {e}"),
     };
     truncate_head_tail_strict(&cleaned, max_bytes, &saved_note)
@@ -1261,6 +1466,10 @@ impl OutputCodec {
             self,
             OutputCodec::Slice | OutputCodec::Search | OutputCodec::ExactRead { .. }
         )
+    }
+
+    pub(crate) fn is_exact_read(&self) -> bool {
+        matches!(self, OutputCodec::Slice | OutputCodec::ExactRead { .. })
     }
 
     fn preserve_warnings(&self) -> bool {
@@ -1933,6 +2142,42 @@ impl<'a> StreamBody<'a> {
     }
 }
 
+/// Lines of the cached document that come before `body`, the part a filtered `fetch`
+/// (`--section`, `--lines`) printed, so jump hints name lines of the document. 0 if `body` is
+/// not a run of document lines (`--find`, `--query`) or its place is ambiguous.
+fn filtered_line_offset(src: &SourceRef, body: &str) -> usize {
+    const PROBE_LINES: usize = 64;
+    let Some(full) = web::read_cached_display_body(
+        &src.url,
+        src.kind == "raw",
+        src.keep_links,
+        src.cache_path.as_deref(),
+    ) else {
+        return 0;
+    };
+    let shown = ["\n\n[showing lines ", "\n\n[truncated at "]
+        .iter()
+        .filter_map(|note| body.rfind(note))
+        .min()
+        .map_or(body, |end| &body[..end]);
+    let doc: Vec<&str> = full.lines().collect();
+    let part: Vec<&str> = shown.lines().collect();
+    if part.is_empty() || part.len() > doc.len() {
+        return 0;
+    }
+    let probe = &part[..part.len().min(PROBE_LINES)];
+    let mut starts: Vec<usize> = (0..=doc.len() - part.len())
+        .filter(|&at| doc[at..].starts_with(probe))
+        .collect();
+    if starts.len() > 1 {
+        starts.retain(|&at| doc[at..].starts_with(&part));
+    }
+    match starts[..] {
+        [only] => only,
+        _ => 0,
+    }
+}
+
 pub(crate) fn render_source_ref(src: &SourceRef, body: &str, budget: usize) -> String {
     let hint = JumpHint::Web {
         url: src.url.clone(),
@@ -1953,10 +2198,16 @@ pub(crate) fn render_source_ref(src: &SourceRef, body: &str, budget: usize) -> S
                 digest::extract_query_chunks(body, q, budget, kind_hint, 0, &hint)
             }
         } else {
-            digest::extract_query_chunks(body, q, budget, kind_hint, 0, &hint)
+            let offset = filtered_line_offset(src, body);
+            digest::extract_query_chunks(body, q, budget, kind_hint, offset, &hint)
         }
     } else {
-        digest::smart_digest(body, budget, kind_hint, 0, &hint)
+        let offset = if src.filtered {
+            filtered_line_offset(src, body)
+        } else {
+            0
+        };
+        digest::smart_digest(body, budget, kind_hint, offset, &hint)
     };
     if budget > 0 && rendered.len() > budget {
         fit_utf8_fence_safe(&rendered, budget, CutMode::HeadTail)
@@ -2009,18 +2260,25 @@ pub fn format_capped_run_measured_for_cmd(
     let raw_bytes = body_len + sep_len + timing_footer.len();
 
     if max_bytes == 0 || raw_bytes <= max_bytes {
-        let mut text = streams.render_combined();
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
+        let body_raw = streams.render_combined();
+        let body_closed = close_unclosed_fence_str(&body_raw);
+        let need_sep = !body_closed.is_empty() && !body_closed.ends_with('\n');
+        let total_len = body_closed.len() + usize::from(need_sep) + timing_footer.len();
+        if max_bytes == 0 || total_len <= max_bytes {
+            let mut text = String::with_capacity(total_len);
+            text.push_str(&body_closed);
+            if need_sep {
+                text.push('\n');
+            }
+            text.push_str(&timing_footer);
+            let sent_bytes = text.len();
+            return FormattedOutput {
+                text,
+                raw_bytes,
+                sent_bytes,
+                spilled: false,
+            };
         }
-        text.push_str(&timing_footer);
-        let sent_bytes = text.len();
-        return FormattedOutput {
-            text,
-            raw_bytes,
-            sent_bytes,
-            spilled: false,
-        };
     }
 
     let is_web_source = out.source_ref.is_some();
@@ -2081,11 +2339,23 @@ pub fn format_capped_run_measured_for_cmd(
     }
 }
 
-fn spill_footer_for_hint(hint: &JumpHint) -> String {
+fn spill_footer_for_hint(hint: &JumpHint, next_start: usize) -> String {
     match hint {
         JumpHint::SpillFile {
             path,
             is_batch: false,
+            handle: Some(id),
+            bytes,
+            lines,
+        } => format!(
+            "\n{}",
+            crate::ledger::format_spill_footer(*id, *bytes, *lines, next_start, path)
+        ),
+        JumpHint::SpillFile {
+            path,
+            is_batch: false,
+            handle: None,
+            ..
         } => format!("\n[full output saved to: {path}]"),
         _ => String::new(),
     }
@@ -2364,9 +2634,10 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
         return format_exact_read_overflow(text, &ExactReadKind::Lines, None, budget, hint);
     }
 
-    let spill_footer = spill_footer_for_hint(hint);
+    let initial_spill_footer = spill_footer_for_hint(hint, 1);
     let cursor_cap = (budget / 4).clamp(96, 360);
-    let mut reserve = spill_footer.len() + cursor_cap.min(180) + 8;
+    let mut reserve = initial_spill_footer.len() + cursor_cap.min(180) + 8;
+    let mut fitting: Option<String> = None;
 
     for _ in 0..3 {
         let body_cap = budget.saturating_sub(reserve);
@@ -2424,19 +2695,26 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
                 take_lossless_line_prefix(&lines_with_eol[..trimmed_kept], body_cap);
             body = rebuilt;
         }
+        let spill_footer = spill_footer_for_hint(hint, eff_kept.saturating_add(1));
         let candidate = join_body_and_footer(&body, &cursor, &spill_footer);
         let footer_len = candidate.len().saturating_sub(body.len());
         if candidate.len() <= budget {
             // If we left noticeable slack because initial reserve was conservative, tighten once.
             let slack = budget - candidate.len();
-            if slack > 128 && reserve > footer_len + 6 {
+            if slack > 48 && reserve > footer_len + 6 {
                 reserve = footer_len + 6;
+                fitting = Some(candidate);
                 continue;
             }
             return candidate;
         }
         reserve = footer_len + 12;
     }
+    if let Some(candidate) = fitting {
+        return candidate;
+    }
+
+    let spill_footer = initial_spill_footer;
 
     let footer = if spill_footer.is_empty() {
         "[slice output truncated]".to_string()
@@ -2589,8 +2867,8 @@ fn format_search_overflow(text: &str, budget: usize, hint: &JumpHint) -> String 
     let lines: Vec<&str> = lines_with_eol.iter().map(|&(b, _)| b).collect();
     let total_lines = lines.len();
     let file_prefixed = is_grep_file_prefixed(&lines);
-    let spill_footer = spill_footer_for_hint(hint);
-    let usable = budget.saturating_sub(spill_footer.len());
+    let est_spill_footer = spill_footer_for_hint(hint, total_lines.max(1));
+    let usable = budget.saturating_sub(est_spill_footer.len());
     if usable < 48 {
         return fit_head_utf8_fence_safe(text, budget);
     }
@@ -2639,6 +2917,7 @@ fn format_search_overflow(text: &str, budget: usize, hint: &JumpHint) -> String 
     } else {
         ""
     };
+    let spill_footer = spill_footer_for_hint(hint, kept.saturating_add(1));
     let out = join_body_and_footer(&body, active_summary, &spill_footer);
     if out.len() > budget {
         let without_spill = join_body_and_footer(&body, active_summary, "");
@@ -3021,20 +3300,20 @@ fn format_exact_read_overflow(
     let lines_with_eol = split_lines_with_eol(text);
     let lines: Vec<&str> = lines_with_eol.iter().map(|&(b, _)| b).collect();
     let total_lines = lines.len();
-    let spill_footer = spill_footer_for_hint(hint);
+    let initial_spill_footer = spill_footer_for_hint(hint, total_lines.max(1));
 
     // Reserve `continue: slice` + spill path FIRST. Optional summary slack (`min(budget/5, 420)`)
     // is reserved only when the budget has comfortable room for real body content + base footer;
     // if the combined candidate overflows, the summary is ALWAYS dropped first.
     let summary_slack_cap = (budget / 5).min(420);
-    let base_reserve_est = spill_footer.len() + 96;
+    let base_reserve_est = initial_spill_footer.len() + 96;
     let mut want_summary = matches!(kind, ExactReadKind::Cat | ExactReadKind::Diff)
         && summary_slack_cap >= 64
         && budget >= base_reserve_est + summary_slack_cap + 64;
     let mut reserve = if want_summary {
         base_reserve_est + summary_slack_cap
     } else {
-        spill_footer.len() + 112
+        initial_spill_footer.len() + 112
     };
 
     for _ in 0..4 {
@@ -3042,12 +3321,13 @@ fn format_exact_read_overflow(
         if body_cap < 16 {
             if want_summary {
                 want_summary = false;
-                reserve = spill_footer.len() + 96;
+                reserve = initial_spill_footer.len() + 96;
                 continue;
             }
             break;
         }
         let (kept, body) = take_lossless_line_prefix(&lines_with_eol, body_cap);
+        let spill_footer = spill_footer_for_hint(hint, kept.saturating_add(1));
         let rem = total_lines.saturating_sub(kept);
         let base_marker = if rem == 0 {
             String::new()
@@ -3132,7 +3412,7 @@ fn format_exact_read_overflow(
     if let (ExactReadKind::Cat, Some(file)) = (kind, single_file) {
         let target = shell_quote_slice_target(file, 1, total_lines);
         let min_marker = format!("[truncated at L0/{total_lines} — continue: slice {target}]");
-        let min_with_spill = format!("{min_marker}{spill_footer}");
+        let min_with_spill = format!("{min_marker}{initial_spill_footer}");
         if min_with_spill.len() <= budget {
             return BudgetFrame {
                 header: "",
@@ -3149,7 +3429,7 @@ fn format_exact_read_overflow(
     BudgetFrame {
         header: "",
         body: text.trim_end_matches('\n'),
-        footer: &format!("\n[truncated]{spill_footer}"),
+        footer: &format!("\n[truncated]{initial_spill_footer}"),
     }
     .render(budget, CutMode::Head)
 }
@@ -3223,7 +3503,7 @@ fn digest_local_output_with_codec(
             } else {
                 fit_head_utf8_fence_safe(stderr_part, stderr_cap)
             };
-            let spill_footer = spill_footer_for_hint(hint);
+            let spill_footer = spill_footer_for_hint(hint, 1);
             let stdout_budget = budget.saturating_sub(
                 stderr_rendered.len() + marker.len() + spill_footer.len() + 2,
             );
@@ -3258,8 +3538,12 @@ fn digest_local_output_with_codec(
     }
 
     let is_build_log_cmd = matches!(codec, OutputCodec::BuildLog { .. });
-    let kind_hint = if exit_failed || is_build_log_cmd {
+    // "log" is only for known build and test tools. Any other failed command prints ordinary text
+    // whose start and end matter as much as its error lines.
+    let kind_hint = if is_build_log_cmd {
         Some("log")
+    } else if exit_failed {
+        Some("failed")
     } else {
         None
     };
@@ -3291,7 +3575,7 @@ fn digest_local_output_with_codec(
             let stdout_budget = budget.saturating_sub(stderr_rendered.len() + marker.len() + 2);
             let stdout_rendered = if stdout_part.len() <= stdout_budget {
                 stdout_part.trim_end_matches('\n').to_string()
-            } else if is_build_log_cmd || stdout_errs > 0 {
+            } else if is_build_log_cmd {
                 digest::digest_build_log_strict(
                     stdout_part,
                     stdout_budget,
@@ -3303,7 +3587,7 @@ fn digest_local_output_with_codec(
                 digest::smart_digest_with_policy(
                     stdout_part,
                     stdout_budget,
-                    kind_hint,
+                    kind_hint.or((stdout_errs > 0).then_some("failed")),
                     line_offset,
                     hint,
                     log_policy,
@@ -3351,7 +3635,7 @@ fn digest_local_output_with_codec(
             };
             let stderr_rendered = if stderr_part.len() <= stderr_budget && !fold_stderr_warns {
                 stderr_part.trim_end_matches('\n').to_string()
-            } else if is_build_log_cmd || exit_failed {
+            } else if is_build_log_cmd {
                 digest::digest_build_log_strict(
                     stderr_part,
                     stderr_budget,
@@ -3363,7 +3647,7 @@ fn digest_local_output_with_codec(
                 digest::smart_digest_with_policy(
                     stderr_part,
                     stderr_budget,
-                    Some("log"),
+                    Some("failed"),
                     stderr_line_offset,
                     stderr_hint,
                     stderr_policy,
@@ -3407,7 +3691,7 @@ fn digest_local_output_with_codec(
                     digest::smart_digest_with_policy(
                         stderr_part,
                         budget.saturating_sub(10),
-                        Some("log"),
+                        kind_hint.or(Some("failed")),
                         stderr_line_offset,
                         hint,
                         log_policy,
@@ -3451,10 +3735,11 @@ fn digest_local_output_with_codec(
     if let JumpHint::SpillFile {
         path,
         is_batch: false,
+        ..
     } = hint
     {
         if !rendered.contains(path.as_str()) {
-            let spill_line = format!("\n[full output saved to: {path}]");
+            let spill_line = spill_footer_for_hint(hint, 1);
             if rendered.len() + spill_line.len() <= budget {
                 rendered.push_str(&spill_line);
             } else if budget > spill_line.len() + 24 {
@@ -3489,13 +3774,16 @@ fn digest_for_run_with_codec(
         render_source_ref(src, &body, body_budget)
     } else {
         // Stream stdout/stderr straight into the spill file (no full-body render copy).
-        let hint = match save_overflow_file_with_writer(|w| {
+        let hint = match save_overflow_file_registered_with_writer(|w| {
             streams.write_combined_to(w)?;
             Ok(())
         }) {
-            Ok(p) => JumpHint::SpillFile {
+            Ok((p, id, bytes, lines)) => JumpHint::SpillFile {
                 path: p.display().to_string(),
                 is_batch: false,
+                handle: id,
+                bytes,
+                lines,
             },
             Err(_) => JumpHint::None,
         };
@@ -3902,6 +4190,7 @@ pub fn format_budgeted_batch_measured(
                 text.push_str("\n\n");
             }
             text.push_str(&headers[i]);
+            let body_start = text.len();
             if compact {
                 if let Some(k) = dup_of.get(i).copied().flatten() {
                     text.push_str(&format!("[same as #{}]\n", k + 1));
@@ -3911,16 +4200,28 @@ pub fn format_budgeted_batch_measured(
             } else {
                 streams_list[i].push_combined_into(&mut text);
             }
+            // Close a fence the job left open so it cannot swallow its footer or later jobs.
+            let closed = match close_unclosed_fence_str(&text[body_start..]) {
+                Cow::Owned(closed) => Some(closed),
+                Cow::Borrowed(_) => None,
+            };
+            if let Some(closed) = closed {
+                text.truncate(body_start);
+                text.push_str(&closed);
+                text.push('\n');
+            }
             text.push_str(&footers[i]);
         }
         text.push_str(&batch_footer);
-        let len = text.len();
-        return FormattedOutput {
-            text,
-            raw_bytes: full_uncollapsed_len.max(len),
-            sent_bytes: len,
-            spilled: false,
-        };
+        if total_budget == 0 || text.len() <= total_budget {
+            let len = text.len();
+            return FormattedOutput {
+                text,
+                raw_bytes: full_uncollapsed_len.max(len),
+                sent_bytes: len,
+                spilled: false,
+            };
+        }
     }
 
     // Record the exact 0-based line offset of each job body, then stream the raw output straight
@@ -3942,7 +4243,7 @@ pub fn format_budgeted_batch_measured(
         + footers.iter().map(|f| f.len()).sum::<usize>()
         + jobs.len().saturating_sub(1) * 2
         + batch_footer.len();
-    let spill_path = save_overflow_file_with_writer(|w| {
+    let spill_res = save_overflow_file_registered_with_writer(|w| {
         for i in 0..jobs.len() {
             if i > 0 {
                 w.write_all(b"\n\n")?;
@@ -3953,15 +4254,25 @@ pub fn format_budgeted_batch_measured(
         }
         w.write_all(batch_footer.as_bytes())
     });
-    let (spill_path_str, spill_note) = match &spill_path {
-        Ok(p) => {
+    let (spill_meta, footer_hint) = match &spill_res {
+        Ok((p, Some(id), bytes, lines)) => {
             let s = p.display().to_string();
-            (Some(s.clone()), format!("full batch saved to: {s}"))
+            let footer =
+                crate::ledger::format_batch_spill_footer(total_budget, raw_len, *lines, *id, &s);
+            (Some((s, Some(*id), *bytes, *lines)), footer)
         }
-        Err(e) => (None, format!("failed to save batch: {e}")),
+        Ok((p, None, bytes, lines)) => {
+            let s = p.display().to_string();
+            let footer = format!(
+                "[batch output capped at {total_budget}B from {raw_len}B, {lines} lines · file: {s}]"
+            );
+            (Some((s, None, *bytes, *lines)), footer)
+        }
+        Err(e) => (
+            None,
+            format!("[batch output capped at {total_budget}B from {raw_len}B — failed to save batch: {e}]"),
+        ),
     };
-    let footer_hint =
-        format!("[batch output capped at {total_budget}B from {raw_len}B — {spill_note}]");
 
     let calc_fixed_overhead = |hdrs: &[String]| -> usize {
         hdrs.iter().map(|h| h.len()).sum::<usize>()
@@ -3997,14 +4308,17 @@ pub fn format_budgeted_batch_measured(
         &exit_failed_flags,
     );
     let has_reservations = plan.reserved.iter().any(|&r| r > 0);
-    let hint = match spill_path_str {
-        Some(path) => JumpHint::SpillFile {
-            path,
+    let hint = match &spill_meta {
+        Some((p, id, bytes, lines)) => JumpHint::SpillFile {
+            path: p.clone(),
             is_batch: true,
+            handle: *id,
+            bytes: *bytes,
+            lines: *lines,
         },
         None => JumpHint::None,
     };
-    let render_body = |i: usize, share: usize| {
+    let render_open_body = |i: usize, share: usize| {
         if let Some(k) = dup_of.get(i).copied().flatten() {
             let marker = format!("[same as #{}]", k + 1);
             if share >= marker.len() {
@@ -4050,6 +4364,8 @@ pub fn format_budgeted_batch_measured(
         }
     };
 
+    let render_body = |i: usize, share: usize| close_unclosed_fence(render_open_body(i, share));
+
     // A tiny request can replace a larger default preview. Defer these bodies so
     // bytes left unused by line/UTF-8 truncation can top them up without taking
     // another job's grant or rendering a body twice.
@@ -4083,7 +4399,7 @@ pub fn format_budgeted_batch_measured(
     }
 
     let assembled = assemble_with(&headers, &capped_bodies, Some(&footer_hint));
-    if assembled.len() <= total_budget {
+    if assembled.len() <= total_budget && scan_unclosed_fence(&assembled).is_none() {
         let sent_bytes = assembled.len();
         return FormattedOutput {
             text: assembled,
@@ -4096,7 +4412,7 @@ pub fn format_budgeted_batch_measured(
     // Tight budget fallback 1: if reservations are active, trim only non-reserved headroom first
     // so reserved jobs stay intact before falling back to uniform compaction.
     if has_reservations {
-        let mut excess = assembled.len() - total_budget;
+        let mut excess = assembled.len().saturating_sub(total_budget);
         let mut trimmed = capped_bodies.clone();
         let mut trim_order: Vec<usize> = (0..trimmed.len())
             .filter(|&i| trimmed[i].len() > plan.reserved[i])
@@ -4125,7 +4441,7 @@ pub fn format_budgeted_batch_measured(
             excess = excess.saturating_sub(before_len.saturating_sub(trimmed[i].len()));
         }
         let retry_reserved = assemble_with(&headers, &trimmed, Some(&footer_hint));
-        if retry_reserved.len() <= total_budget {
+        if retry_reserved.len() <= total_budget && scan_unclosed_fence(&retry_reserved).is_none() {
             let sent_bytes = retry_reserved.len();
             return FormattedOutput {
                 text: retry_reserved,
@@ -4141,7 +4457,7 @@ pub fn format_budgeted_batch_measured(
         .iter()
         .enumerate()
         .map(|(i, b)| {
-            if (plan.reserved[i] > 0 && b.len() <= plan.reserved[i])
+            let shrunk = if (plan.reserved[i] > 0 && b.len() <= plan.reserved[i])
                 || (effective_body_lens[i] <= plan.alloc[i] && b.len() <= BATCH_MIN_VISIBLE_BYTES)
             {
                 b.clone()
@@ -4151,11 +4467,12 @@ pub fn format_budgeted_batch_measured(
                 truncate_head_tail_strict(b, 128, "")
             } else {
                 b.clone()
-            }
+            };
+            close_unclosed_fence_str(&shrunk).into_owned()
         })
         .collect();
     let retry = assemble_with(&headers, &compacted_bodies, Some(&footer_hint));
-    if retry.len() <= total_budget {
+    if retry.len() <= total_budget && scan_unclosed_fence(&retry).is_none() {
         let sent_bytes = retry.len();
         return FormattedOutput {
             text: retry,
@@ -4164,6 +4481,18 @@ pub fn format_budgeted_batch_measured(
             spilled: true,
         };
     }
+    let spill_note = match &spill_meta {
+        Some((p, Some(id), bytes, lines)) => {
+            let end = 200usize.min((*lines).max(1));
+            format!(
+                "spilled {bytes}B, {lines} lines → @{id} · next: slice @{id}:1-{end} · grep: rg -n PAT @{id} · file: {p}"
+            )
+        }
+        Some((p, None, bytes, lines)) => {
+            format!("spilled {bytes}B, {lines} lines · file: {p}")
+        }
+        None => footer_hint.clone(),
+    };
     let text = truncate_head_tail_strict(&assembled, total_budget, &spill_note);
     let sent_bytes = text.len();
     FormattedOutput {
@@ -4327,11 +4656,12 @@ mod tests {
         assert!(out.len() <= 4096, "got {}", out.len());
         assert!(out.contains("EXACT_SHORT_1"));
         assert!(out.contains("EXACT_SHORT_2"));
-        assert!(out.contains("full batch saved to:"));
+        assert!(out.contains("file: "));
+        assert!(out.contains("→ @"));
 
         // Clean up spill file
-        if let Some(start) = out.find("full batch saved to: ") {
-            let rest = &out[start + "full batch saved to: ".len()..];
+        if let Some(start) = out.find("file: ") {
+            let rest = &out[start + "file: ".len()..];
             let end = rest.find(']').unwrap_or(rest.len());
             let _ = std::fs::remove_file(rest[..end].trim());
         }
@@ -4539,8 +4869,8 @@ mod tests {
         assert!(rendered.contains("ReadDirectoryChangesW"));
 
         // Verify spill file L<s-e> offsets match exact lines in saved batch spill file
-        let marker = "full batch saved to: ";
-        let s_pos = rendered.find(marker).expect("missing batch spill marker") + marker.len();
+        let marker = "file: ";
+        let s_pos = rendered.rfind(marker).expect("missing batch spill marker") + marker.len();
         let e_pos = rendered[s_pos..].find(']').unwrap() + s_pos;
         let spill_path = PathBuf::from(rendered[s_pos..e_pos].trim());
         let spill_text = std::fs::read_to_string(&spill_path).unwrap();
@@ -4755,7 +5085,7 @@ mod tests {
         let formatted = format_capped_run(&run, 1800, false);
         assert!(formatted.len() <= 1800, "exceeded 1800B: {}", formatted.len());
         assert!(
-            formatted.contains("full output saved to:"),
+            formatted.contains("file: ") && formatted.contains("→ @"),
             "spill path dropped on short stdout + huge stderr:\n{formatted}"
         );
         assert!(
@@ -4763,9 +5093,9 @@ mod tests {
             "stderr error dropped:\n{formatted}"
         );
 
-        if let Some(start) = formatted.find("full output saved to: ") {
-            let rest = &formatted[start + "full output saved to: ".len()..];
-            let end = rest.find([' ', ']', '\n']).unwrap_or(rest.len());
+        if let Some(start) = formatted.rfind("file: ") {
+            let rest = &formatted[start + "file: ".len()..];
+            let end = rest.find([']', '\n']).unwrap_or(rest.len());
             let _ = std::fs::remove_file(rest[..end].trim());
         }
     }
@@ -5196,7 +5526,7 @@ mod tests {
             assert!(!out.contains("[build/test log"), "misclassified slice:\n{out}");
             assert!(out.contains("==> src/matcher.rs:1-400 (of 500) <=="));
             assert!(out.contains("1:     let line_001 ="));
-            assert!(out.contains("full output saved to:"), "missing spill path:\n{out}");
+            assert!(out.contains("file: ") && out.contains("→ @"), "missing spill path:\n{out}");
 
             // Verify contiguous lines 1..=last with zero gaps and exact cursor `next = last + 1`
             let mut last_seen = 0usize;
@@ -5253,10 +5583,10 @@ mod tests {
             boundary.push_str(&format!("{i}: let b = \"{}\";\n", "y".repeat(48)));
         }
         let b_run = mk_run(&boundary);
-        // Tight budget big enough for all of first.rs (~750B) + header of second.rs, not body of second.rs
-        let b_out = format_capped_run_for_cmd(&b_run, "slice src/first.rs:1-12 src/second.rs:10-200", 1_000, false);
+        // Tight budget big enough for all of first.rs (~750B) + cursors + spill handle footer, not body of second.rs
+        let b_out = format_capped_run_for_cmd(&b_run, "slice src/first.rs:1-12 src/second.rs:10-200", 1_080, false);
         cleanup_test_spill(&b_out);
-        assert!(b_out.len() <= 1_000, "got {}", b_out.len());
+        assert!(b_out.len() <= 1_080, "got {}", b_out.len());
         assert!(
             b_out.contains("12: let a ="),
             "first target lost:\n{b_out}"
@@ -5795,9 +6125,12 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
             !default_out.contains("12: line011"),
             "default equal split should spill the tail of slice 1:\n{default_out}"
         );
-        // Strip spill filename before comparing structural equality with Some(0).
+        // Strip the spill handle and filename before comparing structural equality with Some(0).
         let strip_spill_path = |s: &str| {
-            s.split("full batch saved to:").next().unwrap_or(s).to_string()
+            s.split("[batch output capped at")
+                .next()
+                .unwrap_or(s)
+                .to_string()
         };
         assert_eq!(strip_spill_path(&default_out), strip_spill_path(&zero_out));
 
@@ -5836,7 +6169,7 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
             "job 2 lost its preview:\n{job2_section}"
         );
         assert!(
-            reserved_out.contains("full batch saved to:"),
+            reserved_out.contains("[batch output capped at"),
             "missing batch spill footer:\n{reserved_out}"
         );
     }
@@ -6104,6 +6437,9 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
         let spill_hint = JumpHint::SpillFile {
             path: r"C:\Temp\fastsh-out-1-2-3.txt".into(),
             is_batch: false,
+            handle: None,
+            bytes: 0,
+            lines: 0,
         };
 
         // (a) Comfortable slack -> omitted outline summary appears alongside continue + spill.
@@ -6344,5 +6680,99 @@ diff --git a/migrations/02.sql b/migrations/02.sql
         assert!(kept.text.contains("fn main()"), "{}", kept.text);
         assert!(!kept.text.contains("--- map"), "{}", kept.text);
         assert!(!kept.spilled);
+    }
+
+    #[test]
+    fn short_and_unlimited_outputs_close_open_markdown_fences_before_footer() {
+        let open_run = mk_run("```rust\n");
+        for cap in [0usize, 128, 32, 16] {
+            let out = format_capped_run(&open_run, cap, false);
+            if cap > 0 {
+                assert!(out.len() <= cap, "run cap {cap} exceeded: {}B", out.len());
+            }
+            assert!(
+                scan_unclosed_fence(&out).is_none(),
+                "unclosed fence in run cap={cap}:\n{out}"
+            );
+        }
+        let balanced = mk_run("```rust\nlet x = 1;\n```\n");
+        let bal_out = format_capped_run(&balanced, 128, false);
+        assert_eq!(
+            bal_out.lines().filter(|l| l.trim().starts_with("```")).count(),
+            2
+        );
+
+        let jobs = vec![BatchJob {
+            id: None,
+            cmd: "echo fence".into(),
+            cwd: None,
+            timeout_ms: None,
+            after: vec![],
+            after_any: vec![],
+            reserve_output_bytes: None,
+        }];
+        let batch = BatchOutput {
+            results: vec![Ok(open_run)],
+            total_elapsed_ms: 1,
+        };
+        for cap in [0usize, 512, 64, 16] {
+            let out = format_budgeted_batch(&batch, &jobs, cap, false);
+            if cap > 0 {
+                assert!(out.len() <= cap, "batch cap {cap} exceeded: {}B", out.len());
+            }
+            assert!(
+                scan_unclosed_fence(&out).is_none(),
+                "unclosed fence in batch cap={cap}:\n{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn overflowing_filtered_fetch_names_lines_of_the_document() {
+        let cache_file =
+            std::env::temp_dir().join(format!("fastsh-render-off-{}.txt", std::process::id()));
+        let mut doc = String::from("# Guide\n\n");
+        for i in 0..400 {
+            doc.push_str(&format!(
+                "## Topic {i}\n\nText about subject number {i}, long enough to fill it.\n\n"
+            ));
+        }
+        std::fs::write(&cache_file, &doc).unwrap();
+        let lines: Vec<&str> = doc.lines().collect();
+        let src = SourceRef {
+            url: "https://docs.example.test/offset".into(),
+            cache_path: Some(cache_file.clone()),
+            kind: "md".into(),
+            query: None,
+            keep_links: false,
+            filtered: true,
+        };
+        for first in [1, 803] {
+            let body = format!(
+                "{}\n\n[showing lines {first}-1202 of {} — omit --lines for all]",
+                lines[first - 1..1202].join("\n"),
+                lines.len()
+            );
+            assert_eq!(filtered_line_offset(&src, &body), first - 1);
+            let out = render_source_ref(&src, &body, 1_800);
+            let mut seen = 0;
+            // Every "L<n>" jump target that names a topic must be that topic's line.
+            for row in out.lines().filter(|row| row.contains("Topic ")) {
+                let number_after = |mark: &str| -> Option<usize> {
+                    let rest = &row[row.find(mark)? + mark.len()..];
+                    let end = rest
+                        .find(|ch: char| !ch.is_ascii_digit())
+                        .unwrap_or(rest.len());
+                    rest[..end].parse().ok()
+                };
+                if let (Some(line), Some(topic)) = (number_after("L"), number_after("Topic ")) {
+                    assert_eq!(lines[line - 1], format!("## Topic {topic}"), "{out}");
+                    seen += 1;
+                }
+            }
+            assert!(seen > 0, "no line labels:\n{out}");
+        }
+        assert_eq!(filtered_line_offset(&src, "not in the document"), 0);
+        let _ = std::fs::remove_file(&cache_file);
     }
 }

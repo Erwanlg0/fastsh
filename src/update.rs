@@ -363,34 +363,10 @@ async fn stream_download_to_file(
 }
 
 fn replace_exe_atomic(tmp_exe: &Path, target_exe: &Path) -> Result<(), String> {
-    let pid = std::process::id();
-    let old_exe = target_exe.with_extension(format!("exe.old.{pid}"));
-    let _ = fs::remove_file(&old_exe);
-
-    let moved_old = if target_exe.exists() {
-        if let Err(e) = fs::rename(target_exe, &old_exe) {
-            return Err(format!(
-                "failed to rotate existing binary '{}': {e}",
-                target_exe.display()
-            ));
-        }
-        true
-    } else {
-        false
-    };
-
-    if let Err(e) = fs::rename(tmp_exe, target_exe) {
-        if moved_old {
-            let _ = fs::rename(&old_exe, target_exe);
-        }
-        return Err(format!(
-            "failed to install new binary '{}': {e}",
-            target_exe.display()
-        ));
-    }
-
-    if moved_old {
-        let _ = fs::remove_file(&old_exe);
+    // One installer at a time, with a checked rollback: a failed swap must never leave no fastsh.exe.
+    let _lock = crate::install::lock_binary_dir(target_exe)?;
+    if let Some(old_exe) = crate::install::swap_binary(tmp_exe, target_exe)? {
+        let _ = fs::remove_file(old_exe);
     }
     Ok(())
 }
@@ -504,9 +480,14 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
         return Err(e);
     }
     cleanup_stale_exe_artifacts(&exe_path);
+    // The program was replaced without running `install`, so fix configs that older versions wrote.
+    let repairs: String = crate::install::repair_known_bad_configs()
+        .into_iter()
+        .map(|line| line + "\n")
+        .collect();
 
     Ok(format!(
-        "Updated fastsh v{current_str} -> v{latest_clean} ({dl_bytes} bytes, SHA-256 verified: {actual_sha})\nBinary: {}\nNote: restart any running MCP clients/sessions to load the updated binary.\n",
+        "Updated fastsh v{current_str} -> v{latest_clean} ({dl_bytes} bytes, SHA-256 verified: {actual_sha})\nBinary: {}\nNote: restart any running MCP clients/sessions to load the updated binary.\n{repairs}",
         exe_path.display()
     ))
 }

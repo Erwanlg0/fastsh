@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use deno_task_shell::{
     ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter,
@@ -18,7 +19,7 @@ use super::fence::{
     canonicalize_clean, check_path_within_root_access, is_null_device, paths_equal_ci,
     raw_implies_dir_target, validate_safe_write_path_components, ExecCtx, PathAccess,
 };
-use super::fs_ops::{arg_strings, cmp_ascii_ci, read_text_inputs};
+use super::fs_ops::{arg_strings, cmp_ascii_ci};
 
 // ============================================================================
 // Line splitting that keeps each record's own line ending
@@ -75,6 +76,112 @@ pub(crate) fn read_text_inputs_with_eol(
     cmd_name: &str,
     stderr: &mut ShellPipeWriter,
 ) -> Result<Vec<(String, &'static str)>, i32> {
+    let records = read_text_records(files, cwd, ctx, stdin, cmd_name, stderr)?;
+    Ok(records
+        .into_iter()
+        .map(|(line, eol, _)| (line, eol))
+        .collect())
+}
+
+/// Most memory that one built-in spends on its piped input.
+pub(crate) const MAX_STDIN: usize = 4 << 30;
+/// What a command that splits its input into `String`s keeps for each line beside the text.
+pub(crate) const LINE_RECORD: usize = 64;
+
+/// Reads `stdin` to its end. `per_line` is what the caller will need for each line on top.
+/// A timeout, a cancel and an input without end stop it with an error.
+pub(crate) fn read_stdin(
+    stdin: &ShellPipeReader,
+    ctx: &ExecCtx,
+    per_line: usize,
+) -> std::io::Result<Vec<u8>> {
+    read_stdin_until(stdin, ctx, per_line, None::<fn(&[u8], usize) -> bool>)
+}
+
+/// Like `read_stdin`, but ends as soon as `settled` finds that the whole lines so far decide the
+/// result. It gets all that has arrived and the length of these lines. The producer then sees a
+/// closed pipe, which is what ends `yes | grep -m1 y`.
+pub(super) fn read_stdin_until(
+    stdin: &ShellPipeReader,
+    ctx: &ExecCtx,
+    per_line: usize,
+    settled: Option<impl FnMut(&[u8], usize) -> bool>,
+) -> std::io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    // What a file has left belongs to the next command, so only pipes stop early.
+    let mut settled = settled.filter(|_| matches!(stdin, ShellPipeReader::OsPipe(_)));
+    let mut needed = 0;
+    let mut reader = stdin.clone();
+    let mut chunk = [0u8; 16 * 1024];
+    let mut checked = 0;
+    let mut spent = Duration::ZERO;
+    let start = Instant::now();
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            n => n?,
+        };
+        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+            // At the time limit the result covers what has come so far, unless that takes long.
+            if data.len() + n <= 4 * 1024 * 1024 {
+                data.extend_from_slice(&chunk[..n]);
+                return Ok(data);
+            }
+            return Err(std::io::Error::other("stopped before the end of the input"));
+        }
+        if n == 0 {
+            return Ok(data);
+        }
+        needed += n;
+        if per_line > 0 {
+            needed += per_line * memchr::memchr_iter(b'\n', &chunk[..n]).count();
+        }
+        if needed > MAX_STDIN {
+            return Err(std::io::Error::other(
+                "the piped input needs more than 4 GiB of memory; write it to a file and use the program from Git for Windows",
+            ));
+        }
+        let before = data.len();
+        data.extend_from_slice(&chunk[..n]);
+        let Some(settled) = &mut settled else {
+            continue;
+        };
+        let Some(end) = chunk[..n].iter().rposition(|b| *b == b'\n') else {
+            continue;
+        };
+        // Each check looks at everything again. Under a steady stream that waits until there is
+        // much more to see; a slow one is checked as it comes.
+        let lines = before + end + 1;
+        if lines < checked + checked / 2 && spent * 4 > start.elapsed() {
+            continue;
+        }
+        let began = Instant::now();
+        if settled(&data, lines) {
+            data.truncate(lines);
+            return Ok(data);
+        }
+        spent += began.elapsed();
+        checked = lines;
+    }
+}
+
+/// Whether whole lines from the start of an input can be read without the rest of it. In UTF-16
+/// a line feed byte is only half of a character, the other half is zero.
+pub(crate) fn stands_alone(lines: &[u8], nul_is_text: bool) -> bool {
+    let utf16 = lines.starts_with(&[0xFF, 0xFE]) || lines.starts_with(&[0xFE, 0xFF]);
+    let half_feed = |pair: &[u8]| matches!(pair, [0, b'\n'] | [b'\n', 0]);
+    !utf16 && (nul_is_text || !lines.windows(2).any(half_feed))
+}
+
+/// Like `read_text_inputs_with_eol`; the last field tells whether the record had a line ending.
+pub(crate) fn read_text_records(
+    files: &[String],
+    cwd: &Path,
+    ctx: &ExecCtx,
+    stdin: &ShellPipeReader,
+    cmd_name: &str,
+    stderr: &mut ShellPipeWriter,
+) -> Result<Vec<(String, &'static str, bool)>, i32> {
     let targets = if files.is_empty() {
         vec!["-".to_string()]
     } else {
@@ -83,12 +190,13 @@ pub(crate) fn read_text_inputs_with_eol(
     let mut lines = Vec::new();
     for f in targets {
         let data: std::sync::Arc<Vec<u8>> = if f == "-" {
-            let mut buf = Vec::new();
-            if let Err(e) = stdin.clone().pipe_to(&mut buf) {
-                let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
-                return Err(2);
+            match read_stdin(stdin, ctx, LINE_RECORD) {
+                Ok(buf) => std::sync::Arc::new(buf),
+                Err(e) => {
+                    let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
+                    return Err(2);
+                }
             }
-            std::sync::Arc::new(buf)
         } else if is_null_device(&f) {
             std::sync::Arc::new(Vec::new())
         } else {
@@ -107,19 +215,25 @@ pub(crate) fn read_text_inputs_with_eol(
                 }
             }
         };
-        let decoded = crate::encoding::decode_bytes_smart(&data, ctx.fallback_preference(), true);
-        ctx.record_lossy_replacements(decoded.invalid_sequences);
-        let fill = dominant_eol(&decoded.text);
-        for (line, eol) in split_lines_with_eol(&decoded.text) {
-            let eol: &'static str = match eol {
-                "\r\n" => "\r\n",
-                "\n" => "\n",
-                _ => fill,
-            };
-            lines.push((line.to_string(), eol));
-        }
+        let invalid = push_records(&mut lines, &data, ctx);
+        ctx.record_lossy_replacements(invalid);
     }
     Ok(lines)
+}
+
+/// Splits `data` into records and returns how many byte sequences could not be decoded.
+fn push_records(lines: &mut Vec<(String, &'static str, bool)>, data: &[u8], ctx: &ExecCtx) -> usize {
+    let decoded = crate::encoding::decode_bytes_smart(data, ctx.fallback_preference(), true);
+    let fill = dominant_eol(&decoded.text);
+    for (line, eol) in split_lines_with_eol(&decoded.text) {
+        let (eol, terminated) = match eol {
+            "\r\n" => ("\r\n", true),
+            "\n" => ("\n", true),
+            _ => (fill, false),
+        };
+        lines.push((line.to_string(), eol, terminated));
+    }
+    decoded.invalid_sequences
 }
 
 // ============================================================================
@@ -1001,6 +1115,8 @@ enum SedAddr {
     Single(SedEndpoint),
     LineRange(usize, Option<usize>),
     Span(SedEndpoint, SedEndpoint),
+    /// `0,/re/`: a range that is already open, so `re` may end it on line 1.
+    FromStart(SedEndpoint),
 }
 
 impl SedAddr {
@@ -1008,7 +1124,18 @@ impl SedAddr {
         match self {
             Self::All => true,
             Self::Single(ep) => ep.matches(lnum, total_lines, line),
-            Self::LineRange(start, end) => lnum >= *start && end.map(|e| lnum <= e).unwrap_or(true),
+            // A second number that is not after the first selects the first line only.
+            Self::LineRange(start, end) => {
+                lnum == *start || (lnum > *start && end.map(|e| lnum <= e).unwrap_or(true))
+            }
+            // Here `active` records that the range has ended.
+            Self::FromStart(end_ep) => {
+                if *active {
+                    return false;
+                }
+                *active = end_ep.matches(lnum, total_lines, line);
+                true
+            }
             Self::Span(start_ep, end_ep) => {
                 if !*active {
                     if start_ep.matches(lnum, total_lines, line) {
@@ -1031,13 +1158,30 @@ impl SedAddr {
     }
 }
 
+impl SedAddr {
+    /// Whether it matters which line is the last one.
+    fn needs_last_line(&self) -> bool {
+        let last = |ep: &SedEndpoint| matches!(ep, SedEndpoint::Last);
+        match self {
+            Self::All => false,
+            Self::Single(ep) | Self::FromStart(ep) => last(ep),
+            Self::LineRange(_, end) => end.is_none(),
+            Self::Span(start, end) => last(start) || last(end),
+        }
+    }
+}
+
 enum SedAction {
     Print,
     Delete,
     Quit,
+    /// `i`, `a` and `c`: text written before, after or in place of a line.
+    Insert(String),
+    Append(String),
+    Change(String),
     Sub {
         matcher: grep_regex::RegexMatcher,
-        repl: String,
+        repl: Vec<SedPiece>,
         global: bool,
         nth: Option<usize>,
         print_on_match: bool,
@@ -1046,6 +1190,7 @@ enum SedAction {
 
 struct SedRule {
     addr: SedAddr,
+    negate: bool,
     action: SedAction,
 }
 
@@ -1180,7 +1325,7 @@ impl RegexClassState {
 fn parse_sed_regex_addr<'a>(
     s: &'a str,
     extended: bool,
-    last_regex: &mut Option<String>,
+    last_regex: &mut SedLastRegex,
 ) -> Result<(grep_regex::RegexMatcher, &'a str), String> {
     let rest_after_slash = s
         .strip_prefix('/')
@@ -1218,25 +1363,14 @@ fn parse_sed_regex_addr<'a>(
         }
     }
     let end = end_idx.ok_or("sed: unterminated regex address")?;
-    let effective_pat = if pat.is_empty() {
-        last_regex
-            .clone()
-            .ok_or_else(|| "sed: no previous regular expression".to_string())?
-    } else {
-        let lowered = sed_pattern_to_rust_regex(&pat, extended);
-        *last_regex = Some(lowered.clone());
-        lowered
-    };
-    let matcher = RegexMatcherBuilder::new()
-        .build(&effective_pat)
-        .map_err(|e| format!("sed: invalid address regex '{effective_pat}': {e}"))?;
+    let matcher = build_sed_regex(&last_regex.resolve(pat)?, extended, false, false)?;
     Ok((matcher, rest_after_slash[end..].trim_start()))
 }
 
 fn parse_sed_endpoint<'a>(
     s: &'a str,
     extended: bool,
-    last_regex: &mut Option<String>,
+    last_regex: &mut SedLastRegex,
 ) -> Result<Option<(SedEndpoint, &'a str)>, String> {
     let trimmed = s.trim_start();
     if trimmed.starts_with('/') {
@@ -1261,7 +1395,7 @@ fn parse_sed_endpoint<'a>(
 fn parse_sed_addr_prefix<'a>(
     s: &'a str,
     extended: bool,
-    last_regex: &mut Option<String>,
+    last_regex: &mut SedLastRegex,
 ) -> Result<(SedAddr, &'a str), String> {
     let trimmed = s.trim_start();
     if trimmed.is_empty() {
@@ -1274,12 +1408,20 @@ fn parse_sed_addr_prefix<'a>(
         let Some((second_ep, rem)) = parse_sed_endpoint(after_comma, extended, last_regex)? else {
             return Err("sed: invalid range end".to_string());
         };
+        let zero = |ep: &SedEndpoint| matches!(ep, SedEndpoint::Line(0));
+        if zero(&second_ep) || (zero(&first_ep) && !matches!(second_ep, SedEndpoint::Regex(_))) {
+            return Err("sed: invalid usage of line address 0".to_string());
+        }
         let addr = match (first_ep, second_ep) {
+            (SedEndpoint::Line(0), b) => SedAddr::FromStart(b),
             (SedEndpoint::Line(a), SedEndpoint::Line(b)) => SedAddr::LineRange(a, Some(b)),
             (SedEndpoint::Line(a), SedEndpoint::Last) => SedAddr::LineRange(a, None),
             (a, b) => SedAddr::Span(a, b),
         };
         return Ok((addr, rem));
+    }
+    if matches!(first_ep, SedEndpoint::Line(0)) {
+        return Err("sed: invalid usage of line address 0".to_string());
     }
     Ok((SedAddr::Single(first_ep), rest))
 }
@@ -1450,43 +1592,405 @@ fn lower_sed_bracket_escapes(pat: &str) -> String {
     out
 }
 
-fn parse_sed_script(
-    script: &str,
+/// Reads the text of `i`, `a` or `c`: `i text`, `i\text` or `i\` and the text on the next
+/// line. A backslash at the end of a line continues the text. Returns what follows it.
+fn parse_sed_text(cmd: char, src: &str) -> Result<(String, &str), String> {
+    let blank = [' ', '\t'];
+    let mut body = src.trim_start_matches(blank);
+    if let Some(after) = body.strip_prefix('\\') {
+        let line = after.trim_start_matches(blank);
+        body = line.strip_prefix('\n').unwrap_or(after);
+    }
+    if body.is_empty() {
+        return Err(format!("sed: expected \\ after '{cmd}'"));
+    }
+    let mut text = String::new();
+    let mut chars = body.char_indices();
+    while let Some((at, ch)) = chars.next() {
+        match ch {
+            '\n' => return Ok((text, &body[at + 1..])),
+            '\\' => match chars.next() {
+                Some((_, 'n')) => text.push('\n'),
+                Some((_, 't')) => text.push('\t'),
+                Some((_, 'r')) => text.push('\r'),
+                Some((_, 'a')) => text.push('\x07'),
+                Some((_, 'f')) => text.push('\x0c'),
+                Some((_, 'v')) => text.push('\x0b'),
+                Some((_, c @ ('c' | 'd' | 'o' | 'x'))) => {
+                    return Err(format!("sed: unsupported escape \\{c} in the text of '{cmd}'"));
+                }
+                Some((_, next)) => text.push(next),
+                // GNU sed then leaves the escapes before it as they are.
+                None => return Err(format!("sed: unfinished text after '{cmd}'")),
+            },
+            _ => text.push(ch),
+        }
+    }
+    Ok((text, ""))
+}
+
+/// Why the built-in cannot run this pattern exactly as GNU `sed` would: a construct the
+/// translation to a Rust regex reads differently, or one whose longest-match rule it lacks.
+pub(crate) fn sed_pattern_is_exact(
+    pat: &str,
     extended: bool,
-    last_regex: &mut Option<String>,
-) -> Result<Vec<SedRule>, String> {
+    substituting: bool,
+) -> Result<(), String> {
+    #[derive(PartialEq)]
+    enum Prev {
+        Start,
+        Atom,
+        Anchor,
+        GroupEnd,
+        Quantifier,
+    }
+    let refuse = |what: &str| {
+        Err(format!(
+            "sed: unsupported regex construct {what} in '{pat}'"
+        ))
+    };
+    // Lines are matched without their CR, so `s/\r$//` would silently change nothing.
+    if pat.contains("\\r") {
+        return refuse("\\r");
+    }
+    let chars: Vec<char> = pat.chars().collect();
+    let mut class = RegexClassState::new(RegexClassMode::SedGnuBrackets);
+    let mut prev = Prev::Start;
+    let mut alternation = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        let next = chars.get(i + 1).copied();
+        if class.in_class() {
+            if ch == '[' && matches!(next, Some('.' | '=')) && class.posix_inner.is_none() {
+                return refuse("[. .] or [= =]");
+            }
+            class.step(ch, next);
+            i += 1;
+            continue;
+        }
+        // The operator this token stands for, with its length, in either dialect.
+        let (op, len) = match (ch, next) {
+            ('\\', Some(c @ ('(' | ')' | '|' | '+' | '?' | '{' | '}'))) => {
+                (if extended { None } else { Some(c) }, 2)
+            }
+            (c @ ('(' | ')' | '|' | '+' | '?' | '{' | '}'), _) => {
+                (if extended { Some(c) } else { None }, 1)
+            }
+            ('\\', Some(c)) => {
+                match c {
+                    'b' | 'B' | '<' | '>' => prev = Prev::Anchor,
+                    'n' | 't' | 'f' | 'v' | 'a' | 'w' | 'W' | 's' | 'S' => prev = Prev::Atom,
+                    '\'' | '`' => return refuse("\\' or \\`"),
+                    c if c.is_ascii_punctuation() => prev = Prev::Atom,
+                    _ => return refuse(&format!("\\{c}")),
+                }
+                i += 2;
+                continue;
+            }
+            ('\\', None) => return refuse("trailing \\"),
+            _ => (None, 1),
+        };
+        match op {
+            Some('(') => prev = Prev::Start,
+            Some('|') => {
+                alternation = true;
+                prev = Prev::Start;
+            }
+            Some(')') => prev = Prev::GroupEnd,
+            Some('+' | '?') => {
+                if prev != Prev::Atom {
+                    return refuse("a repeated group, anchor or repetition");
+                }
+                prev = Prev::Quantifier;
+            }
+            Some('{') => {
+                if prev != Prev::Atom {
+                    return refuse("a repeated group, anchor or repetition");
+                }
+                let mut j = i + len;
+                while chars
+                    .get(j)
+                    .is_some_and(|c| c.is_ascii_digit() || *c == ',')
+                {
+                    j += 1;
+                }
+                let close: &[char] = if extended { &['}'] } else { &['\\', '}'] };
+                if j == i + len || !chars[j..].starts_with(close) {
+                    return refuse("{");
+                }
+                prev = Prev::Quantifier;
+                i = j + close.len();
+                continue;
+            }
+            Some(_) => return refuse("a stray }"),
+            None => match ch {
+                '*' => {
+                    if prev != Prev::Atom {
+                        return refuse("* after a group, anchor, repetition or at the start");
+                    }
+                    prev = Prev::Quantifier;
+                }
+                '^' => {
+                    if !extended && prev != Prev::Start {
+                        return refuse("a literal ^");
+                    }
+                    prev = Prev::Anchor;
+                }
+                '$' => {
+                    let rest: String = chars[i + 1..].iter().take(2).collect();
+                    if !extended && !(rest.is_empty() || rest == "\\)" || rest == "\\|") {
+                        return refuse("a literal $");
+                    }
+                    prev = Prev::Anchor;
+                }
+                '[' => {
+                    class.step(ch, next);
+                    prev = Prev::Atom;
+                }
+                _ => prev = Prev::Atom,
+            },
+        }
+        i += len;
+    }
+    // GNU takes the longest alternative, a Rust regex the first that matches. They agree when
+    // the alternatives are plain strings and none begins another.
+    if alternation && substituting {
+        let (open, close, bar) = if extended {
+            ("(", ")", "|")
+        } else {
+            ("\\(", "\\)", "\\|")
+        };
+        let inner = pat
+            .strip_prefix(open)
+            .and_then(|p| p.strip_suffix(close))
+            .unwrap_or(pat);
+        let branches: Vec<&str> = inner.split(bar).collect();
+        let plain = branches
+            .iter()
+            .all(|b| !b.is_empty() && !b.contains(|c| ".[]*\\^$+?(){}|".contains(c)));
+        let prefixed = branches.iter().enumerate().any(|(i, a)| {
+            branches
+                .iter()
+                .enumerate()
+                .any(|(j, b)| i != j && b.starts_with(*a))
+        });
+        if !plain || prefixed {
+            return refuse("an alternation that needs longest-match");
+        }
+    }
+    Ok(())
+}
+
+/// The last regex of the script, which an empty `//` reuses. GNU means the last one *used* at
+/// run time, so reuse is only exact while every earlier regex is the same.
+#[derive(Default)]
+struct SedLastRegex {
+    pattern: Option<String>,
+    mixed: bool,
+}
+
+impl SedLastRegex {
+    fn resolve(&mut self, pat: String) -> Result<String, String> {
+        if pat.is_empty() {
+            return match &self.pattern {
+                Some(last) if !self.mixed => Ok(last.clone()),
+                _ => Err("sed: unsupported empty regex (no single previous expression)".into()),
+            };
+        }
+        self.mixed |= self.pattern.as_ref().is_some_and(|last| *last != pat);
+        self.pattern = Some(pat.clone());
+        Ok(pat)
+    }
+}
+
+fn build_sed_regex(
+    pat: &str,
+    extended: bool,
+    case_insensitive: bool,
+    substituting: bool,
+) -> Result<grep_regex::RegexMatcher, String> {
+    sed_pattern_is_exact(pat, extended, substituting)?;
+    let lowered = sed_pattern_to_rust_regex(pat, extended);
+    RegexMatcherBuilder::new()
+        .case_insensitive(case_insensitive)
+        // The pattern space may hold newlines, and `.` matches them.
+        .dot_matches_new_line(true)
+        .build(&lowered)
+        .map_err(|e| format!("sed: unsupported regex '{pat}': {e}"))
+}
+
+#[derive(Clone, Copy)]
+enum SedCase {
+    Upper,
+    Lower,
+}
+
+enum SedPiece {
+    Text(String),
+    Group(usize),
+    /// `\U` / `\L`, until `\E`.
+    Case(Option<SedCase>),
+    /// `\u` / `\l`: the next character only.
+    Next(SedCase),
+}
+
+fn parse_sed_replacement(
+    repl: &str,
+    groups: usize,
+    end_of_command: usize,
+) -> Result<Vec<SedPiece>, String> {
+    let mut pieces = Vec::new();
+    let mut text = String::new();
+    let mut chars = repl.chars();
+    while let Some(ch) = chars.next() {
+        let piece = match ch {
+            '&' => SedPiece::Group(0),
+            '\\' => match chars.next() {
+                Some(d @ '0'..='9') => {
+                    let n = d as usize - '0' as usize;
+                    if n >= groups {
+                        return Err(format!(
+                            "sed: -e expression #1, char {end_of_command}: invalid reference \\{n} on `s' command's RHS"
+                        ));
+                    }
+                    SedPiece::Group(n)
+                }
+                Some('U') => SedPiece::Case(Some(SedCase::Upper)),
+                Some('L') => SedPiece::Case(Some(SedCase::Lower)),
+                Some('E') => SedPiece::Case(None),
+                Some('u') => SedPiece::Next(SedCase::Upper),
+                Some('l') => SedPiece::Next(SedCase::Lower),
+                Some(c) => {
+                    text.push(match c {
+                        'n' => '\n',
+                        't' => '\t',
+                        'f' => '\x0c',
+                        'v' => '\x0b',
+                        'a' => '\x07',
+                        '\n' => '\n',
+                        c if c.is_ascii_punctuation() || c == ' ' => c,
+                        c => {
+                            return Err(format!("sed: unsupported escape \\{c} in the replacement"))
+                        }
+                    });
+                    continue;
+                }
+                None => return Err("sed: unsupported trailing \\ in the replacement".into()),
+            },
+            c => {
+                text.push(c);
+                continue;
+            }
+        };
+        if !text.is_empty() {
+            pieces.push(SedPiece::Text(std::mem::take(&mut text)));
+        }
+        pieces.push(piece);
+    }
+    if !text.is_empty() {
+        pieces.push(SedPiece::Text(text));
+    }
+    Ok(pieces)
+}
+
+fn sed_scripts_and_files(parsed: crate::args::ParsedArgs) -> (Vec<String>, Vec<String>) {
+    let mut scripts: Vec<String> = parsed
+        .strs("expression")
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let bare_in_place = parsed.last_str("in_place") == Some("");
+    let mut pos = parsed.into_positionals();
+    // BSD `sed -i '' 's/a/b/' file` passes an empty string token as backup suffix after bare `-i`.
+    if bare_in_place && pos.first().is_some_and(|s| s.is_empty()) {
+        let min_needed = if scripts.is_empty() { 3 } else { 2 };
+        if pos.len() >= min_needed {
+            pos.remove(0);
+        }
+    }
+    if scripts.is_empty() && !pos.is_empty() {
+        scripts.push(pos.remove(0));
+    }
+    (scripts, pos)
+}
+
+/// Why `sed` cannot run these (already expanded) arguments exactly, if its script is the reason.
+/// Checked before anything is read, so the real `sed` can take the whole command.
+pub(super) fn sed_unsupported_reason(args: &[String]) -> Option<String> {
+    let parsed = PosixArgParser::parse("sed", SED_FLAGS, args, ParseOptions::default()).ok()?;
+    let extended = parsed.has("extended");
+    let (scripts, _) = sed_scripts_and_files(parsed);
+    if scripts.is_empty() {
+        return None;
+    }
+    parse_sed_script(&scripts.join("\n"), extended).err()
+}
+
+/// Ends an argument that has a shell expansion in it, so its text is only known at run time.
+pub(super) const RUN_TIME_ARG: char = '\0';
+
+/// Why `sed` cannot run these arguments, if its script is the reason.
+pub(super) fn sed_script_error(args: &[String]) -> Option<String> {
+    let parsed = PosixArgParser::parse("sed", SED_FLAGS, args, ParseOptions::default()).ok()?;
+    let extended = parsed.has("extended");
+    let (scripts, _) = sed_scripts_and_files(parsed);
+    if scripts.iter().any(|s| s.ends_with(RUN_TIME_ARG)) {
+        return None;
+    }
+    parse_sed_script(&scripts.join("\n"), extended).err()
+}
+
+/// Whether the script of these arguments can end `sed` before its input does.
+pub(super) fn sed_quits(args: &[String]) -> bool {
+    let Ok(parsed) = PosixArgParser::parse("sed", SED_FLAGS, args, ParseOptions::default()) else {
+        return false;
+    };
+    let extended = parsed.has("extended");
+    let (scripts, _) = sed_scripts_and_files(parsed);
+    parse_sed_script(&scripts.join("\n"), extended)
+        .is_ok_and(|rules| rules.iter().any(|r| matches!(r.action, SedAction::Quit)))
+}
+
+fn parse_sed_script(script: &str, extended: bool) -> Result<Vec<SedRule>, String> {
     let mut rules = Vec::new();
-    let mut rem = script.trim();
-    while !rem.is_empty() {
+    let mut last_regex = SedLastRegex::default();
+    let mut rem = script;
+    loop {
         rem = rem.trim_start_matches([';', ' ', '\t', '\r', '\n']);
         if rem.is_empty() {
-            break;
+            return Ok(rules);
         }
-        let (addr, cmd_rest) = parse_sed_addr_prefix(rem, extended, last_regex)?;
+        let (addr, mut cmd_rest) = parse_sed_addr_prefix(rem, extended, &mut last_regex)?;
+        cmd_rest = cmd_rest.trim_start_matches([' ', '\t']);
+        let negate = cmd_rest.starts_with('!');
+        if negate {
+            cmd_rest = cmd_rest[1..].trim_start_matches([' ', '\t']);
+        }
         let Some(first) = cmd_rest.chars().next() else {
             return Err("sed: missing command after address".to_string());
         };
-        match first {
-            'p' => {
-                rules.push(SedRule {
-                    addr,
-                    action: SedAction::Print,
-                });
+        // What may follow a command: blanks, then `;`, a newline or the end.
+        let ends_here = |rest: &str| {
+            let rest = rest.trim_start_matches([' ', '\t', '\r']);
+            rest.is_empty() || rest.starts_with([';', '\n'])
+        };
+        let action = match first {
+            'p' | 'd' | 'q' => {
                 rem = &cmd_rest[1..];
-            }
-            'd' => {
-                rules.push(SedRule {
-                    addr,
-                    action: SedAction::Delete,
-                });
-                rem = &cmd_rest[1..];
-            }
-            'q' => {
-                rules.push(SedRule {
-                    addr,
-                    action: SedAction::Quit,
-                });
-                rem = &cmd_rest[1..];
+                if !ends_here(rem) {
+                    return Err(format!("sed: unsupported text after '{first}'"));
+                }
+                match first {
+                    'p' => SedAction::Print,
+                    'd' => SedAction::Delete,
+                    _ => {
+                        if !matches!(addr, SedAddr::All | SedAddr::Single(_)) || negate {
+                            return Err("sed: unsupported address for 'q'".to_string());
+                        }
+                        SedAction::Quit
+                    }
+                }
             }
             's' => {
                 let after_s = &cmd_rest[1..];
@@ -1494,6 +1998,13 @@ fn parse_sed_script(
                     .chars()
                     .next()
                     .ok_or("sed: missing delimiter after 's'")?;
+                // An escaped delimiter that is also an operator reads differently in GNU sed.
+                if delim.is_ascii_alphanumeric()
+                    || matches!(delim, '\\' | '\n' | '&')
+                    || (".*^$[]+?(){}|".contains(delim) && after_s.contains(&format!("\\{delim}")))
+                {
+                    return Err(format!("sed: unsupported s delimiter '{delim}'"));
+                }
                 let after_d1 = &after_s[delim.len_utf8()..];
                 let (pat, after_pat) = parse_delimited_part(after_d1, delim, delim != '[')?;
                 let (repl, after_repl) = parse_delimited_part(after_pat, delim, false)?;
@@ -1501,6 +2012,7 @@ fn parse_sed_script(
                     .find(|c: char| !c.is_ascii_alphanumeric())
                     .unwrap_or(after_repl.len());
                 let flags = &after_repl[..flag_end];
+                rem = &after_repl[flag_end..];
                 let mut global = false;
                 let mut case_insensitive = false;
                 let mut print_on_match = false;
@@ -1509,7 +2021,9 @@ fn parse_sed_script(
                 for f in flags.chars() {
                     if f.is_ascii_digit() {
                         if digits_closed {
-                            return Err(format!("sed: multiple occurrence counts in s-flags '{flags}'"));
+                            return Err(format!(
+                                "sed: multiple occurrence counts in s-flags '{flags}'"
+                            ));
                         }
                         nth_digits.push(f);
                     } else {
@@ -1517,12 +2031,15 @@ fn parse_sed_script(
                             digits_closed = true;
                         }
                         match f {
-                            'g' => global = true,
+                            'g' if !global => global = true,
                             'i' | 'I' => case_insensitive = true,
-                            'p' => print_on_match = true,
+                            'p' if !print_on_match => print_on_match = true,
                             other => return Err(format!("sed: unsupported s-flag '{other}'")),
                         }
                     }
+                }
+                if !ends_here(rem) {
+                    return Err("sed: unsupported text after the s command".to_string());
                 }
                 let nth = if nth_digits.is_empty() {
                     None
@@ -1535,62 +2052,79 @@ fn parse_sed_script(
                     }
                     Some(n)
                 };
-                let regex_pat = if pat.is_empty() {
-                    last_regex
-                        .clone()
-                        .ok_or_else(|| "sed: no previous regular expression".to_string())?
-                } else {
-                    let lowered = sed_pattern_to_rust_regex(&pat, extended);
-                    *last_regex = Some(lowered.clone());
-                    lowered
-                };
-                let matcher = RegexMatcherBuilder::new()
-                    .case_insensitive(case_insensitive)
-                    .build(&regex_pat)
-                    .map_err(|e| format!("sed: invalid pattern '{regex_pat}': {e}"))?;
-                rules.push(SedRule {
-                    addr,
-                    action: SedAction::Sub {
-                        matcher,
-                        repl,
-                        global,
-                        nth,
-                        print_on_match,
-                    },
-                });
-                rem = &after_repl[flag_end..];
+                let pat = last_regex.resolve(pat)?;
+                let matcher = build_sed_regex(&pat, extended, case_insensitive, true)?;
+                let groups = matcher.capture_count();
+                let end_of_command = script.len() - rem.len();
+                SedAction::Sub {
+                    matcher,
+                    repl: parse_sed_replacement(&repl, groups, end_of_command)?,
+                    global,
+                    nth,
+                    print_on_match,
+                }
+            }
+            'i' | 'a' | 'c' => {
+                if first == 'c' && (negate || matches!(addr, SedAddr::FromStart(_))) {
+                    return Err("sed: unsupported address for 'c'".to_string());
+                }
+                // `a\` followed by blanks and text on the same line keeps the blanks.
+                let body = cmd_rest[1..].trim_start_matches([' ', '\t']);
+                if body.starts_with("\\ ") || body.starts_with("\\\t") {
+                    return Err(format!("sed: unsupported blanks after '{first}\\'"));
+                }
+                let (text, rest) = parse_sed_text(first, &cmd_rest[1..])?;
+                rem = rest;
+                match first {
+                    'i' => SedAction::Insert(text),
+                    'a' => SedAction::Append(text),
+                    _ => SedAction::Change(text),
+                }
             }
             other => return Err(format!("sed: unsupported command '{other}'")),
-        }
+        };
+        rules.push(SedRule {
+            addr,
+            negate,
+            action,
+        });
     }
-    Ok(rules)
 }
 
-fn expand_sed_replacement(repl: &str, bytes: &[u8], caps: &impl Captures) -> String {
-    let mut out = String::with_capacity(repl.len());
-    let mut chars = repl.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '&' {
-            if let Some(m) = caps.get(0) {
-                out.push_str(&String::from_utf8_lossy(&bytes[m.start()..m.end()]));
+fn expand_sed_replacement(repl: &[SedPiece], bytes: &[u8], caps: &impl Captures) -> String {
+    let mut out = String::new();
+    let mut run: Option<SedCase> = None;
+    let mut next: Option<SedCase> = None;
+    let mut push = |text: &str, run: Option<SedCase>, next: &mut Option<SedCase>| {
+        if run.is_none() && next.is_none() {
+            out.push_str(text);
+            return;
+        }
+        for ch in text.chars() {
+            match next.take().or(run) {
+                Some(SedCase::Upper) => out.extend(ch.to_uppercase()),
+                Some(SedCase::Lower) => out.extend(ch.to_lowercase()),
+                None => out.push(ch),
             }
-        } else if ch == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('&') => out.push('&'),
-                Some('\\') => out.push('\\'),
-                Some(d) if d.is_ascii_digit() => {
-                    let idx = (d as u8 - b'0') as usize;
-                    if let Some(m) = caps.get(idx) {
-                        out.push_str(&String::from_utf8_lossy(&bytes[m.start()..m.end()]));
-                    }
+        }
+    };
+    for piece in repl {
+        match piece {
+            SedPiece::Text(text) => push(text, run, &mut next),
+            SedPiece::Group(n) => {
+                if let Some(m) = caps.get(*n) {
+                    push(
+                        &String::from_utf8_lossy(&bytes[m.start()..m.end()]),
+                        run,
+                        &mut next,
+                    );
                 }
-                Some(other) => out.push(other),
-                None => out.push('\\'),
             }
-        } else {
-            out.push(ch);
+            SedPiece::Case(case) => {
+                run = *case;
+                next = None;
+            }
+            SedPiece::Next(case) => next = Some(*case),
         }
     }
     out
@@ -1600,7 +2134,7 @@ fn apply_sed_sub(
     line: &str,
     matcher: &grep_regex::RegexMatcher,
     caps: &mut grep_regex::RegexCaptures,
-    repl: &str,
+    repl: &[SedPiece],
     global: bool,
     nth: Option<usize>,
 ) -> (String, bool) {
@@ -1659,43 +2193,40 @@ pub(super) fn run_sed_sync(
     let suppress_default = parsed.has("quiet");
     let extended = parsed.has("extended");
     let in_place = parsed.last_str("in_place").map(str::to_string);
-    let mut scripts: Vec<String> = parsed.strs("expression").into_iter().map(str::to_string).collect();
-    let mut pos_vec = parsed.into_positionals();
-    // BSD `sed -i '' 's/a/b/' file` passes an empty string token as backup suffix after bare `-i`.
-    if in_place.as_deref() == Some("") && pos_vec.first().is_some_and(|s| s.is_empty()) {
-        let min_needed = if scripts.is_empty() { 3 } else { 2 };
-        if pos_vec.len() >= min_needed {
-            pos_vec.remove(0);
-        }
-    }
-    let mut pos = pos_vec.into_iter();
-    if scripts.is_empty() {
-        if let Some(first_script) = pos.next() {
-            scripts.push(first_script);
-        }
-    }
-    let files: Vec<String> = pos.collect();
+    let (scripts, files) = sed_scripts_and_files(parsed);
 
     if scripts.is_empty() {
         let _ = stderr.write_line("sed: missing script");
         return 2;
     }
 
-    let mut rules = Vec::new();
-    let mut last_regex: Option<String> = None;
-    for sc in &scripts {
-        match parse_sed_script(sc, extended, &mut last_regex) {
-            Ok(mut r) => rules.append(&mut r),
-            Err(e) => {
-                let _ = stderr.write_line(&e);
-                return 2;
-            }
+    // The whole script is checked before any file is read or written.
+    let rules = match parse_sed_script(&scripts.join("\n"), extended) {
+        Ok(rules) => rules,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
+            return if e.starts_with("sed: -e expression") { 1 } else { 2 };
         }
-    }
+    };
 
-    let apply_lines = |lines: Vec<String>, eol: &str, trailing_nl: bool| -> String {
-        let total = lines.len();
+    // Returns the output, and the line and the rule at which `q` ended the whole run.
+    // Each line comes with whether it ended in a line ending. One that did not is printed
+    // without, and gets it only when more output follows.
+    // With `more` input to come, no line is the last one.
+    let apply_lines = |lines: Vec<(String, bool)>, eol: &str, more: bool| -> (String, Option<(usize, usize)>) {
+        let total = if more { usize::MAX } else { lines.len() };
         let mut out = String::new();
+        let mut owes_eol = false;
+        let mut emit = |out: &mut String, text: &str, terminated: bool| {
+            if owes_eol {
+                out.push_str(eol);
+            }
+            out.push_str(text);
+            if terminated {
+                out.push_str(eol);
+            }
+            owes_eol = !terminated;
+        };
         let mut range_active = vec![false; rules.len()];
         let mut rule_caps: Vec<Option<grep_regex::RegexCaptures>> = rules
             .iter()
@@ -1704,29 +2235,51 @@ pub(super) fn run_sed_sync(
                 _ => None,
             })
             .collect();
-        for (idx, raw_line) in lines.into_iter().enumerate() {
+        let mut quit = None;
+        for (idx, (raw_line, terminated)) in lines.into_iter().enumerate() {
             let lnum = idx + 1;
             let mut line = raw_line;
             let mut deleted = false;
-            let mut quit = false;
+            let mut appended: Vec<&str> = Vec::new();
             for (rule_idx, rule) in rules.iter().enumerate() {
-                if !rule
+                if rule
                     .addr
                     .matches(lnum, total, &line, &mut range_active[rule_idx])
+                    == rule.negate
                 {
                     continue;
                 }
                 match &rule.action {
                     SedAction::Print => {
-                        out.push_str(&line);
-                        out.push_str(eol);
+                        emit(&mut out, &line, terminated);
                     }
                     SedAction::Delete => {
                         deleted = true;
                         break;
                     }
                     SedAction::Quit => {
-                        quit = true;
+                        quit = Some((lnum, rule_idx));
+                        break;
+                    }
+                    SedAction::Insert(text) => {
+                        emit(&mut out, text, true);
+                    }
+                    SedAction::Append(text) => {
+                        appended.push(text);
+                    }
+                    SedAction::Change(text) => {
+                        // A range is replaced once, at its last line.
+                        let at_end = match &rule.addr {
+                            SedAddr::LineRange(start, end) => {
+                                end.map_or(total, |e| e.max(*start)) == lnum
+                            }
+                            SedAddr::Span(..) => !range_active[rule_idx],
+                            SedAddr::All | SedAddr::Single(_) | SedAddr::FromStart(_) => true,
+                        };
+                        if at_end {
+                            emit(&mut out, text, true);
+                        }
+                        deleted = true;
                         break;
                     }
                     SedAction::Sub {
@@ -1741,24 +2294,25 @@ pub(super) fn run_sed_sync(
                                 apply_sed_sub(&line, matcher, caps, repl, *global, *nth);
                             line = new_line;
                             if changed && *print_on_match {
-                                out.push_str(&line);
-                                out.push_str(eol);
+                                emit(&mut out, &line, terminated);
                             }
                         }
                     }
                 }
             }
             if !deleted && !suppress_default {
-                out.push_str(&line);
-                if lnum < total || trailing_nl {
-                    out.push_str(eol);
-                }
+                emit(&mut out, &line, terminated);
             }
-            if quit {
+            for text in appended {
+                emit(&mut out, text, true);
+            }
+            if quit.is_some() {
+                // `q` completes the last line even when nothing follows.
+                emit(&mut out, "", false);
                 break;
             }
         }
-        out
+        (out, quit)
     };
 
     if let Some(backup_ext) = in_place {
@@ -1770,6 +2324,11 @@ pub(super) fn run_sed_sync(
         for f in &files {
             if is_null_device(f) {
                 let _ = stderr.write_line(&format!("sed: couldn't edit {f}: not a regular file"));
+                code = 2;
+                continue;
+            }
+            if f.is_empty() {
+                let _ = stderr.write_line("sed: can't read : No such file or directory");
                 code = 2;
                 continue;
             }
@@ -1809,9 +2368,10 @@ pub(super) fn run_sed_sync(
                     }
                     let raw = decoded.text;
                     let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
-                    let trailing_nl = raw.is_empty() || raw.ends_with('\n');
-                    let lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
-                    let updated = apply_lines(lines, eol, trailing_nl);
+                    let lines = split_lines_with_eol(&raw)
+                        .map(|(line, eol)| (line.to_string(), !eol.is_empty()))
+                        .collect();
+                    let (updated, quit) = apply_lines(lines, eol, false);
                     let encoded = match crate::encoding::encode_text_for_source(&updated, src_enc) {
                         Ok(b) => b,
                         Err(msg) => {
@@ -1851,6 +2411,9 @@ pub(super) fn run_sed_sync(
                         let _ = stderr.write_line(&format!("sed: {f}: {e}"));
                         code = if e.kind() == std::io::ErrorKind::PermissionDenied { 1 } else { 2 };
                     }
+                    if quit.is_some() {
+                        break;
+                    }
                 }
                 Err(e) => {
                     let _ = stderr.write_line(&format!("sed: {f}: {e}"));
@@ -1861,12 +2424,61 @@ pub(super) fn run_sed_sync(
         return code;
     }
 
-    let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "sed", stderr) {
-        Ok(l) => l,
-        Err(c) => return c,
+    let plain = |records: Vec<(String, &'static str, bool)>| {
+        let lines = records.into_iter().map(|(line, _, ended)| (line, ended));
+        lines.collect::<Vec<_>>()
     };
-
-    let out = apply_lines(lines, "\n", true);
+    let quits = rules.iter().any(|r| matches!(r.action, SedAction::Quit));
+    let out = if files.is_empty() && quits {
+        // With another encoding to fall back on, only ASCII reads the same whatever follows.
+        let fallback = crate::encoding::fallback_encoding(ctx.fallback_preference());
+        let decided = |data: &[u8]| {
+            fallback.is_none_or(|page| page.is_ascii_compatible() && data.is_ascii())
+        };
+        let mut settled = None;
+        let read = read_stdin_until(
+            &stdin,
+            ctx,
+            LINE_RECORD,
+            Some(|data: &[u8], lines: usize| {
+                let data = &data[..lines];
+                if !stands_alone(data, false) || !decided(data) {
+                    return false;
+                }
+                let mut records = Vec::new();
+                let invalid = push_records(&mut records, data, ctx);
+                let seen = records.len();
+                let (out, quit) = apply_lines(plain(records), "\n", true);
+                // The newest line may turn out to be the last one, which counts for the rules
+                // up to the one that quit.
+                let done = quit.is_some_and(|(line, rule)| {
+                    line < seen || !rules[..=rule].iter().any(|r| r.addr.needs_last_line())
+                });
+                if done {
+                    ctx.record_lossy_replacements(invalid);
+                    settled = Some(out);
+                }
+                done
+            }),
+        );
+        let data = match read {
+            Ok(data) => data,
+            Err(e) => {
+                let _ = stderr.write_line(&format!("sed: -: {e}"));
+                return 2;
+            }
+        };
+        settled.unwrap_or_else(|| {
+            let mut records = Vec::new();
+            ctx.record_lossy_replacements(push_records(&mut records, &data, ctx));
+            apply_lines(plain(records), "\n", false).0
+        })
+    } else {
+        match read_text_records(&files, cwd, ctx, &stdin, "sed", stderr) {
+            Ok(records) => apply_lines(plain(records), "\n", false).0,
+            Err(code) => return code,
+        }
+    };
     if !out.is_empty() {
         let _ = stdout.write_all(out.as_bytes());
     }
@@ -2134,18 +2746,16 @@ pub(super) fn run_diff_sync(
         return 0;
     }
 
-    let read_diff_input = |p: &str, stderr: &mut ShellPipeWriter| -> Result<DiffFileLines, i32> {
+    let read_diff_bytes = |p: &str, stderr: &mut ShellPipeWriter| -> Result<Vec<u8>, i32> {
         if p == "-" {
-            let mut buf = Vec::new();
-            if let Err(e) = stdin.clone().pipe_to(&mut buf) {
+            return read_stdin(&stdin, ctx, 0).map_err(|e| {
                 let _ = stderr.write_line(&format!("diff: {p}: {e}"));
-                return Err(2);
-            }
-            return Ok(split_diff_lines(&buf, ctx, strip_cr));
+                2
+            });
         }
         if is_null_device(p) {
             // `/dev/null` / `NUL` is a virtual empty file (`diff -u /dev/null new`).
-            return Ok(split_diff_lines(&[], ctx, strip_cr));
+            return Ok(Vec::new());
         }
         let full = match ctx.resolve_path(cwd, p, PathAccess::Read) {
             Ok(resolved) => resolved,
@@ -2155,11 +2765,8 @@ pub(super) fn run_diff_sync(
             }
         };
         match workspace_cache::global().read_file_verified(&full) {
-            Ok(b) => Ok(split_diff_lines(&b, ctx, strip_cr)),
-            Err(e) if new_file && e.kind() == std::io::ErrorKind::NotFound => Ok(DiffFileLines {
-                lines: Vec::new(),
-                ends_with_newline: true,
-            }),
+            Ok(b) => Ok(b.to_vec()),
+            Err(e) if new_file && e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => {
                 let _ = stderr.write_line(&format!("diff: {p}: {e}"));
                 Err(2)
@@ -2167,14 +2774,23 @@ pub(super) fn run_diff_sync(
         }
     };
 
-    let a_file = match read_diff_input(&files[0], stderr) {
-        Ok(l) => l,
+    let a_bytes = match read_diff_bytes(&files[0], stderr) {
+        Ok(b) => b,
         Err(c) => return c,
     };
-    let b_file = match read_diff_input(&files[1], stderr) {
-        Ok(l) => l,
+    let b_bytes = match read_diff_bytes(&files[1], stderr) {
+        Ok(b) => b,
         Err(c) => return c,
     };
+
+    let exact_bytes_mode =
+        ws_mode == diff::WhitespaceMode::Exact && !ignore_case && !strip_cr;
+    if exact_bytes_mode && a_bytes == b_bytes {
+        return 0;
+    }
+
+    let a_file = split_diff_lines(&a_bytes, ctx, strip_cr);
+    let b_file = split_diff_lines(&b_bytes, ctx, strip_cr);
 
     let raw_ops =
         diff::compute_diff_ops_with_mode(&a_file.lines, &b_file.lines, ignore_case, ws_mode);
@@ -2189,8 +2805,17 @@ pub(super) fn run_diff_sync(
             b_file.ends_with_newline,
         )
     };
-    let differs = ops.iter().any(|op| !matches!(op, DiffOp::Equal(_, _)));
-    if !differs {
+    let text_differs = ops.iter().any(|op| !matches!(op, DiffOp::Equal(_, _)));
+    if !text_differs {
+        if exact_bytes_mode && a_bytes != b_bytes {
+            let msg = if brief {
+                format!("Files {} and {} differ", files[0], files[1])
+            } else {
+                format!("Binary files {} and {} differ", files[0], files[1])
+            };
+            let _ = stdout.write_line(&msg);
+            return 1;
+        }
         return 0;
     }
 
@@ -2210,6 +2835,181 @@ pub(super) fn run_diff_sync(
     ));
     let _ = stdout.write_all(out.as_bytes());
     1
+}
+
+pub(super) enum DiffVirtualArg {
+    Arg(String),
+    Virtual(Vec<u8>),
+}
+
+/// Runs `diff` with virtual in-memory byte operands (used for `diff <(cmd1) <(cmd2)` process
+/// substitution without creating temporary files or string sentinels, preserving trailing-LF
+/// and exit 0/1/2 parity).
+pub(super) fn run_diff_with_virtual_bytes(
+    args: &[DiffVirtualArg],
+    cwd: &Path,
+    ctx: &ExecCtx,
+) -> (i32, Vec<u8>, Vec<u8>) {
+    enum DiffOperand<'a> {
+        File(&'a str),
+        Virtual(&'a [u8]),
+    }
+
+    let mut flag_args: Vec<String> = Vec::new();
+    let mut operands: Vec<DiffOperand<'_>> = Vec::new();
+    let mut after_dd = false;
+    let mut expect_context_val = false;
+
+    for item in args {
+        if expect_context_val {
+            match item {
+                DiffVirtualArg::Arg(s) => {
+                    flag_args.push(s.clone());
+                    expect_context_val = false;
+                }
+                DiffVirtualArg::Virtual(_) => {
+                    return (
+                        2,
+                        Vec::new(),
+                        b"diff: option '-U' requires an integer argument\n".to_vec(),
+                    );
+                }
+            }
+            continue;
+        }
+        match item {
+            DiffVirtualArg::Virtual(bytes) => {
+                operands.push(DiffOperand::Virtual(bytes.as_slice()));
+            }
+            DiffVirtualArg::Arg(s) => {
+                if !after_dd && s == "--" {
+                    after_dd = true;
+                    continue;
+                }
+                if !after_dd && s.starts_with('-') && s.len() > 1 {
+                    flag_args.push(s.clone());
+                    if !s.starts_with("--") {
+                        // In a short-flag cluster like `-U` or `-uU`, a trailing `'U'` (not
+                        // already preceded by `'U'` with an attached value) expects the next arg.
+                        if let Some(u_pos) = s[1..].find('U') {
+                            if u_pos + 2 == s.len() {
+                                expect_context_val = true;
+                            }
+                        }
+                    }
+                } else {
+                    operands.push(DiffOperand::File(s.as_str()));
+                }
+            }
+        }
+    }
+
+    let parsed = match PosixArgParser::parse("diff", DIFF_FLAGS, &flag_args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(msg) => return (2, Vec::new(), format!("{msg}\n").into_bytes()),
+    };
+    let context_lines = parsed.last_usize("context").unwrap_or(3);
+    let new_file = parsed.has("new_file");
+    let brief = parsed.has("brief");
+    let ignore_case = parsed.has("ignore_case");
+    let ws_mode = if parsed.has("ignore_all_space") {
+        diff::WhitespaceMode::IgnoreAllSpace
+    } else if parsed.has("ignore_space_change") {
+        diff::WhitespaceMode::IgnoreSpaceChange
+    } else {
+        diff::WhitespaceMode::Exact
+    };
+    let strip_cr = parsed.has("strip_trailing_cr") || ws_mode != diff::WhitespaceMode::Exact;
+    if operands.len() != 2 {
+        return (
+            2,
+            Vec::new(),
+            b"diff: expected 2 file arguments (usage: diff [-u] <file1> <file2>)\n".to_vec(),
+        );
+    }
+
+    let read_operand_bytes = |op: &DiffOperand<'_>| -> Result<Vec<u8>, (i32, Vec<u8>)> {
+        match op {
+            DiffOperand::Virtual(bytes) => Ok(bytes.to_vec()),
+            DiffOperand::File(p) if super::fence::is_null_device(p) => Ok(Vec::new()),
+            DiffOperand::File(p) => {
+                let full = match ctx.resolve_path(cwd, p, PathAccess::Read) {
+                    Ok(resolved) => resolved,
+                    Err(msg) => return Err((1, format!("{msg}\n").into_bytes())),
+                };
+                match workspace_cache::global().read_file_verified(&full) {
+                    Ok(b) => Ok(b.to_vec()),
+                    Err(e) if new_file && e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                    Err(e) => Err((2, format!("diff: {p}: {e}\n").into_bytes())),
+                }
+            }
+        }
+    };
+
+    let a_bytes = match read_operand_bytes(&operands[0]) {
+        Ok(b) => b,
+        Err((c, e)) => return (c, Vec::new(), e),
+    };
+    let b_bytes = match read_operand_bytes(&operands[1]) {
+        Ok(b) => b,
+        Err((c, e)) => return (c, Vec::new(), e),
+    };
+
+    let exact_bytes_mode =
+        ws_mode == diff::WhitespaceMode::Exact && !ignore_case && !strip_cr;
+    if exact_bytes_mode && a_bytes == b_bytes {
+        return (0, Vec::new(), Vec::new());
+    }
+
+    let a_file = split_diff_lines(&a_bytes, ctx, strip_cr);
+    let b_file = split_diff_lines(&b_bytes, ctx, strip_cr);
+
+    let raw_ops =
+        diff::compute_diff_ops_with_mode(&a_file.lines, &b_file.lines, ignore_case, ws_mode);
+    let ops = if ws_mode != diff::WhitespaceMode::Exact {
+        raw_ops
+    } else {
+        adjust_ops_for_trailing_newline(
+            raw_ops,
+            a_file.lines.len(),
+            b_file.lines.len(),
+            a_file.ends_with_newline,
+            b_file.ends_with_newline,
+        )
+    };
+    let display_label = |op: &DiffOperand<'_>| -> String {
+        match op {
+            DiffOperand::Virtual(_) => "/dev/fd/procsub".to_string(),
+            DiffOperand::File(p) => (*p).to_string(),
+        }
+    };
+    let la = display_label(&operands[0]);
+    let lb = display_label(&operands[1]);
+    let text_differs = ops.iter().any(|op| !matches!(op, DiffOp::Equal(_, _)));
+    if !text_differs {
+        if exact_bytes_mode && a_bytes != b_bytes {
+            let msg = if brief {
+                format!("Files {la} and {lb} differ\n")
+            } else {
+                format!("Binary files {la} and {lb} differ\n")
+            };
+            return (1, msg.into_bytes(), Vec::new());
+        }
+        return (0, Vec::new(), Vec::new());
+    }
+    if brief {
+        return (1, format!("Files {la} and {lb} differ\n").into_bytes(), Vec::new());
+    }
+    let mut out = format!("--- {la}\n+++ {lb}\n");
+    out.push_str(&format_unified_hunks(
+        &a_file.lines,
+        &b_file.lines,
+        a_file.ends_with_newline,
+        b_file.ends_with_newline,
+        &ops,
+        context_lines,
+    ));
+    (1, out.into_bytes(), Vec::new())
 }
 
 #[cfg(test)]
@@ -2369,6 +3169,123 @@ mod tests {
         let _ = run("uniq ip.txt ip.txt").await;
         assert_eq!(fs::read(dir.join("ip.txt")).unwrap(), b"q\r\nr\r\n");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sed_leaves_anything_it_cannot_do_exactly_to_the_real_sed() {
+        use super::{sed_unsupported_reason, SED_FLAGS};
+        use crate::args::{ParseOptions, PosixArgParser};
+        let reason = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            sed_unsupported_reason(&args)
+        };
+        for script in [
+            "s/a/b/",
+            "s/a/b/2g",
+            "s|/x|/y|g",
+            "1,/re/d",
+            "0,/re/s//x/",
+            "$!d",
+            "2,1p",
+            "/a\\|b/p",
+            "s/\\(foo\\|bar\\)/x/",
+            "s/[0-9]\\{2,\\}/N/",
+            "s/.*/\\U&/",
+            "a text; kept",
+            "s/\\<a\\>/b/I",
+        ] {
+            assert_eq!(reason(&[script]), None, "{script}");
+        }
+        for script in [
+            "=",
+            "N",
+            "$!N;s/\\n//",
+            "h;G",
+            "x",
+            "y/a/b/",
+            "1{p}",
+            "1~2p",
+            "a A\\nB\\",
+            "1,+2p",
+            "w out",
+            "r in",
+            "q5",
+            "1,2q",
+            "n;d",
+            "s/a/b/w out",
+            "s/a/b/m",
+            "s/a/\\1/",
+            "s/\\(a\\)*/x/",
+            "s/a\\|ab/x/",
+            "s/^*/x/",
+            "s/a^/x/",
+            "s/\\r$//",
+            "s/a/\\r/",
+            "s/\\d/x/",
+            "s/\\x41/x/",
+            "s/a/\\x41/",
+            "s//x/",
+            "/a/,/b/s//x/",
+            "0p",
+            "c\\",
+            "s/[[.a.]]/x/",
+        ] {
+            assert!(reason(&[script]).is_some(), "{script}");
+        }
+        // Lazy in a Rust regex, but `(a*)?` in GNU sed.
+        assert!(reason(&["-E", "s/a*?/x/"]).is_some());
+        for args in [["-n", "-z", "p"], ["-n", "-s", "p"], ["-n", "-f", "x.sed"]] {
+            assert_eq!(reason(&args), None, "unknown flags take the generic path");
+            assert!(PosixArgParser::parse(
+                "sed",
+                SED_FLAGS,
+                &args.map(String::from),
+                ParseOptions::default()
+            )
+            .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn sed_edits_match_gnu_and_a_bad_script_leaves_the_file_alone() {
+        let dir = std::env::temp_dir().join(format!("fastsh_sed_gnu_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cwd = dir.to_string_lossy().into_owned();
+        let file = dir.join("f");
+        for (input, command, expected) in [
+            ("abc\n", r"sed -i 's/abc/\U&/' f", "ABC\n"),
+            (
+                "ab cd\n",
+                r"sed -i 's/\(a\)\(b\) \(.*\)/\u\1\U\2 \L\3\E!/' f",
+                "AB cd!\n",
+            ),
+            ("ABC\n", r"sed -i 's/.*/\L\u&/' f", "Abc\n"),
+            ("a\nb\na\n", "sed -i '0,/a/s/a/A/' f", "A\nb\na\n"),
+            ("a\nb\na\n", "sed -i '1,/a/s/a/A/' f", "A\nb\nA\n"),
+            ("a\nb\n", "sed -i '2,1d' f", "a\n"),
+            ("a\nb\nc\n", "sed -i '2!d' f", "b\n"),
+            ("a\nb", "sed -i -n '$p' f", "b"),
+            ("a\nb\nc\n", "sed -i 2q f", "a\nb\n"),
+        ] {
+            std::fs::write(&file, input).unwrap();
+            let r = crate::shell::run_command(command, Some(&cwd), None)
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 0, "{command}: {}", r.stderr);
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                expected,
+                "{command}"
+            );
+        }
+        std::fs::write(&file, "abc\n").unwrap();
+        let r = crate::shell::run_command(r"sed -i 's/a/\1/' f", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 1, "{}", r.stderr);
+        assert!(r.stderr.contains("invalid reference \\1"), "{}", r.stderr);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "abc\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -283,6 +283,16 @@ fn find_short_spec(specs: &[FlagSpec], ch: char) -> Option<&FlagSpec> {
     specs.iter().find(|s| s.short == Some(ch))
 }
 
+/// Whether `text` refers to a regex group: `$1`, `$name` or `${name}`. `$$` is a plain dollar.
+fn names_a_group(text: &str) -> bool {
+    let text = text.replace("$$", "");
+    let mut parts = text.split('$').skip(1);
+    parts.any(|p| {
+        let name = p.strip_prefix('{').map_or(p, |b| b.split_once('}').map_or("", |b| b.0));
+        name.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
 impl PosixArgParser {
     pub fn parse(
         cmd_name: &str,
@@ -395,6 +405,18 @@ impl PosixArgParser {
                 let next_byte_offset = byte_idx + ch.len_utf8();
                 let flag_label = format!("-{ch}");
                 match spec.arg_type {
+                    // `rg -r` replaces matches, `grep -r` walks folders, and callers mix the two
+                    // up. A value such as `$1` can only be a replacement.
+                    ArgType::Flag
+                        if cmd_name == "rg"
+                            && ch == 'r'
+                            && next_byte_offset == rest.len()
+                            && args.get(i + 1).is_some_and(|v| names_a_group(v)) =>
+                    {
+                        i += 1;
+                        occurrences.push(("replace", ParsedValue::Str(args[i].clone())));
+                        break;
+                    }
                     ArgType::Flag => {
                         occurrences.push((spec.id, ParsedValue::Flag));
                     }

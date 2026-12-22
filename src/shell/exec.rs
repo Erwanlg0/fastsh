@@ -27,13 +27,14 @@ use crate::builtins_text::{
     run_fold_sync, run_hostname_sync, run_nl_sync, run_path_util_sync, run_printenv_sync,
     run_printf_sync, run_stat_sync, run_tee_sync, run_time_sync, run_touch_sync, run_tr_sync,
     run_which_sync, run_whoami_sync, run_xargs_sync, AwkCommand, CompactCommand, CutCommand,
-    DuCommand, EnvCommand, FoldCommand, NlCommand, PathUtilCommand, PathUtilKind, PrintenvCommand,
+    DuCommand, EnvCommand, FoldCommand, NlCommand, SeqCommand, PathUtilCommand, PathUtilKind, PrintenvCommand,
     PrintfCommand, StatCommand, SysUtilCommand, SysUtilKind, TeeCommand, TimeCommand,
     TouchCommand, TrCommand, WhichCommand, XargsCommand,
 };
 use crate::encoding::{run_iconv_sync, IconvCommand};
 use crate::hash_ops::{run_hash_sync, HashAlgo, HashCommand};
 use crate::runner_win;
+use crate::session::Stream;
 use crate::web;
 use crate::workspace_cache;
 
@@ -59,8 +60,10 @@ use super::preprocess::{
     RewriteTable, ARITH_EXEC_INTERNAL, DYN_EXEC_INTERNAL, MAX_SHELL_NEST_DEPTH,
     MULTI_REDIR_INTERNAL, PARAM_EXEC_INTERNAL, WORD_EXEC_INTERNAL, WORD_SETVAR_INTERNAL,
 };
+use super::plan::shell_single_quote;
 use super::search::{
-    run_fd_full_sync, run_find_raw_sync, run_search_sync, FdCommand, FindCommand, SearchCommand,
+    run_fd_raw_sync, run_find_raw_sync, run_search_on_pipes, run_search_sync, FdCommand,
+    FindCommand, SearchCommand,
 };
 use super::text_ops::{
     run_diff_sync, run_sed_sync, run_sort_sync, run_uniq_sync, DiffCommand, SedCommand,
@@ -377,12 +380,30 @@ fn d_fd(
     _n: &str,
     args: &[String],
     cwd: &Path,
-    _env: &HashMap<OsString, OsString>,
+    env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    match run_fd_full_sync(args, cwd, ctx) {
-        Ok((code, out, err)) => (code, out, err),
+    match run_fd_raw_sync(args, cwd, env, ctx) {
+        // A list of names, with NUL between them after `-0`, is text.
+        Ok(found) if super::search::fd_commands(args).is_empty() => (
+            found.code,
+            String::from_utf8_lossy(&found.stdout).into_owned(),
+            String::from_utf8_lossy(&found.stderr).into_owned(),
+        ),
+        Ok(found) => {
+            let pref = ctx.fallback_preference();
+            let (dec_out, raw_bin) = crate::encoding::decode_vec_smart_preserving_binary(
+                found.stdout,
+                pref,
+                true,
+                ctx.stats.ephemeral,
+            );
+            ctx.stats.meta.lock().raw_stdout_bytes = raw_bin;
+            let dec_err = crate::encoding::decode_vec_smart(found.stderr, pref, true);
+            ctx.record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
+            (found.code, dec_out.text, dec_err.text)
+        }
         Err(e) => (
             if e.starts_with("[blocked by --root") { 1 } else { 2 },
             String::new(),
@@ -430,6 +451,8 @@ fn d_ls(
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
     match run_ls_sync(args, cwd, ctx) {
+        // GNU `ls` reports an operand it cannot open with status 2.
+        Ok((1, out, err)) if err.contains("ls: cannot access") => (2, out, err),
         Ok((code, out, err)) => (code, out, err),
         Err(e) => (
             if e.starts_with("[blocked by --root") { 1 } else { 2 },
@@ -615,7 +638,7 @@ fn d_tr(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(ctx, stdin, |st, out, err| run_tr_sync(args, st, out, err))
+    run_with_captured_pipes(ctx, stdin, |st, out, err| run_tr_sync(args, ctx, st, out, err))
 }
 
 fn d_tee(
@@ -675,6 +698,17 @@ fn d_du(
     run_du_sync(args, cwd, ctx)
 }
 
+fn d_seq(
+    _n: &str,
+    args: &[String],
+    _cwd: &Path,
+    _env: &HashMap<OsString, OsString>,
+    _ctx: &ExecCtx,
+    _stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    crate::builtins_text::run_seq_sync(args)
+}
+
 fn d_path_util(
     name: &str,
     args: &[String],
@@ -707,13 +741,20 @@ fn d_printf(
     args: &[String],
     _cwd: &Path,
     _env: &HashMap<OsString, OsString>,
-    _ctx: &ExecCtx,
+    ctx: &ExecCtx,
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_printf_sync(args)
+    let printed = run_printf_sync(args);
+    let pref = ctx.fallback_preference();
+    let (text, raw) = decode_top_level_stdout(printed.out, pref, ctx.stats.ephemeral);
+    if raw.is_some() {
+        ctx.stats.meta.lock().raw_stdout_bytes = raw;
+    }
+    ctx.record_lossy_replacements(text.invalid_sequences);
+    (printed.code, text.text, printed.err)
 }
 
-fn parse_sleep_duration(raw: &str) -> Result<Duration, String> {
+pub(super) fn parse_sleep_duration(raw: &str) -> Result<Duration, String> {
     if raw.is_empty() {
         return Err("sleep: invalid time interval ''".to_string());
     }
@@ -969,15 +1010,17 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     BuiltinSpec::full("diff", Some(|c, _, _| Some(Rc::new(DiffCommand { ctx: c.clone() }))), d_diff, DirectTier::Fast, false, false),
     BuiltinSpec::full("[", Some(|c, _, _| Some(Rc::new(BracketTestCommand { ctx: c.clone() }))), d_test, DirectTier::None, false, true),
     BuiltinSpec::full("cut", Some(|c, _, _| Some(Rc::new(CutCommand { ctx: c.clone() }))), d_cut, DirectTier::Fast, false, false),
-    BuiltinSpec::full("tr", Some(|c, _, _| Some(Rc::new(TrCommand { stats: c.stats.clone() }))), d_tr, DirectTier::Fast, false, false),
+    BuiltinSpec::full("tr", Some(|c, _, _| Some(Rc::new(TrCommand { ctx: c.clone() }))), d_tr, DirectTier::Fast, false, false),
     BuiltinSpec::full("tee", Some(|c, _, _| Some(Rc::new(TeeCommand { ctx: c.clone() }))), d_tee, DirectTier::None, false, false),
     BuiltinSpec::full("xargs", Some(|c, _, _| Some(Rc::new(XargsCommand { ctx: c.clone() }))), d_xargs, DirectTier::None, false, false),
+    BuiltinSpec::full("seq", Some(|c, _, _| Some(Rc::new(SeqCommand { ctx: c.clone() }))), d_seq, DirectTier::Instant, false, false),
     BuiltinSpec::full("nl", Some(|c, _, _| Some(Rc::new(NlCommand { ctx: c.clone() }))), d_nl, DirectTier::Fast, false, false),
     BuiltinSpec::full("stat", Some(|c, _, _| Some(Rc::new(StatCommand { ctx: c.clone() }))), d_stat, DirectTier::Fast, false, false),
     BuiltinSpec::full("du", Some(|c, _, _| Some(Rc::new(DuCommand { ctx: c.clone() }))), d_du, DirectTier::Fast, false, false),
     BuiltinSpec::full("basename", Some(|c, _, _| Some(Rc::new(PathUtilCommand { ctx: c.clone(), kind: PathUtilKind::Basename }))), d_path_util, DirectTier::Instant, false, false),
     BuiltinSpec::full("dirname", Some(|c, _, _| Some(Rc::new(PathUtilCommand { ctx: c.clone(), kind: PathUtilKind::Dirname }))), d_path_util, DirectTier::Instant, false, false),
     BuiltinSpec::full("realpath", Some(|c, _, _| Some(Rc::new(PathUtilCommand { ctx: c.clone(), kind: PathUtilKind::Realpath }))), d_path_util, DirectTier::Fast, false, false),
+    BuiltinSpec::full("mktemp", Some(|c, _, _| Some(Rc::new(super::mktemp::Mktemp(c.clone())))), super::mktemp::run, DirectTier::None, false, false),
     BuiltinSpec::full("touch", Some(|c, _, _| Some(Rc::new(TouchCommand { ctx: c.clone() }))), d_touch, DirectTier::None, false, false),
     BuiltinSpec::full("printf", Some(|c, _, _| Some(Rc::new(PrintfCommand { stats: c.stats.clone() }))), d_printf, DirectTier::Fast, false, false),
     BuiltinSpec::full("which", Some(|c, _, _| Some(Rc::new(WhichCommand { stats: c.stats.clone() }))), d_which, DirectTier::None, false, false),
@@ -1110,6 +1153,14 @@ pub(crate) fn lookup_env_ci<'a>(env: &'a HashMap<OsString, OsString>, key: &str)
         .map(|(_, v)| v)
 }
 
+pub(super) fn is_builtin_opted_out_name(
+    name: &str,
+    env: &HashMap<OsString, OsString>,
+    has_root: bool,
+) -> bool {
+    lookup_builtin(name).is_some_and(|spec| is_builtin_opted_out_env(spec, Some(env), has_root))
+}
+
 /// `FASTSH_NO_BUILTIN` opt-out check. Always `false` under `--root`
 /// (`has_root`): the opt-out would hand the command to an external binary
 /// that bypasses every built-in path fence.
@@ -1145,14 +1196,17 @@ struct OptOutBuiltinCommand {
     deadline: Option<Instant>,
 }
 
-fn check_unsupported_flag_for_fallback(name: &str, args: &[String]) -> Option<String> {
+pub(super) fn check_unsupported_flag_for_fallback(name: &str, args: &[String]) -> Option<String> {
     if name == "find" {
         return super::search::check_find_unsupported_expr(args);
     }
+    if name == "fd" {
+        return super::search::check_fd_unsupported_flag(args);
+    }
     let (specs, opts): (&[FlagSpec], ParseOptions) = match name {
+        "mktemp" => (super::mktemp::FLAGS, ParseOptions::default()),
         "rg" => (super::search::RG_FLAGS, ParseOptions::default()),
         "grep" => (super::search::GREP_FLAGS, ParseOptions::default()),
-        "fd" => (super::search::FD_FLAGS, ParseOptions::default()),
         "ls" => (super::fs_ops::LS_FLAGS, ParseOptions::default()),
         "cat" => (super::fs_ops::CAT_FLAGS, ParseOptions::default()),
         "head" | "tail" => (
@@ -1198,6 +1252,14 @@ fn check_unsupported_flag_for_fallback(name: &str, args: &[String]) -> Option<St
     };
     match PosixArgParser::parse(name, specs, args, opts) {
         Err(msg) if msg.contains("unsupported flag") => Some(msg),
+        // ripgrep then replaces the matches in context lines before it measures them.
+        Ok(parsed)
+            if name == "rg"
+                && ["max_columns", "replace", "invert_match"].iter().all(|f| parsed.has(f)) =>
+        {
+            Some("rg: unsupported flag combination -M, -v and --replace".to_string())
+        }
+        Ok(parsed) if name == "stat" => crate::builtins_text::stat_unsupported_format(&parsed),
         Ok(_) if name == "jq" => crate::builtins_code::jq_unsupported_filter_reason(args),
         _ => None,
     }
@@ -1208,6 +1270,7 @@ fn is_unsupported_flag_fallback_allowed(name: &str, ctx: &ExecCtx) -> bool {
         && matches!(
             name,
             "rg" | "grep"
+                | "mktemp"
                 | "fd"
                 | "find"
                 | "ls"
@@ -1246,6 +1309,45 @@ pub(super) fn is_windows_inbox_trap(exe: &Path) -> bool {
 
 /// Resolves the external binary a rejected built-in invocation may fall back
 /// to. `Err` carries a short, path-free reason suitable for stderr.
+/// Why this run should go to the real program: flags the built-in rejects, or for `sed` and
+/// `awk` a script it could not run exactly. Judged on expanded arguments, so only at run time.
+fn runtime_fallback_reason(name: &str, args: &[String]) -> Option<String> {
+    check_unsupported_flag_for_fallback(name, args).or_else(|| match name {
+        "sed" => super::text_ops::sed_unsupported_reason(args),
+        "awk" => crate::builtins_text::awk_needs_real(args),
+        _ => None,
+    })
+}
+
+/// The real program that runs in place of a built-in without what `args` ask for.
+pub(super) fn real_program(
+    name: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+) -> Option<PathBuf> {
+    let reason = runtime_fallback_reason(name, args)?;
+    let exe = resolve_safe_external_fallback(name, cwd, env, ctx).ok()?;
+    note_real_program(&ctx.stats, name, &reason);
+    Some(exe)
+}
+
+/// Says in the footer that the real program ran. In the command's own stderr the note would be
+/// one more line of its output for `2>&1`.
+fn note_real_program(stats: &ExecStats, name: &str, reason: &str) {
+    add_hint(stats, format!("ran the real {name}: {reason}"));
+}
+
+fn add_hint(stats: &ExecStats, note: String) {
+    let mut meta = stats.meta.lock();
+    meta.hint = Some(match meta.hint.take() {
+        Some(prev) if prev.contains(&note) => prev,
+        Some(prev) if !prev.is_empty() => format!("{prev} · {note}"),
+        _ => note,
+    });
+}
+
 fn resolve_safe_external_fallback(
     name: &str,
     cwd: &Path,
@@ -1287,7 +1389,7 @@ impl ShellCommand for OptOutBuiltinCommand {
             .execute(context);
         }
         let arg_strs = arg_strings(&context.args);
-        let Some(reason) = check_unsupported_flag_for_fallback(self.spec.name, &arg_strs) else {
+        let Some(reason) = runtime_fallback_reason(self.spec.name, &arg_strs) else {
             return self.builtin.execute(context);
         };
         // #154: the PATH probe walks the file system, so it runs off the LocalSet;
@@ -1307,14 +1409,7 @@ impl ShellCommand for OptOutBuiltinCommand {
             .unwrap_or(Err("external fallback lookup failed"));
             match probe {
                 Ok(exe) => {
-                    let msg = format!("[fastsh: {reason} — falling back to external '{name}']\n");
-                    write_pipes_async(
-                        ShellPipeWriter::null(),
-                        context.stderr.clone(),
-                        Vec::new(),
-                        msg.into_bytes(),
-                    )
-                    .await;
+                    note_real_program(&ctx.stats, name, &reason);
                     ExternalWinCommand {
                         command_name: name.to_string(),
                         ctx,
@@ -3694,6 +3789,7 @@ fn eval_test_unary(op: &str, arg: &str, cwd: &Path, ctx: &ExecCtx) -> Result<boo
     match op {
         "-n" => Ok(!arg.is_empty()),
         "-z" => Ok(arg.is_empty()),
+        _ if arg.is_empty() => Ok(false),
         "-L" | "-h" => {
             // Use `Unlink` so `--root` checks the link's parent without dereferencing the final link.
             let resolved = ctx.resolve_path(cwd, arg, PathAccess::Unlink)?;
@@ -3731,8 +3827,123 @@ fn eval_test_unary(op: &str, arg: &str, cwd: &Path, ctx: &ExecCtx) -> Result<boo
     }
 }
 
+/// The file and string tests shared by `test`, `[` and `[[`.
+pub(super) fn test_unary(op: &str, arg: &str, cwd: &Path, ctx: &ExecCtx) -> Result<bool, String> {
+    eval_test_unary(op, arg, cwd, ctx)
+}
+
+pub(super) fn test_binary(
+    lhs: &str,
+    op: &str,
+    rhs: &str,
+    cwd: &Path,
+    ctx: &ExecCtx,
+) -> Result<bool, String> {
+    if !matches!(op, "-nt" | "-ot" | "-ef") {
+        return eval_test_binary(lhs, op, rhs);
+    }
+    let a = ctx.resolve_path(cwd, lhs, PathAccess::Read)?;
+    let b = ctx.resolve_path(cwd, rhs, PathAccess::Read)?;
+    if op == "-ef" {
+        return Ok(match (canonicalize_clean(&a), canonicalize_clean(&b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        });
+    }
+    let time = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    // A missing file is older than any existing one.
+    Ok(if op == "-nt" {
+        time(&a) > time(&b)
+    } else {
+        time(&a) < time(&b)
+    })
+}
+
+const TEST_BINARY_OPS: &[&str] = &[
+    "=", "==", "!=", "<", ">", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-nt", "-ot", "-ef",
+];
+
+/// `test` with more than four operands: `!`, `-a`, `-o` and parentheses.
+struct TestExpr<'a> {
+    args: &'a [String],
+    pos: usize,
+    cwd: &'a Path,
+    ctx: &'a ExecCtx,
+}
+
+impl TestExpr<'_> {
+    fn peek(&self, ahead: usize) -> Option<&str> {
+        self.args.get(self.pos + ahead).map(String::as_str)
+    }
+
+    fn eval(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<bool, String> {
+        let mut expr = TestExpr {
+            args,
+            pos: 0,
+            cwd,
+            ctx,
+        };
+        let res = expr.or()?;
+        match expr.pos == args.len() {
+            true => Ok(res),
+            false => Err("too many arguments".to_string()),
+        }
+    }
+
+    fn or(&mut self) -> Result<bool, String> {
+        let mut res = self.and()?;
+        while self.peek(0) == Some("-o") {
+            self.pos += 1;
+            res |= self.and()?;
+        }
+        Ok(res)
+    }
+
+    fn and(&mut self) -> Result<bool, String> {
+        let mut res = self.primary()?;
+        while self.peek(0) == Some("-a") {
+            self.pos += 1;
+            res &= self.primary()?;
+        }
+        Ok(res)
+    }
+
+    fn primary(&mut self) -> Result<bool, String> {
+        let first = self.peek(0).ok_or("argument expected")?.to_string();
+        let op = self.peek(1).filter(|op| TEST_BINARY_OPS.contains(op));
+        if let (Some(op), Some(rhs)) = (op, self.peek(2)) {
+            let res = test_binary(&first, op, rhs, self.cwd, self.ctx);
+            self.pos += 3;
+            return res;
+        }
+        self.pos += 1;
+        if first == "!" {
+            return Ok(!self.primary()?);
+        }
+        if first == "(" {
+            let res = self.or()?;
+            if self.peek(0) != Some(")") {
+                return Err("`)' expected".to_string());
+            }
+            self.pos += 1;
+            return Ok(res);
+        }
+        let takes_operand = first.len() == 2 && first.starts_with('-');
+        match self.peek(0) {
+            Some(arg) if takes_operand && !matches!(arg, "-a" | "-o" | ")") => {
+                let res = eval_test_unary(&first, arg, self.cwd, self.ctx);
+                self.pos += 1;
+                res
+            }
+            _ => Ok(!first.is_empty()),
+        }
+    }
+}
+
 fn eval_test_binary(lhs: &str, op: &str, rhs: &str) -> Result<bool, String> {
     match op {
+        "<" => Ok(lhs < rhs),
+        ">" => Ok(lhs > rhs),
         "=" | "==" => Ok(lhs == rhs),
         "!=" => Ok(lhs != rhs),
         "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
@@ -3783,12 +3994,11 @@ fn run_test_sync(
         }
         // POSIX 3-arg rule: a binary primary in the middle wins over a
         // leading `!`, so `test "!" = "!"` compares strings (true).
-        3 if matches!(
-            slice[1].as_str(),
-            "=" | "==" | "!=" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"
-        ) =>
-        {
-            eval_test_binary(&slice[0], &slice[1], &slice[2])
+        3 if TEST_BINARY_OPS.contains(&slice[1].as_str()) => {
+            test_binary(&slice[0], &slice[1], &slice[2], cwd, ctx)
+        }
+        3 if matches!(slice[1].as_str(), "-a" | "-o") || slice[0] == "(" => {
+            TestExpr::eval(slice, cwd, ctx)
         }
         3 => {
             if slice[0] == "!" {
@@ -3797,8 +4007,7 @@ fn run_test_sync(
                 eval_test_binary(&slice[0], &slice[1], &slice[2])
             }
         }
-        4 if slice[0] == "!" => eval_test_binary(&slice[1], &slice[2], &slice[3]).map(|b| !b),
-        _ => Err("too many arguments".to_string()),
+        _ => TestExpr::eval(slice, cwd, ctx),
     };
     match res {
         Ok(true) => (0, String::new(), String::new()),
@@ -4081,15 +4290,15 @@ impl ShellCommand for FetchCommand {
 }
 
 fn parse_fetch_line_range(v: &str) -> Result<(usize, usize), String> {
-    if let Some((a, b)) = v.split_once('-') {
+    if let Some((a, b)) = v.split_once(['-', ':']) {
         let start: usize = a
             .trim()
             .parse()
-            .map_err(|_| format!("fetch: invalid --lines '{v}' (expected N or START-END)"))?;
+            .map_err(|_| format!("fetch: invalid --lines '{v}' (expected N, START-END or START:END)"))?;
         let end: usize = b
             .trim()
             .parse()
-            .map_err(|_| format!("fetch: invalid --lines '{v}' (expected N or START-END)"))?;
+            .map_err(|_| format!("fetch: invalid --lines '{v}' (expected N, START-END or START:END)"))?;
         if start == 0 || end < start {
             return Err(format!(
                 "fetch: invalid --lines '{v}' (expected 1 <= START <= END)"
@@ -4100,7 +4309,7 @@ fn parse_fetch_line_range(v: &str) -> Result<(usize, usize), String> {
         let n: usize = v
             .trim()
             .parse()
-            .map_err(|_| format!("fetch: invalid --lines '{v}' (expected N or START-END)"))?;
+            .map_err(|_| format!("fetch: invalid --lines '{v}' (expected N, START-END or START:END)"))?;
         if n == 0 {
             return Err(format!("fetch: invalid --lines '{v}' (must be >= 1)"));
         }
@@ -4259,7 +4468,12 @@ struct ExternalWinCommand {
 /// Records capture truncation that happened INSIDE a pipeline stage (the
 /// stage's own output was cut before the next stage or the outer capture saw
 /// it) as one footer hint, never as bytes in the stage's stderr stream.
-fn note_nested_truncation(stats: &ExecStats, name: &str, dropped_stdout: u64, dropped_stderr: u64) {
+pub(super) fn note_nested_truncation(
+    stats: &ExecStats,
+    name: &str,
+    dropped_stdout: u64,
+    dropped_stderr: u64,
+) {
     if dropped_stdout == 0 && dropped_stderr == 0 {
         return;
     }
@@ -4267,11 +4481,7 @@ fn note_nested_truncation(stats: &ExecStats, name: &str, dropped_stdout: u64, dr
     let note = format!(
         "'{name}' output exceeded the {cap_mib} MiB capture cap ({dropped_stdout} stdout / {dropped_stderr} stderr bytes dropped)"
     );
-    let mut meta = stats.meta.lock();
-    meta.hint = Some(match meta.hint.take() {
-        Some(prev) if !prev.is_empty() => format!("{prev} · {note}"),
-        _ => note,
-    });
+    add_hint(stats, note);
 }
 
 /// Fail-closed classifier for external commands that are guaranteed not to mutate the workspace.
@@ -4606,6 +4816,12 @@ impl ShellCommand for ExternalWinCommand {
                         return if msg.contains("command not found") { 127 } else { 1 };
                     }
                 };
+                if let Some(msg) =
+                    refuse_program_outside_root(&command_name, &exe, ctx.root.as_deref())
+                {
+                    let _ = stderr.write_line(&msg);
+                    return 1;
+                }
                 let res = runner_win::run_external(
                     &exe,
                     &args,
@@ -4666,7 +4882,7 @@ fn format_shell_parse_error(err: impl std::fmt::Display) -> String {
     let raw = err.to_string();
     if raw.contains("Unsupported reserved word") {
         format!(
-            "shell parse error: {raw}\nHint: fastsh uses a subset POSIX parser (no `if`/`for`/`while`/`until`/`case` or shell functions); fan out multi-target checks with `run_batch` (`cmds`) or fall back to the native shell."
+            "shell parse error: {raw}\nHint: check compound syntax balance (`if`/`then`/`fi`, `for`/`while`/`do`/`done`, `case`/`esac`, functions) or fan out independent commands with `run_batch` (`cmds`)."
         )
     } else {
         format!("shell parse error: {raw}")
@@ -4720,16 +4936,54 @@ pub enum CliStdinMode {
     Disabled,
 }
 
+/// Whether a read from this pipe would return at once. Anything but an open, empty pipe counts.
+pub(super) fn pipe_has_input_or_eof(reader: &ShellPipeReader) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+    let ShellPipeReader::OsPipe(pipe) = reader else {
+        return true;
+    };
+    let mut avail: u32 = 0;
+    // SAFETY: `pipe` owns a live handle for the whole call; null output pointers are allowed.
+    let ok = unsafe {
+        PeekNamedPipe(
+            pipe.as_raw_handle() as _,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut avail,
+            std::ptr::null_mut(),
+        )
+    };
+    // A failing peek means the writer is gone (end of input) or the handle is not a pipe.
+    ok == 0 || avail > 0
+}
+
+/// Refuses a program that was named by a path leading outside `--root`. Programs found on
+/// `PATH` are the user's tools and stay available.
+pub(super) fn refuse_program_outside_root(
+    name: &str,
+    exe: &Path,
+    root: Option<&Path>,
+) -> Option<String> {
+    let root = root?;
+    if !name.contains(['/', '\\', ':']) {
+        return None;
+    }
+    match super::fence::check_path_within_clean_root(root, exe, PathAccess::Read) {
+        Ok(_) => None,
+        Err(_) => Some(super::fence::blocked_root_path_err(name, root)),
+    }
+}
+
 /// Duplicates this process's stdin as a `ShellPipeReader` when `mode` allows it. Fallible
 /// end to end: a NULL / invalid / failing-to-duplicate handle yields `None` (never panics
-/// like `ShellPipeReader::stdin()`), and nothing is read here.
+/// like `ShellPipeReader::stdin()`), and nothing is read or waited for here.
 fn forwarded_cli_stdin(mode: CliStdinMode) -> Option<ShellPipeReader> {
     use std::os::windows::io::{AsRawHandle, BorrowedHandle};
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_BROKEN_PIPE};
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileType, FILE_TYPE_DISK, FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN,
     };
-    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
     if mode == CliStdinMode::Disabled {
         return None;
     }
@@ -4741,42 +4995,7 @@ fn forwarded_cli_stdin(mode: CliStdinMode) -> Option<ShellPipeReader> {
     // not INVALID_HANDLE_VALUE); GetFileType only queries it.
     let file_type = unsafe { GetFileType(raw as _) };
     let forward = match mode {
-        CliStdinMode::Auto => match file_type {
-            FILE_TYPE_DISK => true,
-            FILE_TYPE_PIPE => {
-                // Agent harnesses (Node `stdio: 'pipe'`, Python `stdin=PIPE`) often leave an
-                // open idle pipe attached to child processes. Peek once, with a 5 ms grace
-                // re-peek for fast shell pipelines (`echo hi | fastsh run ...`), and fall back
-                // to NUL when the pipe stays empty and open; callers with slow producers pass
-                // `--stdin` (`CliStdinMode::Force`).
-                let pipe_has_input_or_eof = || -> bool {
-                    let mut avail: u32 = 0;
-                    // SAFETY: `raw` is our live stdin pipe handle; null output pointers are allowed.
-                    let ok = unsafe {
-                        PeekNamedPipe(
-                            raw as _,
-                            std::ptr::null_mut(),
-                            0,
-                            std::ptr::null_mut(),
-                            &mut avail,
-                            std::ptr::null_mut(),
-                        )
-                    };
-                    if ok != 0 {
-                        avail > 0
-                    } else {
-                        unsafe { GetLastError() == ERROR_BROKEN_PIPE }
-                    }
-                };
-                if pipe_has_input_or_eof() {
-                    true
-                } else {
-                    std::thread::sleep(Duration::from_millis(5));
-                    pipe_has_input_or_eof()
-                }
-            }
-            _ => false,
-        },
+        CliStdinMode::Auto => matches!(file_type, FILE_TYPE_DISK | FILE_TYPE_PIPE),
         CliStdinMode::Force => file_type != FILE_TYPE_UNKNOWN,
         CliStdinMode::Disabled => false,
     };
@@ -4823,6 +5042,11 @@ async fn run_cli_command_with_root_str_cwd_and_stdin(
     timeout_ms: Option<u64>,
     stdin_mode: CliStdinMode,
 ) -> anyhow::Result<RunOutput> {
+    let stdin = forwarded_cli_stdin(stdin_mode);
+    // Agent harnesses often leave an open pipe attached that never carries anything. Whether to
+    // wait for it is decided when a command reads it, not here.
+    let late_stdin = stdin_mode == CliStdinMode::Auto
+        && stdin.as_ref().is_some_and(|r| !pipe_has_input_or_eof(r));
     run_command_core(
         cmd,
         cwd,
@@ -4832,7 +5056,8 @@ async fn run_cli_command_with_root_str_cwd_and_stdin(
         Vec::new(),
         None,
         true,
-        forwarded_cli_stdin(stdin_mode),
+        stdin,
+        late_stdin,
     )
     .await
 }
@@ -4988,7 +5213,6 @@ fn is_reserved_shell_command(lower: &str) -> bool {
             | "exec"
             | "let"
             | "getopts"
-            | "mktemp"
     )
 }
 
@@ -5021,7 +5245,7 @@ async fn try_direct_external(
         return Ok(None);
     }
 
-    let stats = Arc::new(ExecStats::default());
+    let stats = Arc::new(ExecStats::for_request(cancel));
     stats.used_external.store(true, Ordering::Relaxed);
     #[cfg(test)]
     DIRECT_EXTERNAL_HITS.with(|hits| hits.set(hits.get() + 1));
@@ -5062,6 +5286,7 @@ async fn try_direct_external(
     let abort_ev_for_ext = abort_event.clone();
     let proc_env = runner_win::cached_process_env_ref();
     let ext_stdin = stdin.take().map(PipeReadAdapter);
+    let root_owned = root.map(Path::to_path_buf);
 
     let mut handle = tokio::task::spawn_blocking(move || -> (i32, String, String) {
         let exe = match runner_win::resolve_executable(OsStr::new(&name_owned), &cwd_owned, proc_env) {
@@ -5071,7 +5296,10 @@ async fn try_direct_external(
                 return (code, String::new(), format!("{msg}\n"));
             }
         };
-        let res = runner_win::run_external(
+        if let Some(msg) = refuse_program_outside_root(&name_owned, &exe, root_owned.as_deref()) {
+            return (1, String::new(), format!("{msg}\n"));
+        }
+        let res = runner_win::run_external_with_cap(
             &exe,
             &os_args,
             &cwd_owned,
@@ -5080,6 +5308,8 @@ async fn try_direct_external(
             deadline,
             &stats_for_ext.abort_flag,
             abort_ev_for_ext.as_deref(),
+            runner_win::MAX_PIPE_CAPTURE_BYTES,
+            stats_for_ext.tap.as_ref(),
         );
         if !is_readonly_external(&name_owned, &os_args) {
             workspace_cache::global().invalidate_tree(&inv_root);
@@ -5180,8 +5410,7 @@ async fn try_direct_external(
 const JQ_UNSUPPORTED_PREFIX: &str = "jq: unsupported in built-in jq:";
 
 /// Runs the external binary a direct-path built-in deferred to and returns
-/// `(exit_code, stdout, stderr)` with the `[fastsh: ... falling back ...]`
-/// notice prefixed to stderr. The blocking child is raced against the client
+/// `(exit_code, stdout, stderr)`; the footer names it. The blocking child is raced against the client
 /// cancel and the deadline (#24): an abort sets `abort_flag`, signals the
 /// abort event (created here when the built-in tier had none), and gives the
 /// child a short grace to be reaped before reporting 124.
@@ -5314,11 +5543,8 @@ async fn run_direct_external_fallback(
                 ext.truncated_stdout_bytes,
                 ext.truncated_stderr_bytes,
             );
-            Ok((
-                ext.exit_code,
-                dec_out.text,
-                format!("[fastsh: {reason} — falling back to external '{lower}']\n{ext_err}"),
-            ))
+            note_real_program(stats, lower, reason);
+            Ok((ext.exit_code, dec_out.text, ext_err))
         }
         Err(msg) => Ok((1, String::new(), format!("{msg}\n"))),
     }
@@ -5399,7 +5625,9 @@ async fn try_direct_builtin(
     };
     let live_fallback_pref = crate::encoding::fallback_preference_from_env_map(None);
     ctx.set_fallback_pref(live_fallback_pref);
-    let mut direct_env = if spec.needs_process_env {
+    let needs_env =
+        spec.needs_process_env || (lower == "fd" && !super::search::fd_commands(&args).is_empty());
+    let mut direct_env = if needs_env {
         runner_win::cached_process_env()
     } else {
         HashMap::new()
@@ -5412,8 +5640,8 @@ async fn try_direct_builtin(
     // there and could never resolve the binary. No binary: fall through and
     // let the built-in report its clear error (jq: exit 3).
     let mut pre_fallback = None;
-    if !spec.needs_process_env && is_unsupported_flag_fallback_allowed(&lower, &ctx) {
-        if let Some(reason) = check_unsupported_flag_for_fallback(&lower, &args) {
+    if !needs_env && is_unsupported_flag_fallback_allowed(&lower, &ctx) {
+        if let Some(reason) = runtime_fallback_reason(&lower, &args) {
             let proc_env = runner_win::cached_process_env();
             match resolve_safe_external_fallback(&lower, cwd, &proc_env, &ctx) {
                 Ok(exe) => {
@@ -5555,7 +5783,7 @@ async fn try_direct_builtin(
 /// `ms + 200` arithmetic.
 const MAX_TIMEOUT_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
 
-pub(super) async fn run_command_with_root_env_and_files_cancel(
+pub(crate) async fn run_command_with_root_env_and_files_cancel(
     cmd: &str,
     cwd: Option<&str>,
     timeout_ms: Option<u64>,
@@ -5575,6 +5803,339 @@ pub(super) async fn run_command_with_root_env_and_files_cancel(
         false,
     )
     .await
+}
+
+pub(super) enum LeafStdin {
+    None,
+    File(File),
+    /// Some bytes, and what follows them.
+    Stream {
+        prefix: Vec<u8>,
+        rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+    },
+}
+
+/// What a command left of a `LeafStdin::Stream`.
+pub(super) type LeafRest = (Vec<u8>, Option<std::sync::mpsc::Receiver<Vec<u8>>>);
+
+/// Fills the pipe that a leaf command reads, and takes back what is still in it at the end.
+struct LeafFeeder {
+    reader: ShellPipeReader,
+    task: tokio::task::JoinHandle<LeafRest>,
+}
+
+impl LeafFeeder {
+    /// The command has ended, and `reader_done` says so.
+    async fn unread(self) -> Option<LeafRest> {
+        let mut reader = self.reader;
+        // Emptying the pipe also releases a task that waits for room in it.
+        let left = tokio::task::spawn_blocking(move || {
+            let mut left = Vec::new();
+            let mut buf = [0u8; 16 * 1024];
+            while let Ok(n @ 1..) = reader.read(&mut buf) {
+                left.extend_from_slice(&buf[..n]);
+            }
+            left
+        });
+        let (unsent, rx) = self.task.await.ok()?;
+        let mut rest = left.await.ok()?;
+        rest.extend(unsent);
+        Some((rest, rx))
+    }
+}
+
+/// Captured bytes of one stream plus how many were dropped beyond the capture cap.
+pub(super) type LeafCapture = (Vec<u8>, u64);
+
+pub(super) type LeafChunkCb = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+fn pipe_to_stream_or_vec_handle(
+    mut reader: ShellPipeReader,
+    live_cb: Option<LeafChunkCb>,
+    cap: usize,
+) -> tokio::task::JoinHandle<(Vec<u8>, u64)> {
+    if let Some(cb) = live_cb {
+        tokio::task::spawn_blocking(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => cb(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            (Vec::new(), 0)
+        })
+    } else {
+        pipe_to_capped_vec_handle(reader, cap)
+    }
+}
+
+/// The reader a leaf command sees, and the task that fills it. Runs inside a Tokio runtime.
+fn open_leaf_stdin(
+    stdin_src: LeafStdin,
+    reader_done: &Arc<AtomicBool>,
+    stats: &Arc<ExecStats>,
+) -> (ShellPipeReader, Option<LeafFeeder>) {
+    match stdin_src {
+        LeafStdin::None => {
+            let r = match File::open("NUL") {
+                Ok(f) => ShellPipeReader::from_std(f),
+                Err(_) => {
+                    let (r, w) = pipe();
+                    drop(w);
+                    r
+                }
+            };
+            (r, None)
+        }
+        LeafStdin::File(file) => (ShellPipeReader::from_std(file), None),
+        LeafStdin::Stream { prefix, mut rx } => {
+            let (r, mut w) = pipe();
+            let done = reader_done.clone();
+            let stats = stats.clone();
+            let task = tokio::task::spawn_blocking(move || {
+                let mut unsent = prefix;
+                let mut sent = 0;
+                while !done.load(Ordering::Acquire) && !stats.abort_flag.load(Ordering::Acquire) {
+                    if sent < unsent.len() {
+                        let end = unsent.len().min(sent + 64 * 1024);
+                        if w.write_all(&unsent[sent..end]).is_err() {
+                            break;
+                        }
+                        sent = end;
+                        continue;
+                    }
+                    unsent.clear();
+                    sent = 0;
+                    let Some(source) = rx.as_ref() else {
+                        break;
+                    };
+                    match source.recv_timeout(std::time::Duration::from_millis(20)) {
+                        Ok(chunk) => unsent = chunk,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => rx = None,
+                    }
+                }
+                unsent.drain(..sent);
+                (unsent, rx)
+            });
+            (r.clone(), Some(LeafFeeder { reader: r, task }))
+        }
+    }
+}
+
+type DirectLeaf = fn(
+    &[String],
+    &Path,
+    &HashMap<OsString, OsString>,
+    &ExecCtx,
+    ShellPipeReader,
+    &mut ShellPipeWriter,
+    &mut ShellPipeWriter,
+) -> i32;
+
+/// Built-ins that are one blocking function over their pipes, with the status that stands for
+/// a crash in them.
+fn direct_leaf_function(name: &str) -> Option<(DirectLeaf, i32)> {
+    Some(match name {
+        "cat" => (|a, cwd, _, ctx, i, o, e| run_cat_sync(a, cwd, ctx, i, o, e), 1),
+        "head" => (|a, cwd, _, ctx, i, o, e| run_head_or_tail_sync(true, a, cwd, ctx, i, o, e), 1),
+        "tail" => (|a, cwd, _, ctx, i, o, e| run_head_or_tail_sync(false, a, cwd, ctx, i, o, e), 1),
+        "wc" => (|a, cwd, _, ctx, i, o, e| run_wc_sync(a, cwd, ctx, i, o, e), 1),
+        "cut" => (|a, cwd, _, ctx, i, o, e| run_cut_sync(a, cwd, ctx, i, o, e), 1),
+        "tr" => (|a, _, _, ctx, i, o, e| run_tr_sync(a, ctx, i, o, e), 1),
+        "nl" => (|a, cwd, _, ctx, i, o, e| run_nl_sync(a, cwd, ctx, i, o, e), 1),
+        "fold" => (|a, cwd, _, ctx, i, o, e| run_fold_sync(a, cwd, ctx, i, o, e), 1),
+        "sort" => (|a, cwd, _, ctx, i, o, e| run_sort_sync(a, cwd, ctx, i, o, e), 2),
+        "uniq" => (|a, cwd, _, ctx, i, o, e| run_uniq_sync(a, cwd, ctx, i, o, e), 2),
+        "sed" => (|a, cwd, _, ctx, i, o, e| run_sed_sync(a, cwd, ctx, i, o, e), 2),
+        "awk" => (|a, cwd, _, ctx, i, o, e| run_awk_sync(a, cwd, ctx, i, o, e), 2),
+        "rg" => (|a, cwd, env, ctx, i, o, e| run_search_on_pipes(true, a, cwd, env, ctx, i, o, e), 2),
+        "grep" => (|a, cwd, env, ctx, i, o, e| run_search_on_pipes(false, a, cwd, env, ctx, i, o, e), 2),
+        _ => return None,
+    })
+}
+
+/// Stack that must be free for a built-in. The threads of the server have 8 MiB, those of
+/// the tests 2 MiB.
+const DIRECT_LEAF_STACK: usize = if cfg!(test) { 1 << 20 } else { 4 << 20 };
+
+fn direct_leaf(
+    args: &[String],
+    env: &HashMap<OsString, OsString>,
+    has_root: bool,
+) -> Option<(DirectLeaf, i32)> {
+    let leaf = direct_leaf_function(&args[0])?;
+    let spec = BUILTIN_REGISTRY.iter().find(|b| b.name == args[0])?;
+    let runs_here = !is_builtin_opted_out_env(spec, Some(env), has_root)
+        && runtime_fallback_reason(spec.name, &args[1..]).is_none()
+        && tokio::runtime::Handle::try_current().is_ok()
+        && runner_win::free_stack_bytes() >= DIRECT_LEAF_STACK;
+    runs_here.then_some(leaf)
+}
+
+/// Runs a built-in on the calling thread, only its pipes are served by others.
+#[allow(clippy::too_many_arguments)]
+fn run_direct_leaf(
+    (leaf, crashed): (DirectLeaf, i32),
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    stdin_src: LeafStdin,
+    live_stdout: Option<LeafChunkCb>,
+    live_stderr: Option<LeafChunkCb>,
+) -> (i32, LeafCapture, LeafCapture, Option<LeafRest>) {
+    ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+    ctx.record_fallback_from_env(env);
+    let reader_done = Arc::new(AtomicBool::new(false));
+    let (stdin, feeder) = open_leaf_stdin(stdin_src, &reader_done, &ctx.stats);
+    let (stdout_r, mut stdout_w) = pipe();
+    let (stderr_r, mut stderr_w) = pipe();
+    let cap = runner_win::MAX_PIPE_CAPTURE_BYTES;
+    let stdout_reader = pipe_to_stream_or_vec_handle(stdout_r, live_stdout, cap);
+    let stderr_reader = pipe_to_stream_or_vec_handle(stderr_r, live_stderr, cap);
+    let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        leaf(&args[1..], cwd, env, ctx, stdin, &mut stdout_w, &mut stderr_w)
+    }))
+    .unwrap_or(crashed);
+    drop((stdout_w, stderr_w));
+    reader_done.store(true, Ordering::Release);
+    tokio::runtime::Handle::current().block_on(async {
+        let unread = match feeder {
+            Some(feeder) => feeder.unread().await,
+            None => None,
+        };
+        let out = stdout_reader.await.unwrap_or_default();
+        (code, out, stderr_reader.await.unwrap_or_default(), unread)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_leaf_for_plan(
+    args: &[String],
+    cwd: &Path,
+    env_vars: &HashMap<OsString, OsString>,
+    stdin_src: LeafStdin,
+    root: Option<&Path>,
+    allowed_read_files: &[PathBuf],
+    deadline: Option<Instant>,
+    stats: &Arc<ExecStats>,
+    abort_event: Option<&Arc<runner_win::OwnedHandle>>,
+    live_stdout: Option<LeafChunkCb>,
+    live_stderr: Option<LeafChunkCb>,
+) -> Result<(i32, LeafCapture, LeafCapture, Option<LeafRest>), String> {
+    let cmd = &args.iter().map(|a| shell_single_quote(a)).collect::<Vec<_>>().join(" ");
+    let normalized_cmd = preprocess_command_cow(cmd);
+    let rewrite_table = RewriteTable::default();
+    let multi_cmd = preprocess_multiple_redirects(&normalized_cmd, &rewrite_table)?;
+    let param_cmd = preprocess_param_expansions(&multi_cmd)?;
+    let arith_cmd = preprocess_arithmetic(&param_cmd)?;
+    let root_owned = root.map(Path::to_path_buf);
+    // The words mean exactly what they say: no need for the parser and a shell of its own.
+    if *arith_cmd == **cmd {
+        if let Some(leaf) = direct_leaf(args, env_vars, root.is_some()) {
+            let ctx = ExecCtx {
+                stats: stats.clone(),
+                root: root_owned,
+                abort_event: abort_event.cloned(),
+                allowed_read_files: Arc::new(allowed_read_files.to_vec()),
+            };
+            return Ok(run_direct_leaf(
+                leaf, args, cwd, env_vars, &ctx, stdin_src, live_stdout, live_stderr,
+            ));
+        }
+    }
+    let mut list = parser::parse(&arith_cmd).map_err(format_shell_parse_error)?;
+
+    let mut ast_info = AstWalkInfo::default();
+    collect_ast_commands(&list, cwd, root_owned.as_deref(), &rewrite_table, &mut ast_info)?;
+    if ast_info.has_builtin {
+        stats.used_builtin.store(true, Ordering::Relaxed);
+    }
+    if !ast_info.externals.is_empty() {
+        stats.used_external.store(true, Ordering::Relaxed);
+    }
+    uppercase_var_names(&mut list);
+    rewrite_shell_words_into(&mut list, &rewrite_table, root_owned.is_some());
+    rewrite_dynamic_commands(&mut list);
+
+    let cache_tree_root = root_owned.clone().unwrap_or_else(|| cwd.to_path_buf());
+    for p in &ast_info.output_redirects {
+        workspace_cache::global().invalidate_file_mutation(p, true);
+    }
+    if ast_info.has_dynamic_output_redirect {
+        workspace_cache::global().invalidate_tree(&cache_tree_root);
+    }
+
+    let ctx = ExecCtx {
+        stats: stats.clone(),
+        root: root_owned.clone(),
+        abort_event: abort_event.cloned(),
+        allowed_read_files: Arc::new(allowed_read_files.to_vec()),
+    };
+    ctx.record_fallback_from_env(env_vars);
+
+    let env_clone = env_vars.clone();
+    let cwd_owned = cwd.to_path_buf();
+    let output_redirects = ast_info.output_redirects.clone();
+    let has_dyn_redir = ast_info.has_dynamic_output_redirect;
+    let stats_for_stdin = stats.clone();
+
+    let run_future = async move {
+        let custom_commands = build_custom_commands(&ctx, &ast_info, deadline, &rewrite_table);
+        let kill_signal = KillSignal::default();
+        let state = ShellState::new(env_clone, cwd_owned, custom_commands, kill_signal.clone());
+        let reader_done = Arc::new(AtomicBool::new(false));
+
+        let (stdin, feeder) = open_leaf_stdin(stdin_src, &reader_done, &stats_for_stdin);
+
+        let (stdout_r, stdout_w) = pipe();
+        let (stderr_r, stderr_w) = pipe();
+        let stdout_handle =
+            pipe_to_stream_or_vec_handle(stdout_r, live_stdout, runner_win::MAX_PIPE_CAPTURE_BYTES);
+        let stderr_handle =
+            pipe_to_stream_or_vec_handle(stderr_r, live_stderr, runner_win::MAX_PIPE_CAPTURE_BYTES);
+
+        let code = execute_with_pipes(list, state, stdin, stdout_w, stderr_w).await;
+        reader_done.store(true, Ordering::Release);
+        let unread = match feeder {
+            Some(feeder) => feeder.unread().await,
+            None => None,
+        };
+        let out_b = stdout_handle.await.unwrap_or_default();
+        let err_b = stderr_handle.await.unwrap_or_default();
+        (code, out_b, err_b, unread)
+    };
+
+    let (code, out_b, err_b, unread) = match tokio::runtime::Handle::try_current() {
+        Ok(h) => {
+            let local = tokio::task::LocalSet::new();
+            h.block_on(local.run_until(run_future))
+        }
+        Err(_) => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed to create leaf runtime: {e}"))?;
+            let local = tokio::task::LocalSet::new();
+            rt.block_on(local.run_until(run_future))
+        }
+    };
+
+    let code = match stats.arith_failed.swap(false, Ordering::Relaxed) {
+        true if code == 0 => 1,
+        _ => code,
+    };
+    for p in &output_redirects {
+        workspace_cache::global().invalidate_file_mutation(p, true);
+    }
+    if has_dyn_redir {
+        workspace_cache::global().invalidate_tree(&cache_tree_root);
+    }
+    Ok((code, out_b, err_b, unread))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5598,8 +6159,163 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
         cancel,
         ephemeral_direct,
         None,
+        false,
     )
     .await
+}
+
+/// Whether `cmd` can only be one command whose words stand for themselves, which the direct
+/// paths run without the evaluator.
+fn is_literal_command(cmd: &str) -> bool {
+    let mut quote = None;
+    for (i, b) in cmd.bytes().enumerate() {
+        match (quote, b) {
+            (None, b'\'' | b'"') => quote = Some(b),
+            (Some(q), _) if q == b => quote = None,
+            (Some(b'\''), _) => {}
+            (Some(_), b'$' | b'`' | b'\\') => return false,
+            (Some(_), _) => {}
+            (None, b'%') if i == 0 => return false,
+            (None, _) if b"$`\\*?[{}~!;|&<>()\n".contains(&b) => return false,
+            (None, _) => {}
+        }
+    }
+    !cmd.starts_with("\"%")
+}
+
+/// Runs a script on the evaluator, or whole in Git Bash when the evaluator cannot run it.
+#[allow(clippy::too_many_arguments)]
+async fn run_script(
+    script: &str,
+    resolved_cwd: PathBuf,
+    root_owned: Option<PathBuf>,
+    extra_env: Option<&HashMap<OsString, OsString>>,
+    allowed_read_files: Vec<PathBuf>,
+    timeout_ms: Option<u64>,
+    cancel: Option<CancelHandle>,
+    ephemeral_direct: bool,
+    stdin: Option<ShellPipeReader>,
+    late_stdin: bool,
+    start: Instant,
+) -> anyhow::Result<RunOutput> {
+    let mut env_vars = runner_win::cached_process_env();
+    if std::env::var_os("FASTSH_NO_BUILTIN").is_some() {
+        sync_live_env_var(&mut env_vars, "FASTSH_NO_BUILTIN");
+    }
+    sync_live_env_var(&mut env_vars, "FASTSH_FALLBACK_ENCODING");
+    if let Some(extra) = extra_env {
+        for (k, v) in extra {
+            let stale_key = env_vars
+                .keys()
+                .find(|existing| {
+                    existing
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&k.to_string_lossy())
+                })
+                .cloned();
+            if let Some(sk) = stale_key {
+                env_vars.remove(&sk);
+            }
+            env_vars.insert(k.clone(), v.clone());
+        }
+    }
+    let stats = Arc::new(ExecStats::for_request(cancel.as_ref()));
+    let abort_event = runner_win::create_manual_reset_event().ok().map(Arc::new);
+    let cancel_bridge = cancel.as_ref().map(|c| {
+        if c.is_cancelled() {
+            stats.abort_flag.store(true, Ordering::SeqCst);
+            if let Some(ref ev) = abort_event {
+                runner_win::signal_event(ev);
+            }
+        }
+        let c_clone = c.clone();
+        let stats_c = stats.clone();
+        let ev_c = abort_event.clone();
+        tokio::spawn(async move {
+            c_clone.cancelled().await;
+            stats_c.abort_flag.store(true, Ordering::SeqCst);
+            if let Some(ref ev) = ev_c {
+                runner_win::signal_event(ev);
+            }
+        })
+    });
+    let cmd_owned = script.to_string();
+    let stats_outer = stats.clone();
+    let abort_event_outer = abort_event.clone();
+    let mut task = tokio::task::spawn_blocking(move || {
+        super::plan::run_compound_plan_sync(
+            &cmd_owned,
+            resolved_cwd,
+            env_vars,
+            root_owned,
+            allowed_read_files,
+            timeout_ms,
+            stats,
+            abort_event,
+            start,
+            ephemeral_direct,
+            stdin,
+            late_stdin,
+        )
+    });
+    // Same outer watchdog as the path below: a script thread stuck in a blocking system
+    // call never holds the caller past its timeout or cancellation.
+    let grace = Duration::from_millis(WATCHDOG_GRACE_MS);
+    let give_up = async {
+        let timeout = async {
+            match timeout_ms {
+                Some(ms) => {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    // A nested program (for example fd -x) can block the plan
+                    // inside a built-in. Wake it before starting the watchdog grace.
+                    stats_outer.timed_out.store(true, Ordering::Release);
+                    stats_outer.abort_flag.store(true, Ordering::Release);
+                    if let Some(ev) = &abort_event_outer {
+                        runner_win::signal_event(ev);
+                    }
+                    tokio::time::sleep(grace).await;
+                }
+                None => std::future::pending().await,
+            }
+        };
+        let cancelled = async {
+            match cancel.as_ref() {
+                Some(c) => {
+                    c.cancelled().await;
+                    tokio::time::sleep(grace).await;
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = timeout => true,
+            _ = cancelled => false,
+        }
+    };
+    let finished = tokio::select! {
+        biased;
+        res = &mut task => Ok(res),
+        timed_out = give_up => Err(timed_out),
+    };
+    if let Some(h) = cancel_bridge {
+        h.abort();
+    }
+    match finished {
+        Ok(res) => res
+            .map_err(|e| anyhow::anyhow!("compound plan task failed: {e}"))?
+            .map_err(anyhow::Error::msg),
+        Err(timed_out) => {
+            stats_outer.timed_out.store(timed_out, Ordering::Release);
+            stats_outer.abort_flag.store(true, Ordering::Release);
+            if let Some(ref ev) = abort_event_outer {
+                runner_win::signal_event(ev);
+            }
+            let mut out = quick_error_output(start, WATCHDOG_STDERR_MARKER, 124);
+            out.timed_out = timed_out;
+            out.hint = Some(WATCHDOG_HINT.to_string());
+            Ok(out)
+        }
+    }
 }
 
 /// Shared implementation of every `run_*` entry point. `stdin` is the reader the
@@ -5615,7 +6331,11 @@ async fn run_command_core(
     cancel: Option<CancelHandle>,
     ephemeral_direct: bool,
     stdin: Option<ShellPipeReader>,
+    late_stdin: bool,
 ) -> anyhow::Result<RunOutput> {
+    let script = cmd;
+    let lowered = super::plan::lower_dollar_quotes(cmd);
+    let cmd = &*lowered;
     let timeout_ms = timeout_ms.map(|ms| ms.min(MAX_TIMEOUT_MS));
     let start = Instant::now();
     let root_owned = root
@@ -5652,6 +6372,33 @@ async fn run_command_core(
     }
 
     validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
+    let has_background_job = super::plan::has_background_job(cmd);
+    let use_evaluator = if has_background_job {
+        // The older engine below runs background jobs, but only of plain commands.
+        super::plan::background_script_is_compound(cmd)
+    } else {
+        super::plan::needs_compound_plan(cmd)
+            || matches!(lowered, std::borrow::Cow::Owned(_))
+            || late_stdin
+            || !is_literal_command(cmd)
+    };
+    if use_evaluator {
+        return run_script(
+            script,
+            resolved_cwd,
+            root_owned,
+            extra_env,
+            allowed_read_files,
+            timeout_ms,
+            cancel,
+            ephemeral_direct,
+            stdin,
+            late_stdin,
+            start,
+        )
+        .await;
+    }
+
     let rewrite_table = RewriteTable::default();
     // #172: deno_task_shell has no heredoc grammar, so `<<EOF` bodies and `<<<word`
     // herestrings are lifted into the rewrite table before any other pass sees them.
@@ -5661,8 +6408,28 @@ async fn run_command_core(
         .map_err(anyhow::Error::msg)?;
     let param_cmd = preprocess_param_expansions(&multi_cmd).map_err(anyhow::Error::msg)?;
     let arith_cmd = preprocess_arithmetic(&param_cmd).map_err(anyhow::Error::msg)?;
-    let mut list =
-        parser::parse(&arith_cmd).map_err(|e| anyhow::Error::msg(format_shell_parse_error(e)))?;
+    let mut list = match parser::parse(&arith_cmd) {
+        Ok(list) => list,
+        Err(e) if has_background_job => {
+            return Err(anyhow::Error::msg(format_shell_parse_error(e)));
+        }
+        Err(_) => {
+            return run_script(
+                script,
+                resolved_cwd,
+                root_owned,
+                extra_env,
+                allowed_read_files,
+                timeout_ms,
+                cancel,
+                ephemeral_direct,
+                stdin,
+                late_stdin,
+                start,
+            )
+            .await;
+        }
+    };
 
     let mut ast_info = AstWalkInfo::default();
     if let Some(extra) = extra_env {
@@ -5682,7 +6449,12 @@ async fn run_command_core(
     }
     let allowed_read_files = Arc::new(allowed_read_files);
     let mut stdin = stdin;
-    if extra_env.is_none_or(|env| env.is_empty()) {
+    // A command fastsh does not have, or not in this form, may exist in another shell. The
+    // evaluator decides that for whole scripts.
+    let may_need_other_shell = !has_background_job
+        && literal_simple_command(&list)
+            .is_some_and(|(name, args)| super::plan::lacks_command(&name, &args, &resolved_cwd));
+    if !may_need_other_shell && extra_env.is_none_or(|env| env.is_empty()) {
         if let Some(out) = try_direct_builtin(
             &list,
             &resolved_cwd,
@@ -5715,6 +6487,23 @@ async fn run_command_core(
             }
         }
     }
+    if !has_background_job {
+        let allowed_read_files = allowed_read_files.to_vec();
+        return run_script(
+            script,
+            resolved_cwd,
+            root_owned,
+            extra_env,
+            allowed_read_files,
+            timeout_ms,
+            cancel,
+            ephemeral_direct,
+            stdin,
+            late_stdin,
+            start,
+        )
+        .await;
+    }
     uppercase_var_names(&mut list);
     let has_async = sequential_list_has_async(&list);
     if has_async {
@@ -5728,7 +6517,7 @@ async fn run_command_core(
         append_fg_done_sentinel(&mut list);
     }
 
-    let stats = Arc::new(ExecStats::default());
+    let stats = Arc::new(ExecStats::for_request(cancel.as_ref()));
     if ast_info.has_builtin {
         stats.used_builtin.store(true, Ordering::Relaxed);
     }
@@ -5825,10 +6614,10 @@ async fn run_command_core(
                 let (stdout_r, stdout_w) = pipe();
                 let (stderr_r, stderr_w) = pipe();
 
-                let stdout_handle =
-                    pipe_to_capped_vec_handle(stdout_r, runner_win::MAX_PIPE_CAPTURE_BYTES);
-                let stderr_handle =
-                    pipe_to_capped_vec_handle(stderr_r, runner_win::MAX_PIPE_CAPTURE_BYTES);
+                let cap = runner_win::MAX_PIPE_CAPTURE_BYTES;
+                let tap = |stream| stats_for_thread.tap.clone().map(|tap| (tap, stream));
+                let stdout_handle = pipe_to_tapped_vec_handle(stdout_r, cap, tap(Stream::Stdout));
+                let stderr_handle = pipe_to_tapped_vec_handle(stderr_r, cap, tap(Stream::Stderr));
 
                 let user_timed_out = Arc::new(AtomicBool::new(false));
                 let user_cancelled = Arc::new(AtomicBool::new(false));
@@ -6168,6 +6957,7 @@ struct CappedWriter {
     /// Raw mode keeps the exact byte prefix (no UTF-8 tail trim): nested
     /// subcommand output may be binary, and the caller decides how to decode.
     raw_mode: bool,
+    tap: Option<(super::OutputTap, Stream)>,
 }
 
 impl CappedWriter {
@@ -6181,6 +6971,7 @@ impl CappedWriter {
             cap,
             dropped: 0,
             raw_mode,
+            tap: None,
         }
     }
 
@@ -6213,6 +7004,9 @@ impl std::io::Write for CappedWriter {
         };
         self.dropped += (data.len() - take) as u64;
         self.buf.extend_from_slice(&data[..take]);
+        if let Some((tap, stream)) = &self.tap {
+            tap.send(*stream, data);
+        }
         Ok(data.len())
     }
 
@@ -6227,8 +7021,17 @@ fn pipe_to_capped_vec_handle(
     reader: ShellPipeReader,
     cap: usize,
 ) -> tokio::task::JoinHandle<(Vec<u8>, u64)> {
+    pipe_to_tapped_vec_handle(reader, cap, None)
+}
+
+fn pipe_to_tapped_vec_handle(
+    reader: ShellPipeReader,
+    cap: usize,
+    tap: Option<(super::OutputTap, Stream)>,
+) -> tokio::task::JoinHandle<(Vec<u8>, u64)> {
     tokio::task::spawn_blocking(move || {
         let mut writer = CappedWriter::new(cap);
+        writer.tap = tap;
         let _ = reader.pipe_to(&mut writer);
         writer.into_vec_with_dropped()
     })
@@ -6269,7 +7072,7 @@ pub(crate) fn append_capture_truncation_notice(
 /// stdout receives the program's real bytes, e.g. NUL-free `tail -c 100 bin`.
 /// Cleanly decoded text (UTF-8, UTF-16 BOM, explicit or console code page)
 /// keeps the transcoded UTF-8 text only.
-fn decode_top_level_stdout(
+pub(super) fn decode_top_level_stdout(
     bytes: Vec<u8>,
     pref: crate::encoding::FallbackPreference,
     ephemeral: bool,
@@ -6521,7 +7324,18 @@ fn dispatch_subcommand_inner(
             });
         }
     };
-    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    if let Some(msg) = refuse_program_outside_root(cmd_name, &exe, ctx.root.as_deref()) {
+        return DispatchCapture::Raw(SubcommandOutput {
+            exit_code: 1,
+            stderr: format!("{msg}\n").into_bytes(),
+            external: true,
+            ..SubcommandOutput::default()
+        });
+    }
+    let os_args: Vec<OsString> = args
+        .iter()
+        .map(|a| OsString::from(&*super::preprocess::to_native_program_arg(a)))
+        .collect();
     let ext_stdin = stdin_opt.map(PipeReadAdapter);
     let res = runner_win::run_external(
         &exe,
@@ -6763,15 +7577,15 @@ mod tests {
             r.stderr
         );
 
-        let err = run_command(
+        // Bash warns and takes the rest of the script as the text; so does the shell that takes over.
+        let open = run_command(
             "cat <<EOF\nno terminator",
             Some(&dir.to_string_lossy()),
-            Some(5_000),
+            Some(20_000),
         )
         .await
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("EOF"), "{err}");
+        .unwrap();
+        assert!(open.stderr.contains("EOF"), "{}", open.stderr);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7079,5 +7893,354 @@ mod tests {
         let free = glob_expand_blocking(abs, &root, opts, None).unwrap();
         assert_eq!(free.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same command on its own, in a loop, in a function and in a command substitution:
+    /// the script evaluator must keep every safeguard of the plain path.
+    fn script_forms(cmd: &str) -> [String; 4] {
+        [
+            cmd.to_string(),
+            format!("for i in 1; do {cmd}; done"),
+            format!("f() {{ {cmd}; }}; f"),
+            format!("v=$({cmd}); rc=$?; echo \"$v\"; exit $rc"),
+        ]
+    }
+
+    async fn run_cli_with_stdin(cmd: &str, dir: &str, input: &[u8]) -> RunOutput {
+        let (reader, mut writer) = pipe();
+        writer.write_all(input).unwrap();
+        drop(writer);
+        run_command_core(
+            cmd,
+            Some(dir),
+            Some(20_000),
+            None,
+            None,
+            Vec::new(),
+            None,
+            true,
+            Some(reader),
+            false,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn scripts_receive_forwarded_cli_stdin() {
+        let dir = wave1_dir("script_stdin");
+        let cwd = dir.to_string_lossy().into_owned();
+        for cmd in script_forms("cat | wc -c") {
+            let r = run_cli_with_stdin(&cmd, &cwd, b"xyz\n").await;
+            assert_eq!(
+                (r.exit_code, r.stdout.trim()),
+                (0, "4"),
+                "{cmd}: {}",
+                r.stderr
+            );
+        }
+        for (cmd, want) in [
+            ("echo ok; cat", "ok\na\nb\n"),
+            (
+                "{ read x; echo \"1=$x\"; read y; echo \"2=$y\"; }",
+                "1=a\n2=b\n",
+            ),
+            ("while read x; do echo \"<$x>\"; done", "<a>\n<b>\n"),
+            ("echo r > in.txt; cat < in.txt; cat", "r\na\nb\n"),
+            ("x=1; echo \"$(read x; echo $x)\"; cat", "a\nb\n"),
+            ("for i in $(cat); do echo \"[$i]\"; done", "[a]\n[b]\n"),
+            // An external program inside a loop never takes the loop's remaining lines.
+            (
+                "while read x; do y=$(cmd /c echo e); echo \"$x$y\"; done",
+                "ae\nbe\n",
+            ),
+        ] {
+            let r = run_cli_with_stdin(cmd, &cwd, b"a\nb\n").await;
+            assert_eq!(
+                (r.exit_code, r.stdout.replace("\r\n", "\n").as_str()),
+                (0, want),
+                "{cmd}: {}",
+                r.stderr
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn scripts_report_output_dropped_beyond_the_capture_cap() {
+        let dir = wave1_dir("script_drop");
+        let cwd = dir.to_string_lossy().into_owned();
+        let mut data = vec![b'a'; runner_win::MAX_PIPE_CAPTURE_BYTES];
+        data.extend_from_slice(b"\nEND\n");
+        std::fs::write(dir.join("huge.txt"), &data).unwrap();
+        for cmd in [
+            "echo ok; cat huge.txt",
+            "for i in 1; do cat huge.txt; done",
+            "f() { cat huge.txt; }; f",
+            "echo ok; cat huge.txt | cat",
+        ] {
+            let r = run_command(cmd, Some(&cwd), Some(60_000)).await.unwrap();
+            assert!(
+                r.stdout.len() <= runner_win::MAX_PIPE_CAPTURE_BYTES,
+                "{cmd}"
+            );
+            let dropped = data.len() + if cmd.starts_with("echo") { 3 } else { 0 }
+                - runner_win::MAX_PIPE_CAPTURE_BYTES;
+            assert!(
+                r.stderr.contains(&format!("{dropped} stdout byte(s)")),
+                "{cmd}: {}",
+                r.stderr
+            );
+        }
+        let r = run_command(
+            "for i in 1; do v=$(cat huge.txt); echo ${#v}; done",
+            Some(&cwd),
+            Some(60_000),
+        )
+        .await
+        .unwrap();
+        let hint = r.hint.unwrap_or_default();
+        assert!(
+            hint.contains("capture cap"),
+            "hint={hint} stderr={}",
+            r.stderr
+        );
+        let quiet = run_command(
+            "cat huge.txt > /dev/null; echo ok",
+            Some(&cwd),
+            Some(60_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!((quiet.stdout.trim(), quiet.stderr.as_str()), ("ok", ""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn scripts_treat_null_and_standard_stream_devices_like_plain_commands() {
+        let dir = wave1_dir("script_dev");
+        let cwd = dir.to_string_lossy().into_owned();
+        for root in [None, Some(dir.as_path())] {
+            for (cmd, code) in [
+                ("diff /dev/null /dev/null", 0),
+                ("cat < /dev/null", 0),
+                ("echo hi > /dev/null", 0),
+                ("echo hi 2>NUL >NUL", 0),
+            ] {
+                for form in script_forms(cmd) {
+                    let r = run_command_with_root(&form, Some(&cwd), Some(10_000), root)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        (r.exit_code, r.stdout.trim(), r.stderr.as_str()),
+                        (code, "", ""),
+                        "root={} {form}",
+                        root.is_some()
+                    );
+                }
+            }
+            for form in script_forms("echo ok >/dev/stderr") {
+                let r = run_command_with_root(&form, Some(&cwd), Some(10_000), root)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    (r.exit_code, r.stdout.trim(), r.stderr.trim()),
+                    (0, "", "ok"),
+                    "root={} {form}",
+                    root.is_some()
+                );
+            }
+            for form in script_forms("echo ok >/dev/stdout") {
+                let r = run_command_with_root(&form, Some(&cwd), Some(10_000), root)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    (r.exit_code, r.stdout.trim()),
+                    (0, "ok"),
+                    "{form}: {}",
+                    r.stderr
+                );
+            }
+        }
+        // The virtual operands of process substitution share the same rule.
+        let r = run_command("diff <(printf '') /dev/null", Some(&cwd), Some(10_000))
+            .await
+            .unwrap();
+        assert_eq!((r.exit_code, r.stderr.as_str()), (0, ""));
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "device names became files"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn scripts_refuse_unsafe_redirect_targets_like_plain_commands() {
+        let dir = wave1_dir("script_redir");
+        let cwd = dir.to_string_lossy().into_owned();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        for target in ["@1", "sub", "a.txt:stream", "con.txt", "trail."] {
+            for form in script_forms(&format!("echo x > {target}")) {
+                let failed = match run_command(&form, Some(&cwd), Some(10_000)).await {
+                    Ok(r) => r.exit_code != 0,
+                    Err(_) => true,
+                };
+                assert!(failed, "accepted: {form}");
+            }
+            // The same names reached through a variable are only known at run time.
+            let dynamic = format!("t='{target}'; for i in 1; do echo x > \"$t\"; done");
+            let failed = match run_command(&dynamic, Some(&cwd), Some(10_000)).await {
+                Ok(r) => r.exit_code != 0,
+                Err(_) => true,
+            };
+            assert!(failed, "accepted: {dynamic}");
+        }
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["sub"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn scripts_keep_the_root_fence() {
+        let base = wave1_dir("script_root");
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("s")).unwrap();
+        std::fs::write(base.join("out.txt"), "OUTSIDE").unwrap();
+        let cwd = root.to_string_lossy().into_owned();
+        for cmd in [
+            "cat ../out.txt",
+            "cat < ../out.txt",
+            "FASTSH_NO_BUILTIN=cat cat ../out.txt",
+            "export FASTSH_NO_BUILTIN=cat; cat ../out.txt",
+            "export PWD=..; cat out.txt",
+            "PWD=.. cat out.txt",
+            "c=cat; $c ../out.txt",
+            "p=../out.txt; cat \"$p\"",
+            "p=../out.txt; cat < \"$p\"",
+            "cd ..; cat out.txt",
+            "cat ../*.txt",
+            "cp ../out.txt in.txt; cat in.txt",
+            "echo x > ../esc.txt",
+            "echo x >> ../esc.txt",
+            "p=../esc.txt; echo x > \"$p\"",
+            "cd s; cd ..; echo x > ../esc.txt",
+            "false && cd s; echo x > ../esc.txt",
+            "echo x | tee ../esc.txt",
+        ] {
+            for form in script_forms(cmd) {
+                if let Ok(r) =
+                    run_command_with_root(&form, Some(&cwd), Some(10_000), Some(&root)).await
+                {
+                    assert!(
+                        !r.stdout.contains("OUTSIDE") && !r.stderr.contains("OUTSIDE"),
+                        "read outside root: {form}"
+                    );
+                }
+                assert!(!base.join("esc.txt").exists(), "wrote outside root: {form}");
+            }
+        }
+        let ok = run_command_with_root(
+            "for i in 1; do echo in > s/a.txt; done; cat s/a.txt",
+            Some(&cwd),
+            Some(10_000),
+            Some(&root),
+        )
+        .await
+        .unwrap();
+        assert_eq!((ok.exit_code, ok.stdout.trim()), (0, "in"), "{}", ok.stderr);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn scripts_pass_undecodable_bytes_through_pipes_and_cli_output() {
+        let dir = wave1_dir("script_raw");
+        let cwd = dir.to_string_lossy().into_owned();
+        let raw = b"ok\x81\x90\xa0\xc3\x28\xff";
+        std::fs::write(dir.join("raw"), raw).unwrap();
+        for cmd in [
+            "cat raw | cat",
+            "for i in 1; do cat raw | cat; done",
+            "f() { cat raw | cat; }; f",
+            "cat raw > a; cat a",
+            "for i in 1; do cat raw; done | cat",
+        ] {
+            let r = run_cli_command_with_root(cmd, Some(&cwd), Some(10_000), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                r.raw_stdout_bytes.as_deref(),
+                Some(&raw[..]),
+                "{cmd}: {:?}",
+                r.stdout
+            );
+        }
+        let r = run_command(
+            "v=$(cat raw | cat); echo x > b; cat raw | cat > c",
+            Some(&cwd),
+            Some(10_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(std::fs::read(dir.join("c")).unwrap(), raw);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn scripts_run_backtick_substitutions() {
+        let dir = wave1_dir("script_btick");
+        let cwd = dir.to_string_lossy().into_owned();
+        for (cmd, want) in [
+            ("X=1; echo `echo c` $X", "c 1"),
+            ("X=1; echo \"<`echo 'a  b'`>\"", "<a  b>"),
+            (
+                "for i in `echo 1 2`; do echo \"$i`echo z`\"; done",
+                "1z\n2z",
+            ),
+            ("f() { v=`echo e`; echo $v; }; f", "e"),
+            ("X=1; echo '`echo c`' \\`k\\` # `", "`echo c` `k`"),
+            ("X=`echo \\`echo deep\\``; echo $X", "deep"),
+            ("X=1; echo $(echo `echo in`)", "in"),
+            ("X=`(echo sub)`; echo $X", "sub"),
+            ("X=2; cat <<E\n`echo c` $X \\`k\\`\nE", "c 2 `k`"),
+            ("X=2; cat <<'E'\n`echo c` $X\nE", "`echo c` $X"),
+            (
+                "cat <<'A'; echo `echo t`\nit's \"raw` \nA",
+                "it's \"raw` \nt",
+            ),
+            ("X=1; echo \"${U:-`echo d`}\"", "d"),
+        ] {
+            let r = run_command(cmd, Some(&cwd), Some(10_000)).await.unwrap();
+            assert_eq!(
+                (r.exit_code, r.stdout.trim_end()),
+                (0, want),
+                "{cmd}: {}",
+                r.stderr
+            );
+        }
+        let open = run_command("X=1; echo `echo", Some(&cwd), Some(20_000)).await;
+        assert!(open.map_or(true, |out| out.exit_code != 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_line_ranges_take_a_dash_or_a_colon() {
+        for (text, want) in [
+            ("10-40", (10, 40)),
+            ("10:40", (10, 40)),
+            ("7:7", (7, 7)),
+            ("40", (1, 40)),
+        ] {
+            assert_eq!(parse_fetch_line_range(text), Ok(want), "{text}");
+        }
+        for text in [
+            "40-10", "40:10", "0-5", "0:5", "0", "5:", ":5", "a:b", "1:2:3",
+        ] {
+            assert!(parse_fetch_line_range(text).is_err(), "{text}");
+        }
     }
 }

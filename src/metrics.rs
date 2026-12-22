@@ -31,6 +31,27 @@ const ROTATE_KEEP_LINES: usize = 2_000;
 const AGY_SPILL_CUTOFF_BYTES: u64 = 10_000;
 const DEFAULT_HOST_SPILL_CUTOFF_BYTES: u64 = crate::output::DEFAULT_RUN_MAX_OUTPUT_BYTES as u64;
 const LOOP_WINDOW_MS: u64 = 5 * 60 * 1_000;
+/// Alerts count the events of this last stretch separately, as `recent`.
+const RECENT_MS: u64 = 60 * 60 * 1_000;
+/// Antigravity abandons an MCP call after 3 minutes. Calls recorded at or past this duration
+/// reached that limit (the second of slack covers clock and shutdown jitter).
+const AGY_CALL_LIMIT_MS: u64 = 179_000;
+/// Calls at least this long are reported as "long" in [`LongCalls`].
+const LONG_CALL_MS: u64 = 30_000;
+const TEN_MINUTES_MS: u64 = 10 * 60 * 1_000;
+const RUSH_MIN_CALLS: u64 = 10;
+const READ_MIN_PAGES: u64 = 5;
+/// Bytes a call must keep out to count as a catch.
+const CATCH_MIN_B: u64 = 10_000;
+const MAX_CATCHES: usize = 10;
+const MAX_LIVE_BARS: usize = 400;
+const TIMELINE_SLOTS: usize = 144;
+/// Shortened results are worth reporting once an agent has this many...
+const OUTPUT_CUT_MIN_CALLS: u64 = 20;
+/// ...and they are at least this share (percent) of its calls.
+const OUTPUT_CUT_MIN_PCT: u64 = 20;
+/// Operation rows kept per ranking (time, failures, shortened output).
+const MAX_OP_ROWS: usize = 25;
 /// `external_drag` fires once this many external invocations with a built-in equivalent were seen…
 const REPLACEABLE_MIN_RUNS: u64 = 10;
 /// …and they make up at least this share (%) of all commands in the alert window.
@@ -41,6 +62,16 @@ const REPLACEABLE_WARN_PCT: u64 = 10;
 const REPLACEABLE_DOMINANT_PCT: u64 = 60;
 /// Minimum gap between two identical built-in tips appended to a command's footer.
 const REPLACEABLE_HINT_INTERVAL_MS: u64 = 10 * 60 * 1_000;
+
+/// True when a call was ended by a time limit instead of finishing: a job hit its own timeout, or
+/// the call ran into Antigravity's 3-minute limit and its reply was lost.
+fn is_stopped_by_limit(e: &MetricEvent) -> bool {
+    e.timed_out > 0 || hit_antigravity_limit(e)
+}
+
+fn hit_antigravity_limit(e: &MetricEvent) -> bool {
+    e.client == "antigravity" && e.tool != "cli" && e.ms >= AGY_CALL_LIMIT_MS
+}
 
 fn is_host_spill_risk(client: &str, sent_b: u64) -> bool {
     let cutoff = if normalize_client(client) == "antigravity" {
@@ -409,7 +440,7 @@ pub struct TimeBucket {
 pub struct ClientRow {
     pub id: String,
     pub name: String,
-    /// Rate preset resolved server-side (agent status, else static registry); None = fallback-priced.
+    /// Model family of the agent (agent status, else static registry); None = middle price.
     pub preset_id: Option<&'static str>,
     pub detected: bool,
     pub configured: bool,
@@ -422,6 +453,11 @@ pub struct ClientRow {
     pub shell_trimmed_b: u64,
     pub avg_ms: u64,
     pub failed: u64,
+    pub total_ms: u64,
+    /// Calls ended by a time limit.
+    pub stopped: u64,
+    /// Calls whose output was shortened by fastsh or exceeded the host's inline limit.
+    pub output_cut: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -434,6 +470,49 @@ pub struct ProjectRow {
     pub sent_b: u64,
     pub fail_pct: f64,
     pub avg_ms: u64,
+    pub total_ms: u64,
+}
+
+/// Calls grouped by the slowest command in each call.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct OpRow {
+    pub op: String,
+    pub calls: u64,
+    pub total_ms: u64,
+    pub median_ms: u64,
+    pub max_ms: u64,
+    pub failed: u64,
+    pub output_cut: u64,
+    pub stopped: u64,
+    /// Agent and project that spent the most time on this operation.
+    pub client: String,
+    pub project: String,
+}
+
+/// How much of the measured tool time the few long calls take.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct LongCalls {
+    pub threshold_ms: u64,
+    pub calls: u64,
+    pub total_ms: u64,
+}
+
+/// Per-agent activity on one shared time grid.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ActivityLanes {
+    pub start_ms: u64,
+    pub step_ms: u64,
+    pub count: usize,
+    pub lanes: Vec<ActivityLane>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ActivityLane {
+    pub id: String,
+    pub calls: Vec<u32>,
+    pub failed: Vec<u32>,
+    /// Calls ended by a time limit or belonging to a repeated-failure loop.
+    pub stuck: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -448,190 +527,200 @@ pub struct DiagnosticAlert {
     pub params: serde_json::Map<String, serde_json::Value>,
 }
 
+/// What one model family costs, in US dollars per million tokens, and how much conversation its
+/// agent reads again with every step.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct RatePreset {
+pub struct ModelPrice {
     pub id: &'static str,
-    pub label: &'static str,
-    pub rate: f64,
+    pub input_per_m: f64,
+    pub cached_per_m: f64,
+    pub step_tokens: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct SavingsConfig {
-    pub preset: &'static str,
-    pub rate_per_m: f64,
-    pub spawn_ms: f64,
-    pub turn_s: f64,
-    pub shell_bytes_per_token: f64,
-    pub web_bytes_per_token: f64,
-    pub turn_k_tokens: f64,
-    pub presets: &'static [RatePreset],
-}
+/// The day the makers' public prices behind [`MODEL_PRICES`] were read.
+pub const PRICES_CHECKED: &str = "2026-12-22";
 
-pub const DEFAULT_RATE_PRESETS: &[RatePreset] = &[
-    RatePreset {
+/// The one place for prices. To update: change the numbers and [`PRICES_CHECKED`].
+///
+/// Each price is the maker's public input (and cached input) price, averaged over the models its
+/// agent used by the tokens each of them read. `step_tokens` is the average size of a recorded
+/// conversation. Both averages come from one day of ordinary use and are fixed defaults here:
+/// fastsh never reads conversations.
+pub const MODEL_PRICES: [ModelPrice; 3] = [
+    ModelPrice {
         id: "gemini",
-        label: "Gemini",
-        rate: 1.25,
+        input_per_m: 2.82,
+        cached_per_m: 0.141,
+        step_tokens: 250_000,
     },
-    RatePreset {
+    ModelPrice {
         id: "claude",
-        label: "Claude",
-        rate: 3.00,
+        input_per_m: 3.23,
+        cached_per_m: 0.162,
+        step_tokens: 217_000,
     },
-    RatePreset {
+    ModelPrice {
         id: "chatgpt",
-        label: "ChatGPT",
-        rate: 2.50,
+        input_per_m: 8.00,
+        cached_per_m: 0.40,
+        step_tokens: 114_000,
     },
 ];
 
-pub const DEFAULT_SAVINGS_CONFIG: SavingsConfig = SavingsConfig {
-    preset: "gemini",
-    rate_per_m: 1.25,
-    spawn_ms: 300.0,
-    turn_s: 2.5,
-    // Assumed bytes/token: shell (code/logs/JSON) fragments more than web prose. Editable guesses.
-    shell_bytes_per_token: 3.3,
-    web_bytes_per_token: 4.2,
-    turn_k_tokens: 10.0,
-    presets: DEFAULT_RATE_PRESETS,
-};
+pub const BYTES_PER_TOKEN: u64 = 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct SavingsEstimate {
-    pub shell_tokens: u64,
-    pub web_tokens: u64,
-    pub trimmed_tokens: u64,
-    pub turn_tokens: u64,
-    pub total_tokens: u64,
-    pub rate_per_m: f64,
-    pub money_usd: f64,
-    pub time_sec: f64,
-    /// Effective-rate label: a preset label, "Mixed", or "Custom".
-    pub preset_label: &'static str,
-    pub blended: bool,
-    /// Token share priced by a client-specific preset (vs. fallback rate).
-    pub mapped_share: f64,
-    /// Band repricing only the fallback-priced share at min/max preset rates.
-    pub low_usd: f64,
-    pub high_usd: f64,
+/// The middle one of [`MODEL_PRICES`] by input price, for agents whose model is not known.
+fn middle_price() -> ModelPrice {
+    let mut sorted = MODEL_PRICES;
+    sorted.sort_by(|a, b| a.input_per_m.total_cmp(&b.input_per_m));
+    sorted[sorted.len() / 2]
 }
 
-impl SavingsConfig {
-    /// Canonical snapshot estimate: tokens from `totals`, $/M = token-weighted blend of per-client presets.
-    pub fn estimate_for(
-        &self,
-        totals: &MeasuredTotals,
-        agents: &[AgentStatus],
-        by_client: &[ClientRow],
-        rate_override: Option<f64>,
-    ) -> SavingsEstimate {
-        let label_of = |id: &str| {
-            self.presets
-                .iter()
-                .find(|p| p.id == id)
-                .map(|p| p.label)
-                .unwrap_or("Gemini")
-        };
-        let shell_f = totals.shell_trimmed_b as f64 / self.shell_bytes_per_token.max(1.0);
-        let web_f = totals.web_trimmed_b as f64 / self.web_bytes_per_token.max(1.0);
-        let turn_f = totals.turns_avoided as f64 * self.turn_k_tokens * 1_000.0;
-        let total_f = shell_f + web_f + turn_f;
-        let time_sec = (totals.turns_avoided as f64) * self.turn_s
-            + (totals.builtin_jobs as f64) * (self.spawn_ms / 1_000.0);
-        let (rate_per_m, preset_label, blended, mapped_share, low_usd, high_usd) =
-            if let Some(rate) = rate_override {
-                let money = (total_f / 1_000_000.0) * rate;
-                (rate, "Custom", false, 0.0, money, money)
-            } else if total_f <= 0.0 {
-                (self.rate_per_m, label_of(self.preset), false, 0.0, 0.0, 0.0)
-            } else {
-                let preset_rate = |c: &ClientRow| -> Option<&'static RatePreset> {
-                    let pid = c
-                        .preset_id
-                        .or_else(|| {
-                            agents
-                                .iter()
-                                .find(|a| a.id == c.id)
-                                .and_then(|a| a.default_preset)
-                        })
-                        .or_else(|| crate::agents::default_preset(&c.id))?;
-                    self.presets.iter().find(|p| p.id == pid)
-                };
-                let (mut min_rate, mut max_rate) = (self.rate_per_m, self.rate_per_m);
-                for p in self.presets {
-                    min_rate = min_rate.min(p.rate);
-                    max_rate = max_rate.max(p.rate);
-                }
-                let (mut denom, mut weighted, mut weighted_low, mut weighted_high, mut mapped_tokens) =
-                    (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
-                let mut distinct: Vec<&'static str> = Vec::new();
-                for c in by_client {
-                    let tok = (c.shell_trimmed_b as f64) / self.shell_bytes_per_token.max(1.0)
-                        + (c.web_trimmed_b as f64) / self.web_bytes_per_token.max(1.0)
-                        + (c.turns_avoided as f64) * self.turn_k_tokens * 1_000.0;
-                    if tok <= 0.0 {
-                        continue;
-                    }
-                    denom += tok;
-                    match preset_rate(c) {
-                        Some(p) => {
-                            weighted += tok * p.rate;
-                            weighted_low += tok * p.rate;
-                            weighted_high += tok * p.rate;
-                            mapped_tokens += tok;
-                            if !distinct.contains(&p.id) {
-                                distinct.push(p.id);
-                            }
-                        }
-                        None => {
-                            weighted += tok * self.rate_per_m;
-                            weighted_low += tok * min_rate;
-                            weighted_high += tok * max_rate;
-                        }
-                    }
-                }
-                if denom <= 0.0 {
-                    let money = (total_f / 1_000_000.0) * self.rate_per_m;
-                    (self.rate_per_m, label_of(self.preset), false, 0.0, money, money)
-                } else {
-                    let mapped_share = (mapped_tokens / denom).clamp(0.0, 1.0);
-                    let single_mapped = mapped_share >= 1.0 - 1e-9 && distinct.len() == 1;
-                    let label = if single_mapped {
-                        label_of(distinct[0])
-                    } else {
-                        "Mixed"
-                    };
-                    (
-                        weighted / denom,
-                        label,
-                        !single_mapped,
-                        mapped_share,
-                        (total_f / 1_000_000.0) * (weighted_low / denom),
-                        (total_f / 1_000_000.0) * (weighted_high / denom),
-                    )
-                }
-            };
-        let trimmed_tokens = (shell_f + web_f).round() as u64;
-        let turn_tokens = turn_f.round() as u64;
-        let total_tokens = trimmed_tokens + turn_tokens;
-        let money_usd = (total_f / 1_000_000.0) * rate_per_m;
-        SavingsEstimate {
-            shell_tokens: shell_f.round() as u64,
-            web_tokens: web_f.round() as u64,
-            trimmed_tokens,
-            turn_tokens,
-            total_tokens,
-            rate_per_m,
-            money_usd,
-            time_sec,
-            preset_label,
-            blended,
-            mapped_share,
-            low_usd,
-            high_usd,
-        }
+/// One agent's share of the estimate, with every factor needed to check it by hand.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AgentSavings {
+    pub id: String,
+    /// False: the agent's model is not known and it gets the middle price.
+    pub price_known: bool,
+    pub kept_b: u64,
+    pub kept_tokens: u64,
+    pub input_per_m: f64,
+    pub steps_saved: u64,
+    pub step_tokens: u64,
+    pub cached_per_m: f64,
+    pub output_usd: f64,
+    pub steps_usd: f64,
+    pub usd: f64,
+}
+
+/// Estimated dollars, compared with the agents reading the full output, one command at a time.
+/// Amounts are whole cents, so the parts add up to the printed total.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SavingsEstimate {
+    pub usd: f64,
+    pub output_usd: f64,
+    pub steps_usd: f64,
+    pub bytes_per_token: u64,
+    pub prices_checked: &'static str,
+    pub agents: Vec<AgentSavings>,
+}
+
+/// All output kept from an agent is priced once as input. Every command after the first in a call
+/// saves one step, in which the agent would have read its conversation again at the cached price.
+/// Terminal calls stay out: no model reads their output.
+pub fn estimate_savings(by_client: &[ClientRow]) -> SavingsEstimate {
+    let cents = |tokens: f64, per_m: f64| (tokens * per_m / 10_000.0).round() as u64;
+    let usd = |c: u64| c as f64 / 100.0;
+    let (mut output_c, mut steps_c) = (0u64, 0u64);
+    let mut agents: Vec<AgentSavings> = Vec::new();
+    for c in by_client.iter().filter(|c| c.id != "cli" && c.events > 0) {
+        let known = MODEL_PRICES.iter().find(|p| Some(p.id) == c.preset_id);
+        let price = known.copied().unwrap_or_else(middle_price);
+        let tokens = c.bytes_saved as f64 / BYTES_PER_TOKEN as f64;
+        let out = cents(tokens, price.input_per_m);
+        let steps = cents(
+            c.turns_avoided as f64 * price.step_tokens as f64,
+            price.cached_per_m,
+        );
+        output_c += out;
+        steps_c += steps;
+        agents.push(AgentSavings {
+            id: c.id.clone(),
+            price_known: known.is_some(),
+            kept_b: c.bytes_saved,
+            kept_tokens: tokens.round() as u64,
+            input_per_m: price.input_per_m,
+            steps_saved: c.turns_avoided,
+            step_tokens: price.step_tokens,
+            cached_per_m: price.cached_per_m,
+            output_usd: usd(out),
+            steps_usd: usd(steps),
+            usd: usd(out + steps),
+        });
     }
+    agents.sort_by(|a, b| b.usd.total_cmp(&a.usd).then_with(|| a.id.cmp(&b.id)));
+    SavingsEstimate {
+        usd: usd(output_c + steps_c),
+        output_usd: usd(output_c),
+        steps_usd: usd(steps_c),
+        bytes_per_token: BYTES_PER_TOKEN,
+        prices_checked: PRICES_CHECKED,
+        agents,
+    }
+}
+
+/// What the agents did in the period, without Terminal calls (unless only those are shown).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct AgentTotals {
+    pub calls: u64,
+    pub commands: u64,
+    pub produced_b: u64,
+    pub kept_b: u64,
+    pub sent_b: u64,
+    pub builtin: u64,
+    pub web_pages: u64,
+    pub folders: u64,
+}
+
+/// One agent in one folder during the hour of [`LiveRows`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct LiveRow {
+    pub client: String,
+    pub project: String,
+    pub last_ts: u64,
+    pub calls: u64,
+    /// The newest call: its commands and how long it took.
+    pub last_ops: Vec<String>,
+    pub last_ms: u64,
+    /// `[ended, length]` in ms, `ended` counted from [`LiveRows::from_ms`]; the newest
+    /// [`MAX_LIVE_BARS`] calls, oldest first.
+    pub bars: Vec<[u64; 2]>,
+}
+
+/// The hour up to now, or up to the last call when the last hour (or the period) has none.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct LiveRows {
+    pub from_ms: u64,
+    pub to_ms: u64,
+    pub ends_now: bool,
+    /// Newest call first.
+    pub rows: Vec<LiveRow>,
+}
+
+/// Something that happened within ten minutes: `from_ms` is the start, `n` the count.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TenMinutes {
+    pub from_ms: u64,
+    pub n: u64,
+}
+
+/// A call whose output was much smaller for the agent than what the commands produced.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Catch {
+    pub ts: u64,
+    pub client: String,
+    pub project: String,
+    pub ops: Vec<String>,
+    pub jobs: u32,
+    pub produced_b: u64,
+    pub sent_b: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Moments {
+    /// The ten minutes with the most calls, from [`RUSH_MIN_CALLS`] on.
+    pub rush: Option<TenMinutes>,
+    /// The ten minutes with the most web pages read, from [`READ_MIN_PAGES`] on.
+    pub big_read: Option<TenMinutes>,
+}
+
+/// Commands and bytes kept out over the period, [`TIMELINE_SLOTS`] equal parts.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Timeline {
+    pub start_ms: u64,
+    pub step_ms: u64,
+    pub commands: Vec<u64>,
+    pub kept_b: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -648,14 +737,26 @@ pub struct DashboardSnapshot {
     pub filtered_events: u64,
     pub latest_ts: u64,
     pub available_clients: Vec<String>,
+    /// Agents with at least one recorded call, whatever the period and filters.
+    pub calling_clients: Vec<String>,
     pub available_projects: Vec<String>,
     pub totals: MeasuredTotals,
-    pub savings_config: SavingsConfig,
+    /// Hero numbers of the dashboard: agents only.
+    pub agent_totals: AgentTotals,
     pub savings_estimate: SavingsEstimate,
+    pub live: LiveRows,
+    pub moments: Moments,
+    pub catches: Vec<Catch>,
+    pub timeline: Timeline,
     pub buckets: Vec<TimeBucket>,
     pub agents: Vec<AgentStatus>,
     pub by_client: Vec<ClientRow>,
     pub by_project: Vec<ProjectRow>,
+    pub by_op: Vec<OpRow>,
+    pub long_calls: LongCalls,
+    pub activity: ActivityLanes,
+    /// Oldest record inside the window (0 when empty).
+    pub oldest_ts: u64,
     pub alerts: Vec<DiagnosticAlert>,
     pub recent: Vec<MetricEvent>,
 }
@@ -3164,6 +3265,11 @@ fn aggregate_inner(
     let mut latencies: Vec<u64> = Vec::with_capacity(filtered.len());
     let mut batch_jobs_sum = 0u64;
     let mut latest_ts = 0u64;
+    let mut oldest_ts = u64::MAX;
+    let mut long_calls = LongCalls {
+        threshold_ms: LONG_CALL_MS,
+        ..LongCalls::default()
+    };
 
     for e in &filtered {
         totals.events += 1;
@@ -3204,6 +3310,11 @@ fn aggregate_inner(
         }
         latencies.push(e.ms);
         latest_ts = latest_ts.max(e.ts);
+        oldest_ts = oldest_ts.min(e.ts);
+        if e.ms >= LONG_CALL_MS {
+            long_calls.calls += 1;
+            long_calls.total_ms += e.ms;
+        }
     }
 
     if totals.batches > 0 {
@@ -3218,10 +3329,7 @@ fn aggregate_inner(
     } else {
         totals.compression_ratio = 1.0;
     }
-    totals.est_tokens_saved = ((totals.shell_trimmed_b as f64)
-        / DEFAULT_SAVINGS_CONFIG.shell_bytes_per_token.max(1.0)
-        + (totals.web_trimmed_b as f64) / DEFAULT_SAVINGS_CONFIG.web_bytes_per_token.max(1.0))
-    .round() as u64;
+    totals.est_tokens_saved = totals.bytes_saved / BYTES_PER_TOKEN;
 
     if !latencies.is_empty() {
         latencies.sort_unstable();
@@ -3248,6 +3356,8 @@ fn aggregate_inner(
         shell_trimmed_b: u64,
         ms_sum: u64,
         failed: u64,
+        stopped: u64,
+        output_cut: u64,
     }
     let mut client_map: HashMap<String, ClientAcc> = HashMap::new();
     for e in &filtered {
@@ -3268,6 +3378,8 @@ fn aggregate_inner(
         ent.shell_trimmed_b += ev_shell_trimmed;
         ent.ms_sum += e.ms;
         ent.failed += e.failed as u64;
+        ent.stopped += u64::from(is_stopped_by_limit(e));
+        ent.output_cut += u64::from(e.spilled || e.host_spill_risk);
         ent.last_seen = Some(ent.last_seen.map_or(e.ts, |prev| prev.max(e.ts)));
     }
     let agent_lookup: HashMap<&str, &AgentStatus> =
@@ -3304,6 +3416,9 @@ fn aggregate_inner(
                 shell_trimmed_b: acc.shell_trimmed_b,
                 avg_ms: acc.ms_sum.checked_div(acc.events).unwrap_or(0),
                 failed: acc.failed,
+                total_ms: acc.ms_sum,
+                stopped: acc.stopped,
+                output_cut: acc.output_cut,
             }
         })
         .collect();
@@ -3359,6 +3474,7 @@ fn aggregate_inner(
                 0.0
             },
             avg_ms: acc.ms_sum.checked_div(acc.events).unwrap_or(0),
+            total_ms: acc.ms_sum,
         })
         .collect();
     by_project.sort_by(|a, b| {
@@ -3394,7 +3510,21 @@ fn aggregate_inner(
         &agents,
         c_filter.is_some() || p_filter.is_some() || !date_range.is_empty(),
         alerts_since_ms > 0,
+        now_ms,
     );
+
+    let mut calling_clients: Vec<String> = match ledger.all_clients {
+        Some(seen) => seen.iter().cloned().collect(),
+        None => {
+            let seen: HashSet<&str> = events.iter().map(|e| e.client.as_str()).collect();
+            seen.into_iter().map(str::to_string).collect()
+        }
+    };
+    calling_clients.sort();
+
+    let by_op = build_op_rows(&filtered);
+    let loop_sigs = failure_loop_sigs(&alert_filtered);
+    let activity = build_activity_lanes(&filtered, &buckets, &loop_sigs, alerts_since_ms);
 
     // Sort references (stable, same order as sorting clones) and clone only the 50 kept.
     let mut recent_refs: Vec<&MetricEvent> = filtered.clone();
@@ -3402,8 +3532,15 @@ fn aggregate_inner(
     recent_refs.truncate(50);
     let recent: Vec<MetricEvent> = recent_refs.into_iter().cloned().collect();
 
-    let savings_estimate =
-        DEFAULT_SAVINGS_CONFIG.estimate_for(&totals, &agents, &by_client, None);
+    let savings_estimate = estimate_savings(&by_client);
+    let covers_now = range_bounds.1.is_none_or(|end| end >= now_ms);
+    let story = build_story(
+        &filtered,
+        c_filter.as_deref() == Some("cli"),
+        &buckets,
+        covers_now,
+        now_ms,
+    );
 
     DashboardSnapshot {
         window: if date_range.is_empty() {
@@ -3420,16 +3557,167 @@ fn aggregate_inner(
         filtered_events: filtered.len() as u64,
         latest_ts,
         available_clients,
+        calling_clients,
         available_projects,
         totals,
-        savings_config: DEFAULT_SAVINGS_CONFIG,
+        agent_totals: story.totals,
         savings_estimate,
+        live: story.live,
+        moments: story.moments,
+        catches: story.catches,
+        timeline: story.timeline,
         buckets,
         agents,
         by_client,
         by_project,
+        by_op,
+        long_calls,
+        activity,
+        oldest_ts: if oldest_ts == u64::MAX { 0 } else { oldest_ts },
         alerts,
         recent,
+    }
+}
+
+struct Story {
+    totals: AgentTotals,
+    live: LiveRows,
+    moments: Moments,
+    catches: Vec<Catch>,
+    timeline: Timeline,
+}
+
+/// Everything the first screen tells about the agents, in one pass over the filtered calls.
+/// Terminal calls count only when they are all that was asked for (`terminal`).
+fn build_story(
+    events: &[&MetricEvent],
+    terminal: bool,
+    buckets: &[TimeBucket],
+    covers_now: bool,
+    now_ms: u64,
+) -> Story {
+    let last_ts = events
+        .iter()
+        .filter(|e| terminal || e.client != "cli")
+        .map(|e| e.ts)
+        .max()
+        .unwrap_or(0);
+    let ends_now = covers_now && last_ts >= now_ms.saturating_sub(RECENT_MS);
+    let live_to = if ends_now { now_ms } else { last_ts };
+    let live_from = live_to.saturating_sub(RECENT_MS);
+    let start_ms = buckets.first().map_or(0, |b| b.start_ms);
+    let end_ms = buckets.last().map_or(0, |b| b.end_ms);
+    let step_ms = end_ms
+        .saturating_sub(start_ms)
+        .div_ceil(TIMELINE_SLOTS as u64)
+        .max(1);
+    let mut timeline = Timeline {
+        start_ms,
+        step_ms,
+        commands: vec![0; TIMELINE_SLOTS],
+        kept_b: vec![0; TIMELINE_SLOTS],
+    };
+    let mut totals = AgentTotals::default();
+    let mut folders: HashSet<&str> = HashSet::new();
+    let mut tens: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+    let mut live: HashMap<(&str, &str), Vec<&MetricEvent>> = HashMap::new();
+    let mut best: Vec<(u64, &MetricEvent)> = Vec::new();
+    for e in events
+        .iter()
+        .copied()
+        .filter(|e| terminal || e.client != "cli")
+    {
+        let kept = e.effective_raw_b.saturating_sub(e.sent_b);
+        totals.calls += 1;
+        totals.commands += u64::from(e.jobs);
+        totals.produced_b += e.effective_raw_b;
+        totals.kept_b += kept;
+        totals.sent_b += e.sent_b;
+        totals.builtin += u64::from(e.builtin);
+        totals.web_pages += u64::from(e.web_hits);
+        folders.insert(e.project.as_str());
+        let ten = tens.entry(e.ts / TEN_MINUTES_MS).or_default();
+        ten.0 += 1;
+        ten.1 += u64::from(e.web_hits);
+        if e.ts >= start_ms {
+            let slot = (((e.ts - start_ms) / step_ms) as usize).min(TIMELINE_SLOTS - 1);
+            timeline.commands[slot] += u64::from(e.jobs);
+            timeline.kept_b[slot] += kept;
+        }
+        if e.ts >= live_from {
+            live.entry((e.client.as_str(), e.project.as_str()))
+                .or_default()
+                .push(e);
+        }
+        if kept >= CATCH_MIN_B && (best.len() < MAX_CATCHES || kept > best[best.len() - 1].0) {
+            let at = best.partition_point(|b| b.0 >= kept);
+            best.insert(at, (kept, e));
+            best.truncate(MAX_CATCHES);
+        }
+    }
+    totals.folders = folders.len() as u64;
+
+    let mut rows: Vec<LiveRow> = live
+        .into_iter()
+        .map(|((client, project), mut calls)| {
+            calls.sort_by_key(|e| e.ts);
+            LiveRow {
+                client: client.to_string(),
+                project: project.to_string(),
+                last_ts: calls.last().map_or(0, |e| e.ts),
+                last_ops: calls.last().map_or_else(Vec::new, |e| e.ops.clone()),
+                last_ms: calls.last().map_or(0, |e| e.ms),
+                calls: calls.len() as u64,
+                bars: calls[calls.len().saturating_sub(MAX_LIVE_BARS)..]
+                    .iter()
+                    .map(|e| [e.ts - live_from, e.ms])
+                    .collect(),
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.last_ts
+            .cmp(&a.last_ts)
+            .then_with(|| a.client.cmp(&b.client))
+            .then_with(|| a.project.cmp(&b.project))
+    });
+
+    // The earliest of equal ten minutes wins.
+    let top = |count: fn(&(u64, u64)) -> u64, min: u64| {
+        tens.iter()
+            .map(|(slot, c)| TenMinutes {
+                from_ms: slot * TEN_MINUTES_MS,
+                n: count(c),
+            })
+            .rev()
+            .max_by_key(|t| t.n)
+            .filter(|t| t.n >= min)
+    };
+    Story {
+        moments: Moments {
+            rush: top(|c| c.0, RUSH_MIN_CALLS),
+            big_read: top(|c| c.1, READ_MIN_PAGES),
+        },
+        totals,
+        live: LiveRows {
+            from_ms: live_from,
+            to_ms: live_to,
+            ends_now,
+            rows,
+        },
+        catches: best
+            .into_iter()
+            .map(|(_, e)| Catch {
+                ts: e.ts,
+                client: e.client.clone(),
+                project: e.project.clone(),
+                ops: e.ops.clone(),
+                jobs: e.jobs,
+                produced_b: e.effective_raw_b,
+                sent_b: e.sent_b,
+            })
+            .collect(),
+        timeline,
     }
 }
 
@@ -3594,6 +3882,158 @@ fn build_buckets(
     buckets
 }
 
+/// Key with the largest total (ties go to the alphabetically first key).
+fn top_key<'a>(totals: &HashMap<&'a str, u64>) -> &'a str {
+    totals
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+        .map_or("", |(key, _)| *key)
+}
+
+/// Groups calls by the slowest command in each call. Keeps the top [`MAX_OP_ROWS`] by total time,
+/// by failed calls and by shortened output, so every ranking the dashboard offers is complete.
+fn build_op_rows(events: &[&MetricEvent]) -> Vec<OpRow> {
+    #[derive(Default)]
+    struct Acc<'a> {
+        row: OpRow,
+        durations: Vec<u64>,
+        clients: HashMap<&'a str, u64>,
+        projects: HashMap<&'a str, u64>,
+    }
+    let mut map: HashMap<&str, Acc<'_>> = HashMap::new();
+    for e in events {
+        let op = e
+            .slowest_op
+            .as_deref()
+            .or_else(|| e.ops.first().map(String::as_str))
+            .unwrap_or(e.tool.as_str());
+        let acc = map.entry(op).or_default();
+        acc.row.calls += 1;
+        acc.row.total_ms += e.ms;
+        acc.row.max_ms = acc.row.max_ms.max(e.ms);
+        acc.row.failed += u64::from(e.failed > 0);
+        acc.row.output_cut += u64::from(e.spilled || e.host_spill_risk);
+        acc.row.stopped += u64::from(is_stopped_by_limit(e));
+        acc.durations.push(e.ms);
+        *acc.clients.entry(e.client.as_str()).or_insert(0) += e.ms;
+        *acc.projects.entry(e.project.as_str()).or_insert(0) += e.ms;
+    }
+    let mut rows: Vec<OpRow> = map
+        .into_iter()
+        .map(|(op, mut acc)| {
+            let mid = acc.durations.len() / 2;
+            let (_, median, _) = acc.durations.select_nth_unstable(mid);
+            OpRow {
+                op: op.to_string(),
+                median_ms: *median,
+                client: top_key(&acc.clients).to_string(),
+                project: top_key(&acc.projects).to_string(),
+                ..acc.row
+            }
+        })
+        .collect();
+    let mut keep: HashSet<String> = HashSet::new();
+    let rankings: [fn(&OpRow) -> u64; 3] = [|r| r.failed, |r| r.output_cut, |r| r.total_ms];
+    for rank in rankings {
+        rows.sort_by(|a, b| {
+            rank(b)
+                .cmp(&rank(a))
+                .then_with(|| b.calls.cmp(&a.calls))
+                .then_with(|| a.op.cmp(&b.op))
+        });
+        keep.extend(
+            rows.iter()
+                .take(MAX_OP_ROWS)
+                .filter(|r| rank(r) > 0)
+                .map(|r| r.op.clone()),
+        );
+    }
+    // The last ranking leaves `rows` ordered by total time.
+    rows.retain(|r| keep.contains(&r.op));
+    rows
+}
+
+/// Longest run of failures inside [`LOOP_WINDOW_MS`] in a time-sorted list, with its last event.
+fn best_failure_streak<'a>(list: &[&'a MetricEvent]) -> (usize, &'a MetricEvent) {
+    let mut left = 0usize;
+    let mut best = (0usize, list[0]);
+    for right in 0..list.len() {
+        while list[right].ts.saturating_sub(list[left].ts) > LOOP_WINDOW_MS {
+            left += 1;
+        }
+        let streak = right - left + 1;
+        if streak >= best.0 {
+            best = (streak, list[right]);
+        }
+    }
+    best
+}
+
+/// Failed calls grouped by command signature, each group sorted by time.
+fn failures_by_sig<'a>(events: &[&'a MetricEvent]) -> HashMap<&'a str, Vec<&'a MetricEvent>> {
+    let mut groups: HashMap<&str, Vec<&MetricEvent>> = HashMap::new();
+    for e in events {
+        if e.failed > 0 && !e.op_sig.is_empty() {
+            groups.entry(e.op_sig.as_str()).or_default().push(e);
+        }
+    }
+    for list in groups.values_mut() {
+        list.sort_by_key(|e| e.ts);
+    }
+    groups
+}
+
+fn failure_loop_sigs<'a>(events: &[&'a MetricEvent]) -> HashSet<&'a str> {
+    failures_by_sig(events)
+        .into_iter()
+        .filter(|(_, list)| list.len() >= 3 && best_failure_streak(list).0 >= 3)
+        .map(|(sig, _)| sig)
+        .collect()
+}
+
+fn build_activity_lanes(
+    events: &[&MetricEvent],
+    buckets: &[TimeBucket],
+    loop_sigs: &HashSet<&str>,
+    alerts_since_ms: u64,
+) -> ActivityLanes {
+    let (Some(first), Some(last)) = (buckets.first(), buckets.last()) else {
+        return ActivityLanes::default();
+    };
+    // Two bars per hour for a day; a comparable bar count for longer spans.
+    let count = if buckets.len() == 24 { 48usize } else { 56 };
+    let start_ms = first.start_ms;
+    let span = last.end_ms.saturating_sub(start_ms).max(1);
+    let step_ms = span.div_ceil(count as u64).max(1);
+    let mut map: HashMap<&str, ActivityLane> = HashMap::new();
+    for e in events {
+        if e.ts < start_ms {
+            continue;
+        }
+        let idx = (((e.ts - start_ms) / step_ms) as usize).min(count - 1);
+        let lane = map
+            .entry(e.client.as_str())
+            .or_insert_with(|| ActivityLane {
+                id: e.client.clone(),
+                calls: vec![0; count],
+                failed: vec![0; count],
+                stuck: vec![0; count],
+            });
+        lane.calls[idx] += 1;
+        lane.failed[idx] += u32::from(e.failed > 0);
+        let in_loop = e.failed > 0 && loop_sigs.contains(e.op_sig.as_str());
+        lane.stuck[idx] += u32::from(e.ts > alerts_since_ms && (in_loop || is_stopped_by_limit(e)));
+    }
+    let mut lanes: Vec<ActivityLane> = map.into_values().collect();
+    lanes.sort_by(|a, b| a.id.cmp(&b.id));
+    ActivityLanes {
+        start_ms,
+        step_ms,
+        count,
+        lanes,
+    }
+}
+
 /// The key holding at least [`REPLACEABLE_DOMINANT_PCT`]% of `total`, if any (ties go to the
 /// alphabetically first key).
 fn dominant_key(counts: &HashMap<&str, u64>, total: u64) -> Option<String> {
@@ -3614,38 +4054,21 @@ fn detect_alerts(
     agents: &[AgentStatus],
     has_active_filter: bool,
     alerts_cleared: bool,
+    now_ms: u64,
 ) -> Vec<DiagnosticAlert> {
     let mut alerts = Vec::new();
 
     // 1. Failing command retry loops (>= 3 identical failing op_sig within 5 minutes),
     //    sorted most-recent first and capped so historical retries never drown out other alerts.
     const MAX_FAILURE_LOOP_ALERTS: usize = 5;
-    let mut fail_groups: HashMap<&str, Vec<&MetricEvent>> = HashMap::new();
-    for e in filtered {
-        if e.failed > 0 && !e.op_sig.is_empty() {
-            fail_groups.entry(&e.op_sig).or_default().push(e);
-        }
-    }
+    let fail_groups = failures_by_sig(filtered);
     let mut loop_candidates: Vec<(u64, usize, usize, String, DiagnosticAlert)> = Vec::new();
     let mut seen_loop_sigs: HashSet<String> = HashSet::new();
-    for (sig, mut list) in fail_groups {
+    for (sig, list) in fail_groups {
         if list.len() < 3 {
             continue;
         }
-        list.sort_by_key(|e| e.ts);
-        let mut left = 0usize;
-        let mut best_streak = 0usize;
-        let mut best_sample = list[0];
-        for right in 0..list.len() {
-            while list[right].ts.saturating_sub(list[left].ts) > LOOP_WINDOW_MS {
-                left += 1;
-            }
-            let streak = right - left + 1;
-            if streak >= best_streak {
-                best_streak = streak;
-                best_sample = list[right];
-            }
-        }
+        let (best_streak, best_sample) = best_failure_streak(&list);
         if best_streak >= 3 && seen_loop_sigs.insert(sig.to_string()) {
             let latest_ts = list.last().map(|e| e.ts).unwrap_or(best_sample.ts);
             let total = list.len();
@@ -3672,6 +4095,7 @@ fn detect_alerts(
             params.insert("client".to_string(), serde_json::json!(best_sample.client));
             params.insert("project".to_string(), serde_json::json!(best_sample.project));
             params.insert("sig".to_string(), serde_json::json!(sig_short));
+            params.insert("last_ts".to_string(), serde_json::json!(latest_ts));
             let client_disp = client_display_name(&best_sample.client);
             let detail = if total > best_streak {
                 format!(
@@ -3707,9 +4131,16 @@ fn detect_alerts(
             .then_with(|| b.2.cmp(&a.2))
             .then_with(|| a.3.cmp(&b.3))
     });
-    for (_, _, _, _, alert) in loop_candidates.into_iter().take(MAX_FAILURE_LOOP_ALERTS) {
+    let loops_total = loop_candidates.len();
+    for (_, _, _, _, mut alert) in loop_candidates.into_iter().take(MAX_FAILURE_LOOP_ALERTS) {
+        alert
+            .params
+            .insert("loops_total".to_string(), serde_json::json!(loops_total));
         alerts.push(alert);
     }
+
+    // 1b. Calls ended by a time limit, one alert per agent and kind of limit.
+    alerts.extend(build_time_limit_alerts(filtered, now_ms));
 
     // 2. Host inline spill risks (>10,000 B for Antigravity; >16,384 B run cap for other hosts)
     let agy_risks: Vec<&MetricEvent> = filtered
@@ -3718,7 +4149,15 @@ fn detect_alerts(
         .filter(|e| e.host_spill_risk && e.client == "antigravity")
         .collect();
     if !agy_risks.is_empty() {
-        alerts.push(build_host_spill_alert(&agy_risks, true));
+        let mut alert = build_host_spill_alert(&agy_risks, true, now_ms);
+        let shortened = filtered
+            .iter()
+            .filter(|e| e.client == "antigravity" && e.spilled && !e.host_spill_risk)
+            .count();
+        alert
+            .params
+            .insert("shortened".to_string(), serde_json::json!(shortened));
+        alerts.push(alert);
     }
 
     let other_risks: Vec<&MetricEvent> = filtered
@@ -3727,8 +4166,15 @@ fn detect_alerts(
         .filter(|e| e.host_spill_risk && e.client != "antigravity")
         .collect();
     if !other_risks.is_empty() {
-        alerts.push(build_host_spill_alert(&other_risks, false));
+        alerts.push(build_host_spill_alert(&other_risks, false, now_ms));
     }
+
+    // 2b. Agents that often get a shortened result (Antigravity's is part of its alert above).
+    alerts.extend(build_output_cut_alerts(
+        filtered,
+        !agy_risks.is_empty(),
+        now_ms,
+    ));
 
     // 3. External commands with a built-in equivalent (`curl` GET -> `fetch`, `where` -> `which`, ...).
     //    Only record-time `ext.repl` counts matter: toolchains (cargo, git, python scripts, ...) never
@@ -3841,19 +4287,160 @@ fn detect_alerts(
     alerts
 }
 
+/// Decimal units, as on the dashboard.
 pub fn fmt_bytes(b: u64) -> String {
-    if b < 1_024 {
+    let v = b as f64;
+    if b < 1_000 {
         format!("{b} B")
-    } else if b < 1_024 * 1_024 {
-        format!("{:.1} KB", b as f64 / 1_024.0)
-    } else if b < 1_024 * 1_024 * 1_024 {
-        format!("{:.2} MB", b as f64 / (1_024.0 * 1_024.0))
+    } else if b < 1_000_000 {
+        format!("{:.1} KB", v / 1e3)
+    } else if b < 1_000_000_000 {
+        format!("{:.1} MB", v / 1e6)
     } else {
-        format!("{:.2} GB", b as f64 / (1_024.0 * 1_024.0 * 1_024.0))
+        format!("{:.2} GB", v / 1e9)
     }
 }
 
-fn build_host_spill_alert(risks: &[&MetricEvent], is_antigravity: bool) -> DiagnosticAlert {
+fn is_recent(e: &MetricEvent, now_ms: u64) -> bool {
+    now_ms.saturating_sub(e.ts) < RECENT_MS
+}
+
+fn build_time_limit_alerts(filtered: &[&MetricEvent], now_ms: u64) -> Vec<DiagnosticAlert> {
+    #[derive(Default)]
+    struct Acc<'a> {
+        count: u64,
+        recent: u64,
+        total_ms: u64,
+        max_ms: u64,
+        last_ts: u64,
+        projects: HashMap<&'a str, u64>,
+        ops: HashMap<&'a str, u64>,
+    }
+    let mut groups: BTreeMap<(&str, bool), Acc<'_>> = BTreeMap::new();
+    for e in filtered.iter().filter(|e| is_stopped_by_limit(e)) {
+        let acc = groups
+            .entry((e.client.as_str(), hit_antigravity_limit(e)))
+            .or_default();
+        acc.count += 1;
+        acc.recent += u64::from(is_recent(e, now_ms));
+        acc.total_ms += e.ms;
+        acc.max_ms = acc.max_ms.max(e.ms);
+        acc.last_ts = acc.last_ts.max(e.ts);
+        *acc.projects.entry(e.project.as_str()).or_insert(0) += 1;
+        let op = e.slowest_op.as_deref().unwrap_or(e.tool.as_str());
+        *acc.ops.entry(op).or_insert(0) += 1;
+    }
+    groups
+        .into_iter()
+        .map(|((client, host_limit), acc)| {
+            let name = client_display_name(client);
+            let (project, op) = (top_key(&acc.projects), top_key(&acc.ops));
+            let mut params = serde_json::Map::new();
+            params.insert("count".to_string(), serde_json::json!(acc.count));
+            params.insert("recent".to_string(), serde_json::json!(acc.recent));
+            params.insert("host_limit".to_string(), serde_json::json!(host_limit));
+            params.insert("client".to_string(), serde_json::json!(client));
+            params.insert("project".to_string(), serde_json::json!(project));
+            params.insert("projects".to_string(), serde_json::json!(acc.projects.len()));
+            params.insert("top_op".to_string(), serde_json::json!(op));
+            params.insert("max_ms".to_string(), serde_json::json!(acc.max_ms));
+            params.insert("total_ms".to_string(), serde_json::json!(acc.total_ms));
+            params.insert("last_ts".to_string(), serde_json::json!(acc.last_ts));
+            let (title, detail) = if host_limit {
+                (
+                    format!("Antigravity 3-minute limit reached ({}x)", acc.count),
+                    format!(
+                        "Antigravity stops waiting after 3 minutes and the result is lost (mostly `{op}` in {project}). Start long work with `session` and read it later."
+                    ),
+                )
+            } else {
+                (
+                    format!("{name} calls stopped by a timeout ({}x)", acc.count),
+                    format!(
+                        "Mostly `{op}` in {project}. Pass a longer `timeout_ms`, or start long work with `session` and read it later."
+                    ),
+                )
+            };
+            DiagnosticAlert {
+                severity: "error",
+                kind: "time_limit",
+                title,
+                detail,
+                client: Some(client.to_string()),
+                project: Some(project.to_string()),
+                params,
+            }
+        })
+        .collect()
+}
+
+fn build_output_cut_alerts(
+    filtered: &[&MetricEvent],
+    skip_antigravity: bool,
+    now_ms: u64,
+) -> Vec<DiagnosticAlert> {
+    #[derive(Default)]
+    struct Acc<'a> {
+        calls: u64,
+        cut: u64,
+        recent: u64,
+        last_ts: u64,
+        projects: HashMap<&'a str, u64>,
+        ops: HashMap<&'a str, u64>,
+    }
+    let mut groups: BTreeMap<&str, Acc<'_>> = BTreeMap::new();
+    for e in filtered {
+        if skip_antigravity && e.client == "antigravity" {
+            continue;
+        }
+        let acc = groups.entry(e.client.as_str()).or_default();
+        acc.calls += 1;
+        if e.spilled {
+            acc.cut += 1;
+            acc.recent += u64::from(is_recent(e, now_ms));
+            acc.last_ts = acc.last_ts.max(e.ts);
+            *acc.projects.entry(e.project.as_str()).or_insert(0) += 1;
+            let op = e.slowest_op.as_deref().unwrap_or(e.tool.as_str());
+            *acc.ops.entry(op).or_insert(0) += 1;
+        }
+    }
+    groups
+        .into_iter()
+        .filter(|(_, acc)| {
+            acc.cut >= OUTPUT_CUT_MIN_CALLS && acc.cut * 100 >= acc.calls * OUTPUT_CUT_MIN_PCT
+        })
+        .map(|(client, acc)| {
+            let name = client_display_name(client);
+            let (project, op) = (top_key(&acc.projects), top_key(&acc.ops));
+            let pct = acc.cut * 100 / acc.calls.max(1);
+            let mut params = serde_json::Map::new();
+            params.insert("count".to_string(), serde_json::json!(acc.cut));
+            params.insert("recent".to_string(), serde_json::json!(acc.recent));
+            params.insert("pct".to_string(), serde_json::json!(pct));
+            params.insert("client".to_string(), serde_json::json!(client));
+            params.insert("project".to_string(), serde_json::json!(project));
+            params.insert("top_op".to_string(), serde_json::json!(op));
+            params.insert("last_ts".to_string(), serde_json::json!(acc.last_ts));
+            DiagnosticAlert {
+                severity: "warn",
+                kind: "output_cut",
+                title: format!("{name} got trimmed output in {pct}% of calls ({}x)", acc.cut),
+                detail: format!(
+                    "Mostly `{op}` in {project}. The full text is in a file named in each result. Narrow it with `rg`, `slice` or `outline`."
+                ),
+                client: Some(client.to_string()),
+                project: Some(project.to_string()),
+                params,
+            }
+        })
+        .collect()
+}
+
+fn build_host_spill_alert(
+    risks: &[&MetricEvent],
+    is_antigravity: bool,
+    now_ms: u64,
+) -> DiagnosticAlert {
     let sample = risks.iter().copied().max_by_key(|e| e.sent_b).unwrap();
     let count = risks.len();
     let mut op_stats: HashMap<&str, (u64, u64)> = HashMap::new();
@@ -3925,8 +4512,12 @@ fn build_host_spill_alert(risks: &[&MetricEvent], is_antigravity: bool) -> Diagn
 
     let mut params = serde_json::Map::new();
     params.insert("count".to_string(), serde_json::json!(count));
+    let recent = risks.iter().filter(|e| is_recent(e, now_ms)).count();
+    params.insert("recent".to_string(), serde_json::json!(recent));
     params.insert("max_bytes".to_string(), serde_json::json!(sample.sent_b));
     params.insert("max_fmt".to_string(), serde_json::json!(max_fmt));
+    let last_ts = risks.iter().map(|e| e.ts).max().unwrap_or(0);
+    params.insert("last_ts".to_string(), serde_json::json!(last_ts));
     params.insert("cutoff_bytes".to_string(), serde_json::json!(cutoff_bytes));
     params.insert("antigravity".to_string(), serde_json::json!(is_antigravity));
     params.insert("project".to_string(), serde_json::json!(sample.project));
@@ -4028,20 +4619,14 @@ pub fn format_stats_cli(snap: &DashboardSnapshot) -> String {
             ));
         }
 
-        // Honest ESTIMATE line from the snapshot's canonical savings_estimate (matches `fastsh ui`)
-        let cfg = &snap.savings_config;
+        // The same dollars as the `fastsh ui` first screen.
         let est = &snap.savings_estimate;
-        let est_mins = est.time_sec / 60.0;
-        let blended_suffix = if est.blended { " blended" } else { "" };
-        let range_suffix = if est.high_usd > est.low_usd {
-            format!(", range ${:.2}-${:.2}", est.low_usd, est.high_usd)
-        } else {
-            String::new()
-        };
-        out.push_str(&format!(
-            "Savings         [ESTIMATED]: ~{:.1}m agent wait saved · ~${:.2} input-token spend ({} @ ${:.2}/M{}, {:.0}ms/spawn, {:.1}s/turn, {:.0}K tok/turn{})\n",
-            est_mins, est.money_usd, est.preset_label, est.rate_per_m, blended_suffix, cfg.spawn_ms, cfg.turn_s, cfg.turn_k_tokens, range_suffix
-        ));
+        if est.usd > 0.0 {
+            out.push_str(&format!(
+                "Saved           [ESTIMATED]: about ${:.2} (${:.2} output not read + ${:.2} steps joined), compared with the agents reading the full output, one command at a time · prices of {}\n",
+                est.usd, est.output_usd, est.steps_usd, est.prices_checked
+            ));
+        }
     }
 
     if !snap.by_client.is_empty() {
@@ -4633,7 +5218,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_savings_config_and_structured_alert_params_work_across_cli_and_ui() {
+    fn savings_and_structured_alert_params_work_across_cli_and_ui() {
         let now = 2_000_000_000_000u64;
         let out = mk_run_out("ok\n", false, 0, 0, 0);
         let fmt = FormattedOutput {
@@ -4654,72 +5239,168 @@ mod tests {
             default_preset: Some("chatgpt"),
         };
         let snap = aggregate(&[ev1], TimeWindow::H24, None, None, vec![idle_agent], now);
-        assert_eq!(snap.savings_config, DEFAULT_SAVINGS_CONFIG);
-        assert_eq!(snap.totals.est_tokens_saved, 1_152); // 3800 shell bytes / 3.3
+        assert_eq!(snap.totals.est_tokens_saved, 950); // 3,800 bytes / 4
+        // 950 tokens at $3.23 per million are less than half a cent.
+        // 2 steps x 217,000 tokens x $0.162 per million = $0.0703.
         let est = &snap.savings_estimate;
-        assert_eq!(est.preset_label, "Claude");
-        assert!((est.rate_per_m - 3.0).abs() < 1e-9);
-        assert!(!est.blended);
-        assert_eq!(est.trimmed_tokens, 1_152);
-        assert_eq!(est.turn_tokens, 20_000);
-        assert_eq!(est.total_tokens, 21_152);
-        assert!((est.time_sec - 5.3).abs() < 1e-9); // 2 * 2.5 + 1 * 0.3
+        assert_eq!((est.output_usd, est.steps_usd, est.usd), (0.0, 0.07, 0.07));
 
         let cli = format_stats_cli(&snap);
-        assert!(cli.contains("Claude @ $3.00/M, 300ms/spawn, 2.5s/turn, 10K tok/turn"), "cli:\n{cli}");
-        assert!(cli.contains("~$0.06"), "cli:\n{cli}");
+        assert!(
+            cli.contains("about $0.07 ($0.00 output not read + $0.07 steps joined)"),
+            "cli:\n{cli}"
+        );
+        assert!(cli.contains(PRICES_CHECKED), "cli:\n{cli}");
 
         let idle_alert = snap.alerts.iter().find(|a| a.kind == "configured_idle").unwrap();
         assert_eq!(idle_alert.params.get("name").and_then(|v| v.as_str()), Some("Codex CLI"));
     }
 
     #[test]
-    fn blended_estimate_weights_client_rates_and_brackets_unmapped_tokens() {
-        let cfg = DEFAULT_SAVINGS_CONFIG;
-        let totals = MeasuredTotals {
-            shell_trimmed_b: 9_900,
-            web_trimmed_b: 4_200,
-            turns_avoided: 1,
-            builtin_jobs: 1,
-            ..Default::default()
-        };
-        let row = |id: &str, shell: u64, web: u64, turns: u64| ClientRow {
+    fn savings_price_every_agent_once_and_add_up() {
+        let row = |id: &str, preset_id, kept: u64, steps: u64| ClientRow {
             id: id.into(),
-            preset_id: match id {
-                "claude-code" => Some("claude"),
-                "antigravity" => Some("gemini"),
-                _ => None,
-            },
-            shell_trimmed_b: shell,
-            web_trimmed_b: web,
-            turns_avoided: turns,
+            preset_id,
+            events: 1,
+            bytes_saved: kept,
+            turns_avoided: steps,
             ..Default::default()
         };
-        let clients = vec![
-            row("claude-code", 3_300, 4_200, 0), // 2000 tok @ $3.00
-            row("antigravity", 3_300, 0, 1),     // 11000 tok @ $1.25
-            row("cursor", 3_300, 0, 0),          // 1000 tok @ $1.25 fallback
-        ];
-        let est = cfg.estimate_for(&totals, &[], &clients, None);
+        let est = estimate_savings(&[
+            row("claude-code", Some("claude"), 4_000_000, 2),
+            row("antigravity", Some("gemini"), 2_000_000, 10),
+            row("codex", Some("chatgpt"), 1_000_000, 1),
+            row("cursor", None, 400_000, 0),
+            row("cli", None, 8_000_000, 50),
+        ]);
+        let got: Vec<_> = est
+            .agents
+            .iter()
+            .map(|a| (a.id.as_str(), a.kept_tokens, a.output_usd, a.steps_usd, a.usd))
+            .collect();
         assert_eq!(
-            (est.shell_tokens, est.web_tokens, est.trimmed_tokens, est.turn_tokens, est.total_tokens),
-            (3_000, 1_000, 4_000, 10_000, 14_000)
+            got,
+            [
+                // 1,000,000 x $3.23/M; 2 x 217,000 x $0.162/M = 0.0703
+                ("claude-code", 1_000_000, 3.23, 0.07, 3.30),
+                // 250,000 x $8/M; 1 x 114,000 x $0.40/M = 0.0456
+                ("codex", 250_000, 2.00, 0.05, 2.05),
+                // 500,000 x $2.82/M; 10 x 250,000 x $0.141/M = 0.3525
+                ("antigravity", 500_000, 1.41, 0.35, 1.76),
+                // Model not known: 100,000 at the middle price of $3.23/M = 0.323
+                ("cursor", 100_000, 0.32, 0.0, 0.32),
+            ]
         );
-        assert!((est.rate_per_m - 1.5).abs() < 1e-9);
-        assert!((est.money_usd - 0.021).abs() < 1e-9);
-        assert_eq!(est.preset_label, "Mixed");
-        assert!(est.blended);
-        assert!((est.mapped_share - (13.0 / 14.0)).abs() < 1e-9);
-        assert!((est.low_usd - 0.021).abs() < 1e-9);
-        assert!((est.high_usd - 0.02275).abs() < 1e-9);
-        assert!((est.time_sec - 2.8).abs() < 1e-9);
+        assert_eq!((est.output_usd, est.steps_usd, est.usd), (6.96, 0.47, 7.43));
+        let known: Vec<bool> = est.agents.iter().map(|a| a.price_known).collect();
+        assert_eq!(known, [true, true, true, false]);
 
-        let zero = cfg.estimate_for(&MeasuredTotals::default(), &[], &[], None);
-        assert_eq!((zero.total_tokens, zero.preset_label, zero.blended), (0, "Gemini", false));
-        let custom = cfg.estimate_for(&MeasuredTotals { shell_trimmed_b: 3_300, ..Default::default() }, &[], &[], Some(2.0));
-        assert_eq!((custom.preset_label, custom.blended), ("Custom", false));
-        assert!((custom.money_usd - 0.002).abs() < 1e-9);
-        assert!((custom.low_usd - custom.high_usd).abs() < 1e-9);
+        let none = estimate_savings(&[]);
+        assert_eq!((none.usd, none.agents.len()), (0.0, 0));
+    }
+
+    #[test]
+    fn first_screen_numbers_count_agents_only_and_follow_the_filters() {
+        let hour = 3_600_000u64;
+        let now = 500_000 * hour; // a full hour, so ten-minute slots are easy to count
+        let call = |client: &str, project: &str, ago: u64, raw: u64, sent: u64| {
+            let mut ev = make_dated_event(now - ago, client, project);
+            ev.jobs = 2;
+            ev.builtin = 2;
+            ev.effective_raw_b = raw;
+            ev.web_raw_b = 0;
+            ev.sent_b = sent;
+            ev.web_hits = 0;
+            ev.ms = 700;
+            ev
+        };
+        let mut events = vec![
+            call("codex", "alpha", 5 * hour, 500_000, 10_000),
+            call("codex", "alpha", 2 * hour, 9_999, 0), // one byte short of a catch
+            call("cli", "alpha", 2 * hour, 9_000_000, 0),
+            call("codex", "beta", hour, 100, 300), // sent more than produced: nothing kept
+            call("cursor", "beta", hour + 1, 100, 100), // just outside the last hour
+        ];
+        events[0].web_hits = 5;
+        for i in 0..10 {
+            events.push(call("cursor", "beta", 600_000 - i * 1_000, 100, 100));
+        }
+        let snap = aggregate(&events, TimeWindow::H24, None, None, vec![], now);
+        assert_eq!(
+            snap.agent_totals,
+            AgentTotals {
+                calls: 14,
+                commands: 28,
+                produced_b: 511_199,
+                kept_b: 499_999,
+                sent_b: 11_400,
+                builtin: 28,
+                web_pages: 5,
+                folders: 2,
+            }
+        );
+        assert_eq!(snap.catches.len(), 1);
+        assert_eq!(
+            (snap.catches[0].produced_b, snap.catches[0].sent_b),
+            (500_000, 10_000)
+        );
+        let rows: Vec<_> = snap
+            .live
+            .rows
+            .iter()
+            .map(|r| (r.client.as_str(), r.project.as_str(), r.calls, r.bars[0]))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("cursor", "beta", 10, [hour - 600_000, 700]),
+                ("codex", "beta", 1, [0, 700]),
+            ]
+        );
+        assert_eq!(
+            snap.moments.rush,
+            Some(TenMinutes {
+                from_ms: now - 600_000,
+                n: 10
+            })
+        );
+        assert_eq!(
+            snap.moments.big_read,
+            Some(TenMinutes {
+                from_ms: now - 5 * hour,
+                n: 5
+            })
+        );
+        assert_eq!(snap.timeline.step_ms, 600_000);
+        assert_eq!(snap.timeline.commands.iter().sum::<u64>(), 28);
+        assert_eq!(snap.timeline.kept_b.iter().sum::<u64>(), 499_999);
+
+        let codex = aggregate(&events, TimeWindow::H24, Some("codex"), Some("alpha"), vec![], now);
+        assert_eq!(codex.agent_totals.calls, 2);
+        assert!(codex.moments.rush.is_none());
+        // Nothing in the last hour: the hour up to its last call, two hours ago.
+        assert!(!codex.live.ends_now);
+        assert_eq!(codex.live.to_ms, now - 2 * hour);
+        assert_eq!(codex.live.rows.len(), 1);
+        assert_eq!(codex.live.rows[0].bars, [[hour, 700]]);
+        assert_eq!(codex.live.rows[0].last_ms, 700);
+        assert_eq!(codex.savings_estimate.agents.len(), 1);
+        // Terminal calls show their own numbers when asked for, and never dollars.
+        let terminal = aggregate(&events, TimeWindow::H24, Some("cli"), None, vec![], now);
+        assert_eq!(terminal.agent_totals.kept_b, 9_000_000);
+        assert_eq!(terminal.savings_estimate.usd, 0.0);
+        // Nobody at all.
+        let past = aggregate_with_date_range(
+            &events,
+            TimeWindow::H24,
+            DateRange::new(None, Some(NaiveDate::parse("2020-01-01").unwrap())).unwrap(),
+            None,
+            None,
+            vec![],
+            now,
+            0,
+        );
+        assert!(!past.live.ends_now && past.live.rows.is_empty());
     }
 
     #[test]
@@ -4741,42 +5422,9 @@ mod tests {
         assert_eq!(row.web_trimmed_b, 4_200);
         assert_eq!(row.shell_trimmed_b, 0);
         assert_eq!(row.preset_id, Some("claude"));
-        assert_eq!(snap.savings_estimate.web_tokens, 1_000);
-        assert_eq!(snap.savings_estimate.shell_tokens, 0);
-        assert_eq!(snap.savings_estimate.preset_label, "Claude");
-        assert!(!snap.savings_estimate.blended);
-        assert!((snap.savings_estimate.mapped_share - 1.0).abs() < 1e-9);
-        // Fully mapped: the sensitivity band collapses onto the point estimate.
-        assert!((snap.savings_estimate.low_usd - snap.savings_estimate.money_usd).abs() < 1e-9);
-        assert!((snap.savings_estimate.high_usd - snap.savings_estimate.money_usd).abs() < 1e-9);
-    }
-
-    #[test]
-    fn estimate_for_edge_cases_zero_tokens_and_custom_override() {
-        let zero = DEFAULT_SAVINGS_CONFIG.estimate_for(&MeasuredTotals::default(), &[], &[], None);
-        assert_eq!(
-            (
-                zero.total_tokens,
-                zero.preset_label,
-                zero.blended,
-                zero.money_usd,
-                zero.low_usd,
-                zero.high_usd
-            ),
-            (0, "Gemini", false, 0.0, 0.0, 0.0)
-        );
-
-        let totals = MeasuredTotals {
-            shell_trimmed_b: 3_300,
-            ..Default::default()
-        };
-        let est = DEFAULT_SAVINGS_CONFIG.estimate_for(&totals, &[], &[], Some(2.0));
-        assert_eq!(est.preset_label, "Custom");
-        assert!(!est.blended);
-        assert!((est.rate_per_m - 2.0).abs() < 1e-9);
-        assert!((est.money_usd - 0.002).abs() < 1e-9);
-        assert!((est.low_usd - est.money_usd).abs() < 1e-9);
-        assert!((est.high_usd - est.money_usd).abs() < 1e-9);
+        // Web text is priced like any other output: 4,200 bytes / 4.
+        assert_eq!(snap.savings_estimate.agents[0].kept_tokens, 1_050);
+        assert_eq!(snap.savings_estimate.agents[0].input_per_m, 3.23);
     }
 
     #[test]
@@ -6400,5 +7048,196 @@ mod tests {
             !cli.to_ascii_lowercase().contains("tokens trimmed  [measured]"),
             "heuristic token counts must never be labeled measured:\n{cli}"
         );
+    }
+
+    fn timed_event(client: &str, op: &str, ts: u64, ms: u64) -> MetricEvent {
+        let mut ev = make_dated_event(ts, client, "proj");
+        ev.ms = ms;
+        ev.slowest_ms = ms;
+        ev.slowest_op = Some(op.to_string());
+        ev.failed = 0;
+        ev.timed_out = 0;
+        ev.op_sig = format!("{client}-{op}-{ts}");
+        ev
+    }
+
+    fn snapshot_of(events: &[MetricEvent], now: u64, since: u64) -> DashboardSnapshot {
+        aggregate_with_date_range(
+            events,
+            TimeWindow::H24,
+            DateRange::default(),
+            None,
+            None,
+            vec![],
+            now,
+            since,
+        )
+    }
+
+    #[test]
+    fn time_limit_alert_separates_antigravity_limit_from_ordinary_timeouts() {
+        let now = 1_800_000_000_000u64;
+        let mut own_timeout = timed_event("codex", "cargo", now - 4_000, 20_000);
+        own_timeout.timed_out = 1;
+        let events = vec![
+            timed_event("antigravity", "python", now - 9_000, 180_001),
+            timed_event("antigravity", "python", now - 8_000, 178_000), // finished in time
+            timed_event("claude-code", "python", now - 7_000, 400_000), // no such limit there
+            own_timeout,
+        ];
+        let snap = snapshot_of(&events, now, 0);
+        let limits: Vec<_> = snap
+            .alerts
+            .iter()
+            .filter(|a| a.kind == "time_limit")
+            .collect();
+        assert_eq!(limits.len(), 2);
+        assert_eq!(limits[0].client.as_deref(), Some("antigravity"));
+        assert_eq!(limits[0].params["host_limit"], true);
+        assert_eq!(limits[0].params["count"], 1);
+        assert_eq!(limits[0].params["recent"], 1);
+        assert_eq!(limits[0].params["last_ts"], now - 9_000);
+        assert_eq!(limits[1].client.as_deref(), Some("codex"));
+        assert_eq!(limits[1].params["host_limit"], false);
+        let stopped: u64 = snap.by_client.iter().map(|c| c.stopped).sum();
+        assert_eq!(stopped, 2);
+        // Dismissing hides them from the list and from the timeline, not from the totals.
+        let cleared = snapshot_of(&events, now, now);
+        assert!(cleared.alerts.iter().all(|a| a.kind != "time_limit"));
+        assert!(cleared
+            .activity
+            .lanes
+            .iter()
+            .all(|l| l.stuck.iter().all(|&n| n == 0)));
+        assert_eq!(cleared.by_client.iter().map(|c| c.stopped).sum::<u64>(), 2);
+    }
+
+    #[test]
+    fn alerts_count_the_last_hour_apart_and_filters_keep_calling_agents() {
+        let now = 1_800_000_000_000u64;
+        let ages = [1_000, RECENT_MS - 1, RECENT_MS, 5 * RECENT_MS];
+        let mut events = Vec::new();
+        for age in ages {
+            events.push(timed_event("antigravity", "python", now - age, 180_001));
+            let mut large = timed_event("codex", "cat", now - age, 5);
+            large.host_spill_risk = true;
+            events.push(large);
+        }
+        for i in 0..20u64 {
+            let mut cut = timed_event("cursor", "rg", now - 1_000 - i * RECENT_MS / 10, 5);
+            cut.spilled = true;
+            events.push(cut);
+        }
+        events.sort_by_key(|e| e.ts);
+        let snap = snapshot_of(&events, now, 0);
+        let counts = |kind: &str| {
+            let a = snap.alerts.iter().find(|a| a.kind == kind).unwrap();
+            (a.params["recent"].clone(), a.params["count"].clone())
+        };
+        assert_eq!(counts("time_limit"), (2.into(), 4.into()));
+        assert_eq!(counts("host_spill_risk"), (2.into(), 4.into()));
+        assert_eq!(counts("output_cut"), (10.into(), 20.into()));
+        assert_eq!(snap.calling_clients, ["antigravity", "codex", "cursor"]);
+        let filtered = aggregate_with_date_range(
+            &events,
+            TimeWindow::H24,
+            DateRange::default(),
+            Some("codex"),
+            None,
+            vec![],
+            now,
+            0,
+        );
+        assert_eq!(filtered.calling_clients, snap.calling_clients);
+    }
+
+    #[test]
+    fn output_cut_alert_needs_both_count_and_share() {
+        let now = 1_800_000_000_000u64;
+        let mut events = Vec::new();
+        for i in 0..100u64 {
+            let mut heavy = timed_event("codex", "rg", now - 1_000 - i, 5);
+            heavy.spilled = i < 20;
+            events.push(heavy);
+            let mut light = timed_event("claude-code", "rg", now - 1_000 - i, 5);
+            light.spilled = i < 19;
+            events.push(light);
+        }
+        let snap = snapshot_of(&events, now, 0);
+        let cut: Vec<_> = snap
+            .alerts
+            .iter()
+            .filter(|a| a.kind == "output_cut")
+            .collect();
+        assert_eq!(cut.len(), 1);
+        assert_eq!(cut[0].client.as_deref(), Some("codex"));
+        assert_eq!(cut[0].params["count"], 20);
+        assert_eq!(cut[0].params["pct"], 20);
+    }
+
+    #[test]
+    fn operations_long_calls_and_lanes_account_for_every_call() {
+        let now = 1_800_000_000_000u64;
+        let hour = 3_600_000u64;
+        let mut events = vec![
+            timed_event("codex", "python", now - 23 * hour, 40_000),
+            timed_event("codex", "python", now - 2 * hour, 10),
+            timed_event("cursor", "python", now - hour, 30),
+            timed_event("cursor", "rg", now, 5),
+        ];
+        // A record written without `slowest_op` falls back to its first operation.
+        events[3].slowest_op = None;
+        events[3].ops = vec!["fd".into()];
+        for i in 0..3u64 {
+            let mut fail = timed_event("codex", "node", now - 60_000 + i, 1);
+            fail.failed = 1;
+            fail.op_sig = "same".into();
+            events.push(fail);
+        }
+        let snap = snapshot_of(&events, now, 0);
+        assert_eq!(snap.by_op[0].op, "python");
+        assert_eq!(snap.by_op[0].calls, 3);
+        assert_eq!(snap.by_op[0].total_ms, 40_040);
+        assert_eq!(snap.by_op[0].median_ms, 30);
+        assert_eq!(snap.by_op[0].max_ms, 40_000);
+        assert_eq!(snap.by_op[0].client, "codex");
+        assert!(snap.by_op.iter().any(|r| r.op == "fd"));
+        assert_eq!(
+            snap.by_op.iter().map(|r| r.calls).sum::<u64>(),
+            snap.totals.events
+        );
+        assert_eq!(
+            snap.by_op.iter().map(|r| r.total_ms).sum::<u64>(),
+            snap.totals.total_exec_ms
+        );
+        assert_eq!(
+            (snap.long_calls.calls, snap.long_calls.total_ms),
+            (1, 40_000)
+        );
+        assert_eq!(snap.oldest_ts, now - 23 * hour);
+
+        let lanes = &snap.activity;
+        assert_eq!(lanes.count, 48);
+        assert_eq!(lanes.step_ms, hour / 2);
+        let sum = |f: fn(&ActivityLane) -> &Vec<u32>| -> u64 {
+            lanes
+                .lanes
+                .iter()
+                .flat_map(|l| f(l).iter())
+                .map(|&n| u64::from(n))
+                .sum()
+        };
+        assert_eq!(sum(|l| &l.calls), snap.totals.events);
+        assert_eq!(sum(|l| &l.failed), 3);
+        assert_eq!(
+            sum(|l| &l.stuck),
+            3,
+            "the repeated failure is marked on the timeline"
+        );
+
+        let empty = snapshot_of(&[], now, 0);
+        assert!(empty.by_op.is_empty());
+        assert_eq!(empty.oldest_ts, 0);
+        assert!(empty.activity.lanes.is_empty());
     }
 }

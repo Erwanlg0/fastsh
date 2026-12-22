@@ -4,28 +4,35 @@ use std::fs;
 use std::io::Read;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::runner_win::{create_manual_reset_event, signal_event, OwnedHandle};
 use parking_lot::{Condvar, Mutex, RwLock};
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, HANDLE, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadDirectoryChangesW, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
-    FILE_ACTION_RENAMED_OLD_NAME, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
-    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    CreateFileW, FileCaseSensitiveInfo, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, ReadDirectoryChangesW,
+    BY_HANDLE_FILE_INFORMATION, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
+    FILE_ACTION_RENAMED_OLD_NAME, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY,
+    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    FILE_NOTIFY_CHANGE_SIZE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows_sys::Win32::System::Threading::{ResetEvent, WaitForMultipleObjects, INFINITE};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, ResetEvent, SetThreadPriority, WaitForMultipleObjects, WaitForSingleObject,
+    INFINITE, THREAD_PRIORITY_ABOVE_NORMAL,
+};
 
 const MAX_CACHE_CONTENT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_SINGLE_CACHED_FILE_BYTES: usize = 512 * 1024;
@@ -81,7 +88,7 @@ pub enum TreeLookup {
 
 #[repr(align(64))]
 struct TreeCache {
-    map: RwLock<HashMap<TreeKey, Arc<TreeRecord>>>,
+    map: Arc<RwLock<HashMap<TreeKey, Arc<TreeRecord>>>>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -136,8 +143,39 @@ pub struct TreeRecord {
     pub entries: Arc<Vec<CachedFileEntry>>,
     pub skipped_ignored: usize,
     pub dirty: Arc<AtomicBool>,
+    pub watcher_id: u64,
+    pub(crate) watcher: Arc<DirWatcher>,
     pub watcher_epoch: u64,
     pub built_at: Instant,
+    pub trigram_index: RwLock<Option<Arc<crate::trigram_index::WorkspaceTrigramIndex>>>,
+    pub index_building: AtomicBool,
+}
+
+impl TreeRecord {
+    pub fn get_trigram_index(&self) -> Option<Arc<crate::trigram_index::WorkspaceTrigramIndex>> {
+        self.trigram_index.read().clone()
+    }
+
+    /// Install a freshly built trigram index ONLY if the watcher's `(id, reset_epoch, mutation_seq)`
+    /// and `self.dirty` remain unchanged INSIDE the `trigram_index` write lock (closes the
+    /// TOCTOU window against concurrent modifications or replacement watchers).
+    pub fn set_trigram_index_if_unchanged(
+        &self,
+        dw: &DirWatcher,
+        pre_reset: u64,
+        pre_mut: u64,
+        idx: Arc<crate::trigram_index::WorkspaceTrigramIndex>,
+    ) -> bool {
+        let mut slot = self.trigram_index.write();
+        if self.dirty.load(Ordering::Acquire)
+            || dw.id != self.watcher_id
+            || !dw.is_unchanged(pre_reset, pre_mut)
+        {
+            return false;
+        }
+        *slot = Some(idx);
+        true
+    }
 }
 
 #[derive(Hash, PartialEq, Eq, Clone)]
@@ -160,7 +198,22 @@ struct FileContentEntry {
 }
 
 type PeekedContentEntry = (u64, u64, u64, u128, Arc<Vec<u8>>);
-type PeekedSearchEntry = (u64, u64, u64, u128, bool, Arc<Vec<u8>>);
+
+// Without a watcher, equal length and write time do not prove equal bytes.
+// Check the bounded cached payload outside the shard lock, including EOF.
+fn disk_matches(path: &Path, bytes: &[u8]) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0; 16 * 1024];
+    for chunk in bytes.chunks(buf.len()) {
+        let part = &mut buf[..chunk.len()];
+        if file.read_exact(part).is_err() || part != chunk {
+            return false;
+        }
+    }
+    matches!(file.read(&mut buf[..1]), Ok(0))
+}
 
 fn entry_cost_bytes(entry: &FileContentEntry) -> usize {
     if entry.is_binary {
@@ -427,18 +480,6 @@ impl ContentLru {
         ))
     }
 
-    fn peek_search_entry(&self, key: &str) -> Option<PeekedSearchEntry> {
-        let hit = self.map.get(key)?;
-        Some((
-            hit.watcher_id,
-            hit.content_epoch,
-            hit.size,
-            hit.mtime_ns,
-            hit.is_binary,
-            hit.bytes.clone(),
-        ))
-    }
-
     fn contains_key(&self, key: &str) -> bool {
         self.map.contains_key(key)
     }
@@ -531,7 +572,82 @@ impl ContentLru {
 
 static NEXT_WATCHER_ID: AtomicU64 = AtomicU64::new(1);
 
+// A directory handle follows a rename. Compare its identity with a fresh open
+// of the requested name, including when a parent or a junction was replaced.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirectoryId(pub u64, pub u128);
+
+impl DirectoryId {
+    fn from_handle(handle: HANDLE) -> Option<Self> {
+        use windows_sys::Win32::Storage::FileSystem::{FileIdInfo, FILE_ID_INFO};
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: the handle stays open and the output matches FileIdInfo.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileIdInfo,
+                std::ptr::from_mut(&mut info).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        };
+        let id = u128::from_le_bytes(info.FileId.Identifier);
+        (ok != 0 && id != 0).then_some(Self(info.VolumeSerialNumber, id))
+    }
+
+    pub(crate) fn at(path: &Path) -> Option<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()?;
+        Self::from_handle(file.as_raw_handle())
+    }
+}
+
+/// A question to the watcher thread: "have you seen every change that is already finished?"
+///
+/// Windows signals a finished `ReadDirectoryChangesW` from an APC on the thread that issued it, so
+/// until that thread is scheduled the event still looks idle although a file has changed. An
+/// answer proves that the thread ran after the question, and with it every earlier APC.
+struct Ping {
+    event: OwnedHandle,
+    asked: AtomicU64,
+    answered: AtomicU64,
+}
+
+impl Ping {
+    fn ask(&self) -> u64 {
+        let ticket = self.asked.fetch_add(1, Ordering::AcqRel) + 1;
+        signal_event(&self.event);
+        ticket
+    }
+
+    fn is_answered(&self, ticket: u64) -> bool {
+        self.answered.load(Ordering::Acquire) >= ticket
+    }
+
+    /// Watcher thread only. Leaves the question open while a change waits to be handled.
+    fn answer_unless_changed(&self, io_event: HANDLE) {
+        // SAFETY: both handles stay open for as long as the watcher thread runs.
+        unsafe { ResetEvent(self.event.raw()) };
+        let ticket = self.asked.load(Ordering::Acquire);
+        // The first wait gives an APC that has just been queued the chance to run.
+        let idle = (0..2).all(|_| unsafe { WaitForSingleObject(io_event, 0) } == WAIT_TIMEOUT);
+        if idle {
+            self.answered.fetch_max(ticket, Ordering::AcqRel);
+        } else {
+            signal_event(&self.event);
+        }
+    }
+}
+
 pub struct DirWatcher {
+    root: PathBuf,
+    directory_id: Option<DirectoryId>,
+    io_event: Option<Arc<OwnedHandle>>,
+    ping: Option<Arc<Ping>>,
+    rearming: Arc<AtomicBool>,
     pub(crate) id: u64,
     active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -547,7 +663,55 @@ pub struct DirWatcher {
 
 impl DirWatcher {
     pub(crate) fn is_active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
+        self.active.load(Ordering::Acquire) && !self.stop.load(Ordering::Acquire)
+    }
+
+    // The manual-reset event stays signalled from kernel completion through
+    // invalidation. Cover the brief reset/reissue interval as well.
+    fn pending(&self) -> bool {
+        self.rearming.load(Ordering::Acquire)
+            || self.io_event.as_ref().is_none_or(|event| {
+                // SAFETY: the Arc keeps the manual-reset event open.
+                unsafe { WaitForSingleObject(event.raw(), 0) != WAIT_TIMEOUT }
+            })
+            || self.rearming.load(Ordering::Acquire)
+    }
+
+    /// Whether the watcher has ended or its folder was replaced. A busy one is not gone.
+    fn is_gone(&self) -> bool {
+        !self.is_active() || !self.matches_root(&self.root)
+    }
+
+    /// Whether the cache under this folder can be trusted now. `false` from a busy watcher means
+    /// "read the disk this time"; it stays in place.
+    fn current(&self) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        if self.matches_root(&self.root) {
+            let Some(ping) = &self.ping else {
+                return false;
+            };
+            let ticket = ping.ask();
+            // Let a small edit settle without throwing away sibling hits.
+            // A backlogged watcher must never hold up a search indefinitely.
+            let deadline = Instant::now() + Duration::from_millis(5);
+            while !ping.is_answered(ticket) || self.pending() {
+                if Instant::now() >= deadline || !self.is_active() {
+                    return false;
+                }
+                thread::yield_now();
+            }
+            return self.is_active();
+        }
+        // Retire immediately. WatcherExitGuard clears the bytes, and
+        // ensure_watcher reaps this thread and its trees on the next walk.
+        self.stop();
+        false
+    }
+
+    pub(crate) fn matches_root(&self, path: &Path) -> bool {
+        self.directory_id.is_some() && self.directory_id == DirectoryId::at(path)
     }
 
     pub(crate) fn snapshot_epochs(&self) -> (u64, u64) {
@@ -569,11 +733,18 @@ impl DirWatcher {
         }
     }
 
+    /// Ends the watcher. One that is stuck ends by itself later, so that no request waits for it;
+    /// all it still does is to drop bytes from the cache.
     fn stop_and_join(&self) {
         self.stop();
         let handle = self.thread_handle.lock().take();
         if let Some(h) = handle {
-            if h.thread().id() != thread::current().id() {
+            if h.thread().id() == thread::current().id() {
+                return;
+            }
+            // SAFETY: the handle is open for as long as `h` lives.
+            let ended = unsafe { WaitForSingleObject(h.as_raw_handle() as HANDLE, 50) };
+            if ended != WAIT_TIMEOUT {
                 let _ = h.join();
             }
         }
@@ -592,6 +763,13 @@ pub struct WorkspaceCache {
     in_flight_trees: Arc<Mutex<InFlightTreeMap>>,
     watchers: RwLock<VecDeque<WatchedRoot>>,
     contents: Arc<[ContentShard; CACHE_SHARD_COUNT]>,
+    pending_index_writes: Mutex<Vec<thread::JoinHandle<()>>>,
+    /// Memoized per-directory case-sensitivity check (`dir` or any ancestor has
+    /// `FILE_CS_FLAG_CASE_SENSITIVE_DIR`), preventing lowercased cache keys from conflating
+    /// case-distinct files or sibling roots on case-sensitive NTFS directories.
+    cs_ancestors: RwLock<HashMap<PathBuf, bool>>,
+    /// Last seen signature of the ignore files above each walked root (they are not watched).
+    outside_ignore_sigs: Mutex<HashMap<PathBuf, u64>>,
 }
 
 static WORKSPACE_CACHE: OnceLock<WorkspaceCache> = OnceLock::new();
@@ -653,7 +831,7 @@ fn lru_key_into(p: &Path, buf: &mut String) {
         buf.push('\\');
     }
 }
-fn lru_key(p: &Path) -> String { let mut buf = String::new(); lru_key_into(p, &mut buf); buf }
+pub(crate) fn lru_key(p: &Path) -> String { let mut buf = String::new(); lru_key_into(p, &mut buf); buf }
 fn with_lru_key<T>(p: &Path, f: impl FnOnce(&str) -> T) -> T {
     LRU_KEY_SCRATCH.with(|c| { let mut b = c.borrow_mut(); lru_key_into(p, &mut b); f(&b) })
 }
@@ -787,6 +965,337 @@ pub(crate) fn metadata_sig(meta: &fs::Metadata) -> (u64, u128) {
     (size, mtime_ns)
 }
 
+const WINDOWS_TO_UNIX_EPOCH_100NS: i64 = 116_444_736_000_000_000;
+
+pub(crate) fn filetime_to_unix_ns(ft_100ns: i64) -> u128 {
+    let delta = ft_100ns.saturating_sub(WINDOWS_TO_UNIX_EPOCH_100NS);
+    if delta <= 0 {
+        0
+    } else {
+        (delta as u128).saturating_mul(100)
+    }
+}
+
+pub(crate) fn now_unix_ns() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+/// Returns the NTFS link count (`nNumberOfLinks`) for an already-open file handle (zero extra
+/// opens). Multiply-linked files (`> 1`) can be mutated through external hard links without
+/// updating this directory entry's cached metadata, so we exclude them from `.fidx`/content caching.
+pub(crate) fn file_link_count(file: &fs::File) -> u32 {
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
+    if ok != 0 {
+        info.nNumberOfLinks
+    } else {
+        // Conservative fallback if query fails: treat as multiply linked so we never serve stale data.
+        2
+    }
+}
+
+/// Win32 `winnt.h` flag for `FILE_CASE_SENSITIVE_INFO.Flags`.
+const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x0000_0001;
+
+/// Checks `FILE_CS_FLAG_CASE_SENSITIVE_DIR` on an already-open directory handle (0 extra opens).
+fn handle_is_case_sensitive(handle: HANDLE) -> bool {
+    let mut flags: u32 = 0;
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileCaseSensitiveInfo,
+            std::ptr::addr_of_mut!(flags).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    ok != 0 && (flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR) != 0
+}
+
+/// Queries whether `dir` has NTFS per-directory case sensitivity enabled.
+pub(crate) fn is_dir_case_sensitive(dir: &Path) -> bool {
+    let wide: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+        return false;
+    }
+    let handle = OwnedHandle(raw);
+    handle_is_case_sensitive(handle.0)
+}
+
+/// Walks `dir` and its ancestors fresh to detect whether any component is case-sensitive.
+fn dir_or_ancestor_case_sensitive_fresh(dir: &Path) -> bool {
+    let mut cur: Option<&Path> = Some(dir);
+    while let Some(d) = cur {
+        if d.as_os_str().is_empty() {
+            break;
+        }
+        if is_dir_case_sensitive(d) {
+            return true;
+        }
+        cur = d.parent();
+    }
+    false
+}
+
+type DirEntryMetaCell = Arc<OnceLock<HashMap<OsString, (i64, u64)>>>;
+
+/// Walk-scoped 16-shard cache of Windows NTFS `(ChangeTime, FileId)` populated via
+/// `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)`. Each directory uses a dedicated
+/// `OnceLock` cell so I/O executes outside the shard lock and strictly AT MOST ONCE across all
+/// parallel walker threads. Also records if any visited directory has case sensitivity enabled.
+pub(crate) struct SharedDirMetaCache {
+    walk_root: PathBuf,
+    shards: [RwLock<HashMap<PathBuf, DirEntryMetaCell>>; 16],
+    checked_ancestors: [RwLock<std::collections::HashSet<PathBuf>>; 16],
+    saw_case_sensitive: AtomicBool,
+}
+
+impl SharedDirMetaCache {
+    pub(crate) fn new(walk_root: &Path) -> Self {
+        Self {
+            walk_root: walk_root.to_path_buf(),
+            shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            checked_ancestors: std::array::from_fn(|_| RwLock::new(std::collections::HashSet::new())),
+            saw_case_sensitive: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn shard_for(dir: &Path) -> usize {
+        (fnv1a_mixed(dir.as_os_str().as_encoded_bytes()) as usize) & 15
+    }
+
+    pub(crate) fn saw_case_sensitive(&self) -> bool {
+        self.saw_case_sensitive.load(Ordering::Acquire)
+    }
+
+    /// Verify every intervening ancestor directory between `parent` and `self.walk_root` at most
+    /// once per walk so a case-sensitive intermediate dir (e.g. `s/` above insensitive `s/A` & `s/a`)
+    /// is never missed even when `s/` itself contains no direct regular files.
+    fn check_intervening_ancestors(&self, parent: &Path) {
+        let mut cur = parent.parent();
+        while let Some(anc) = cur {
+            if anc.as_os_str().is_empty() || anc == self.walk_root.as_path() {
+                break;
+            }
+            if self.saw_case_sensitive.load(Ordering::Acquire) {
+                break;
+            }
+            let sidx = Self::shard_for(anc);
+            // If `anc` is already registered in `shards`, its own `get_or_init` checks both
+            // `anc` and all ancestors above `anc` before the walk scope joins.
+            if self.shards[sidx].read().contains_key(anc)
+                || self.checked_ancestors[sidx].read().contains(anc)
+            {
+                break;
+            }
+            let inserted = self.checked_ancestors[sidx].write().insert(anc.to_path_buf());
+            if inserted && is_dir_case_sensitive(anc) {
+                self.saw_case_sensitive.store(true, Ordering::Release);
+                break;
+            }
+            cur = anc.parent();
+        }
+    }
+
+    fn get_or_load(
+        &self,
+        parent: &Path,
+        buf: &mut Vec<u64>,
+        wide_dir: &mut Vec<u16>,
+        wide_name: &mut Vec<u16>,
+    ) -> DirEntryMetaCell {
+        let shard = &self.shards[Self::shard_for(parent)];
+        let existing = shard.read().get(parent).cloned();
+        let cell = if let Some(c) = existing {
+            c
+        } else {
+            let mut w = shard.write();
+            Arc::clone(
+                w.entry(parent.to_path_buf())
+                    .or_insert_with(|| Arc::new(OnceLock::new())),
+            )
+        };
+        // Initialize strictly once, outside all shard locks.
+        cell.get_or_init(|| {
+            if buf.is_empty() {
+                // 16 KiB reusable L1-cache-resident aligned buffer (allocated once per worker).
+                *buf = vec![0u64; 2048];
+            }
+            let mut map = HashMap::new();
+            let is_cs = query_dir_change_times_into(parent, buf, wide_dir, wide_name, &mut map);
+            if is_cs {
+                self.saw_case_sensitive.store(true, Ordering::Release);
+            } else {
+                self.check_intervening_ancestors(parent);
+            }
+            map
+        });
+        cell
+    }
+}
+
+/// Per-worker handle into a `SharedDirMetaCache` with a lock-free 1-slot `last_dir` fast path
+/// plus reusable scratch buffers (zero heap allocations on consecutive files in the same folder).
+pub(crate) struct DirMetaCache<'a> {
+    shared: &'a SharedDirMetaCache,
+    last_dir: PathBuf,
+    last_cell: Option<DirEntryMetaCell>,
+    buf: Vec<u64>,
+    wide_dir: Vec<u16>,
+    wide_name: Vec<u16>,
+}
+
+impl<'a> DirMetaCache<'a> {
+    pub(crate) fn new(shared: &'a SharedDirMetaCache) -> Self {
+        Self {
+            shared,
+            last_dir: PathBuf::new(),
+            last_cell: None,
+            buf: Vec::new(),
+            wide_dir: Vec::new(),
+            wide_name: Vec::new(),
+        }
+    }
+
+    pub(crate) fn lookup(&mut self, path: &Path) -> (i64, u64) {
+        let Some(parent) = path.parent() else {
+            return (0, 0);
+        };
+        let Some(fname) = path.file_name() else {
+            return (0, 0);
+        };
+        if self.last_cell.is_none() || self.last_dir.as_path() != parent {
+            let cell = self.shared.get_or_load(
+                parent,
+                &mut self.buf,
+                &mut self.wide_dir,
+                &mut self.wide_name,
+            );
+            self.last_dir.clear();
+            self.last_dir.push(parent);
+            self.last_cell = Some(cell);
+        }
+        self.last_cell
+            .as_ref()
+            .and_then(|c| c.get())
+            .and_then(|m| m.get(fname).copied())
+            .unwrap_or((0, 0))
+    }
+}
+
+/// Populates `out` with `(ChangeTime, FileId)` for all regular non-reparse files in `dir`,
+/// and returns `true` iff `dir` has `FILE_CS_FLAG_CASE_SENSITIVE_DIR` enabled.
+fn query_dir_change_times_into(
+    dir: &Path,
+    buf: &mut [u64],
+    wide_dir: &mut Vec<u16>,
+    wide_name: &mut Vec<u16>,
+    out: &mut HashMap<OsString, (i64, u64)>,
+) -> bool {
+    wide_dir.clear();
+    wide_dir.extend(dir.as_os_str().encode_wide());
+    wide_dir.push(0);
+    let raw = unsafe {
+        CreateFileW(
+            wide_dir.as_ptr(),
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+        return false;
+    }
+    let handle = OwnedHandle(raw);
+    let is_cs = handle_is_case_sensitive(handle.0);
+    let buf_bytes_len = std::mem::size_of_val(buf);
+    let name_field_off = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+    let mut info_class = FileIdBothDirectoryRestartInfo;
+    loop {
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle.0,
+                info_class,
+                buf.as_mut_ptr().cast(),
+                buf_bytes_len as u32,
+            )
+        };
+        if ok == 0 {
+            break;
+        }
+        info_class = FileIdBothDirectoryInfo;
+        let base = buf.as_ptr().cast::<u8>();
+        let mut off = 0usize;
+        loop {
+            if off + std::mem::size_of::<FILE_ID_BOTH_DIR_INFO>() > buf_bytes_len {
+                break;
+            }
+            let info =
+                unsafe { std::ptr::read_unaligned(base.add(off).cast::<FILE_ID_BOTH_DIR_INFO>()) };
+            // Only regular non-reparse files are ever queried for disk-index reuse.
+            if (info.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+                == 0
+            {
+                let name_bytes = info.FileNameLength as usize;
+                let name_start = off + name_field_off;
+                if (name_bytes & 1) != 0
+                    || name_start
+                        .checked_add(name_bytes)
+                        .is_none_or(|end| end > buf_bytes_len)
+                {
+                    break;
+                }
+                let u16_len = name_bytes / 2;
+                wide_name.clear();
+                wide_name.reserve(u16_len);
+                let name_ptr = unsafe { base.add(name_start) };
+                for i in 0..u16_len {
+                    let lo = unsafe { *name_ptr.add(i * 2) };
+                    let hi = unsafe { *name_ptr.add(i * 2 + 1) };
+                    wide_name.push(u16::from_le_bytes([lo, hi]));
+                }
+                out.insert(
+                    OsString::from_wide(wide_name),
+                    (info.ChangeTime, info.FileId as u64),
+                );
+            }
+            if info.NextEntryOffset == 0 {
+                break;
+            }
+            let Some(next) = off.checked_add(info.NextEntryOffset as usize) else {
+                break;
+            };
+            if next <= off {
+                break;
+            }
+            off = next;
+        }
+    }
+    is_cs
+}
+
 impl WorkspaceCache {
     fn with_capacity(enabled: bool, max_content_bytes: usize) -> Self {
         let per_shard_bytes = if max_content_bytes == 0 {
@@ -797,7 +1306,7 @@ impl WorkspaceCache {
         Self {
             enabled: AtomicBool::new(enabled),
             trees: TreeCache {
-                map: RwLock::new(HashMap::new()),
+                map: Arc::new(RwLock::new(HashMap::new())),
                 hits: AtomicU64::new(0),
                 misses: AtomicU64::new(0),
             },
@@ -808,6 +1317,59 @@ impl WorkspaceCache {
                 hits: AtomicU64::new(0),
                 misses: AtomicU64::new(0),
             })),
+            pending_index_writes: Mutex::new(Vec::new()),
+            cs_ancestors: RwLock::new(HashMap::new()),
+            outside_ignore_sigs: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Returns `true` if `dir` or any of its ancestors has `FILE_CS_FLAG_CASE_SENSITIVE_DIR`.
+    /// Memoized per directory in `self.cs_ancestors` (bounded at 4096 entries).
+    pub(crate) fn dir_or_ancestor_case_sensitive(&self, dir: &Path) -> bool {
+        if dir.as_os_str().is_empty() {
+            return false;
+        }
+        if let Some(&cached) = self.cs_ancestors.read().get(dir) {
+            return cached;
+        }
+        let mut chain: Vec<&Path> = Vec::new();
+        let mut cur: Option<&Path> = Some(dir);
+        let mut result = false;
+        while let Some(d) = cur {
+            if d.as_os_str().is_empty() {
+                break;
+            }
+            if let Some(&cached) = self.cs_ancestors.read().get(d) {
+                result = cached;
+                break;
+            }
+            chain.push(d);
+            if is_dir_case_sensitive(d) {
+                result = true;
+                break;
+            }
+            cur = d.parent();
+        }
+        let mut w = self.cs_ancestors.write();
+        if w.len() >= 4096 {
+            w.clear();
+        }
+        if result {
+            for d in chain {
+                w.insert(d.to_path_buf(), true);
+            }
+        } else {
+            for d in chain {
+                w.insert(d.to_path_buf(), false);
+            }
+        }
+        result
+    }
+
+    pub(crate) fn path_has_case_sensitive_component(&self, path: &Path) -> bool {
+        match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => self.dir_or_ancestor_case_sensitive(p),
+            _ => false,
         }
     }
 
@@ -865,19 +1427,31 @@ impl WorkspaceCache {
         for shard in self.contents.iter() {
             shard.lru.write().clear();
         }
+        self.cs_ancestors.write().clear();
+    }
+
+    /// Evict `path` from content cache AND mark it dirty across every live `TreeRecord` trigram
+    /// index (used when a previously-cached file is later found to have `nNumberOfLinks > 1`).
+    pub(crate) fn evict_cached_file(&self, path: &Path) {
+        let raw_k = lru_key(path);
+        self.remove_content_key_if_present(&raw_k);
+        let canon = canonical_key(path);
+        let canon_k = lru_key(&canon);
+        let mut keys = vec![raw_k];
+        if canon_k != keys[0] {
+            self.remove_content_key_if_present(&canon_k);
+            keys.push(canon_k);
+        }
+        mark_trees_dirty_for_keys(&self.trees.map, &keys);
     }
 
     #[allow(dead_code)]
     pub fn unwatch_root(&self, root: &Path) {
         let key_root = canonical_key(root);
-        self.trees
-            .map
-            .write()
-            .retain(|k, _| !paths_ci_prefix(&k.root, &key_root));
         let root_lkey = lru_key(&key_root);
         let root_clean = root_lkey.trim_end_matches('\\');
         let root_slash = format!("{root_clean}\\");
-        let stopped: Vec<Arc<DirWatcher>> = {
+        let stopped: Vec<(Arc<DirWatcher>, u64, String)> = {
             let mut w = self.watchers.write();
             let mut kept = VecDeque::new();
             let mut to_stop = Vec::new();
@@ -885,7 +1459,8 @@ impl WorkspaceCache {
                 if lkey_is_under(&wr.lkey, root_clean, &root_slash)
                     || lkey_is_under(root_clean, &wr.lkey, &wr.lkey_slash)
                 {
-                    to_stop.push(wr.watcher);
+                    let wid = wr.watcher.id;
+                    to_stop.push((wr.watcher, wid, wr.lkey));
                 } else {
                     kept.push_back(wr);
                 }
@@ -893,9 +1468,19 @@ impl WorkspaceCache {
             *w = kept;
             to_stop
         };
+        // Evict every tree at/below `root` AND every tree owned by any stopped ancestor/descendant watcher.
+        {
+            let mut trees = self.trees.map.write();
+            trees.retain(|k, rec| {
+                !paths_ci_prefix(&k.root, &key_root)
+                    && !stopped.iter().any(|(_, wid, _)| *wid == rec.watcher_id)
+            });
+        }
+        self.cs_ancestors.write().clear();
         // Stop and join watcher threads outside all cache locks to avoid deadlocks.
-        for dw in stopped {
+        for (dw, _, stopped_lkey) in stopped {
             dw.stop_and_join();
+            self.remove_content_under(&stopped_lkey);
         }
         self.remove_content_under(&root_lkey);
         let raw_key = lru_key(root);
@@ -944,6 +1529,12 @@ impl WorkspaceCache {
             if canon_k != raw_k {
                 self.remove_content_key(&canon_k);
             }
+            let keys_to_dirty = if canon_k != raw_k {
+                vec![raw_k, canon_k]
+            } else {
+                vec![raw_k]
+            };
+            mark_trees_dirty_for_keys(&self.trees.map, &keys_to_dirty);
         }
     }
 
@@ -981,6 +1572,21 @@ impl WorkspaceCache {
         }
     }
 
+    /// Drops what is cached for `root` when the ignore files above it changed since the last
+    /// walk. Bumping the epoch also stops a walk already running under the old rules from
+    /// publishing its tree.
+    pub fn sync_outside_ignore_rules(&self, root: &Path, signature: u64) {
+        const MAX_ROOTS: usize = 256;
+        let mut seen = self.outside_ignore_sigs.lock();
+        if seen.get(root) != Some(&signature) {
+            if seen.len() >= MAX_ROOTS {
+                seen.clear();
+            }
+            self.invalidate_tree(root);
+            seen.insert(root.to_path_buf(), signature);
+        }
+    }
+
     /// Starts or attaches an active watcher before beginning a tree walk, capturing its epoch.
     pub fn begin_watched_walk(&self, root: &Path) -> Option<(Arc<DirWatcher>, u64)> {
         if !self.is_enabled() {
@@ -990,8 +1596,14 @@ impl WorkspaceCache {
         if !canon_root.is_dir() {
             return None;
         }
+        // Never watch or cache under a case-sensitive NTFS directory (or ancestor), because
+        // lowercased cache keys cannot distinguish case-only sibling names (`A` vs `a`).
+        if dir_or_ancestor_case_sensitive_fresh(&canon_root) {
+            self.cs_ancestors.write().insert(canon_root, true);
+            return None;
+        }
         let dw = self.ensure_watcher(&canon_root);
-        if !dw.active.load(Ordering::Acquire) {
+        if !dw.current() {
             return None;
         }
         let epoch = dw.tree_epoch.load(Ordering::Acquire);
@@ -1009,37 +1621,27 @@ impl WorkspaceCache {
         if !self.is_enabled() {
             return None;
         }
-        let key = TreeKey {
-            root: canonical_key(root),
+        // Most callers already resolved the path. On an exact key hit the
+        // identity check also verifies that this spelling still resolves to
+        // the watched directory, so no separate canonicalization is needed.
+        let mut key = TreeKey {
+            root: root.to_owned(),
             hidden,
             no_ignore,
             max_depth,
         };
-        let current_epoch = with_lru_key(&key.root, |key_lkey| {
-            let key_clean = key_lkey.trim_end_matches('\\');
-            let watchers = self.watchers.read();
-            watchers
-                .iter()
-                .find(|wr| wr.lkey == key_clean)
-                .and_then(|wr| {
-                    if wr.watcher.active.load(Ordering::Acquire) {
-                        Some(wr.watcher.tree_epoch.load(Ordering::Acquire))
-                    } else {
-                        None
-                    }
-                })
-        });
-
-        let Some(watcher_epoch) = current_epoch else {
-            self.trees.misses.fetch_add(1, Ordering::Relaxed);
-            return None;
-        };
-
-        let guard = self.trees.map.read();
-        if let Some(rec) = guard.get(&key) {
-            if !rec.dirty.load(Ordering::Acquire) && rec.watcher_epoch == watcher_epoch {
+        let mut record = self.trees.map.read().get(&key).cloned();
+        if record.is_none() {
+            key.root = canonical_key(root);
+            record = self.trees.map.read().get(&key).cloned();
+        }
+        if let Some(rec) = record {
+            if rec.watcher.current()
+                && !rec.dirty.load(Ordering::Acquire)
+                && rec.watcher_epoch == rec.watcher.tree_epoch.load(Ordering::Acquire)
+            {
                 self.trees.hits.fetch_add(1, Ordering::Relaxed);
-                return Some(rec.clone());
+                return Some(rec);
             }
         }
         self.trees.misses.fetch_add(1, Ordering::Relaxed);
@@ -1118,8 +1720,53 @@ impl WorkspaceCache {
         TreeLookup::Bypass
     }
 
+    /// Look up the active watcher and its current `(reset_epoch, mutation_seq)` for a watched root.
+    pub fn snapshot_watcher_for_root(&self, root: &Path) -> Option<(Arc<DirWatcher>, u64, u64)> {
+        let canon = canonical_key(root);
+        let lkey = lru_key(&canon);
+        let clean = lkey.trim_end_matches('\\');
+        let watchers = self.watchers.read();
+        watchers
+            .iter()
+            .find(|wr| wr.lkey == clean && wr.watcher.current())
+            .map(|wr| {
+                let (r, m) = wr.watcher.snapshot_epochs();
+                (wr.watcher.clone(), r, m)
+            })
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn put_tree(
+        &self,
+        root: &Path,
+        hidden: bool,
+        no_ignore: bool,
+        max_depth: Option<usize>,
+        entries: Vec<CachedFileEntry>,
+        skipped_ignored: usize,
+        walk_ticket: Option<(Arc<DirWatcher>, u64)>,
+    ) {
+        let _ = self.put_tree_with_index(
+            root,
+            hidden,
+            no_ignore,
+            max_depth,
+            entries,
+            skipped_ignored,
+            walk_ticket,
+            None,
+            None,
+        );
+    }
+
+    /// Insert a cached `TreeRecord` and optional `WorkspaceTrigramIndex`.
+    /// Validates `dw.tree_epoch` and `pre_epochs` (`reset_epoch`, `mutation_seq`) **inside** the
+    /// `trees.map` write lock so no concurrent file modification can slip between validation
+    /// and index visibility to `mark_trees_dirty_for_keys`.
+    /// Returns `true` iff `trigram_index` was actually published (safe to persist to `.fidx`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_tree_with_index(
         &self,
         root: &Path,
         hidden: bool,
@@ -1128,27 +1775,30 @@ impl WorkspaceCache {
         mut entries: Vec<CachedFileEntry>,
         skipped_ignored: usize,
         walk_ticket: Option<(Arc<DirWatcher>, u64)>,
-    ) {
+        pre_epochs: Option<(u64, u64)>,
+        trigram_index: Option<Arc<crate::trigram_index::WorkspaceTrigramIndex>>,
+    ) -> bool {
         if !self.is_enabled() || entries.len() > MAX_CACHED_TREE_ENTRIES {
-            return;
+            return false;
         }
         let canon_root = canonical_key(root);
         if !canon_root.is_dir() {
-            return;
+            return false;
         }
         let (dw, walk_epoch) = match walk_ticket {
             Some((dw, epoch)) => {
-                if !dw.active.load(Ordering::Acquire)
+                if !dw.current()
+                    || !dw.matches_root(&canon_root)
                     || dw.tree_epoch.load(Ordering::Acquire) != epoch
                 {
-                    return;
+                    return false;
                 }
                 (dw, epoch)
             }
             None => {
                 let dw = self.ensure_watcher(&canon_root);
-                if !dw.active.load(Ordering::Acquire) {
-                    return;
+                if !dw.current() {
+                    return false;
                 }
                 let ep = dw.tree_epoch.load(Ordering::Acquire);
                 (dw, ep)
@@ -1161,16 +1811,19 @@ impl WorkspaceCache {
             }
         }
 
-        if dw.tree_epoch.load(Ordering::Acquire) != walk_epoch {
-            return;
-        }
-
         let key = TreeKey {
             root: canon_root.clone(),
             hidden,
             no_ignore,
             max_depth,
         };
+        let mut trees = self.trees.map.write();
+        if !dw.is_active() || dw.tree_epoch.load(Ordering::Acquire) != walk_epoch {
+            return false;
+        }
+        let idx_clean = trigram_index.is_some()
+            && pre_epochs.is_some_and(|(pr, pm)| dw.is_unchanged(pr, pm));
+        let published_idx = if idx_clean { trigram_index } else { None };
         let rec = Arc::new(TreeRecord {
             root: canon_root,
             hidden,
@@ -1179,14 +1832,192 @@ impl WorkspaceCache {
             entries: Arc::new(entries),
             skipped_ignored,
             dirty: Arc::new(AtomicBool::new(false)),
+            watcher_id: dw.id,
+            watcher: dw.clone(),
             watcher_epoch: walk_epoch,
             built_at: Instant::now(),
+            trigram_index: RwLock::new(published_idx),
+            index_building: AtomicBool::new(false),
         });
-        let mut trees = self.trees.map.write();
         if trees.len() >= 24 && !trees.contains_key(&key) {
             trees.clear();
         }
         trees.insert(key, rec);
+        idx_clean
+    }
+
+    /// Snapshot active, clean `(root_lkey, root_lkey_slash, Arc<WorkspaceTrigramIndex>)`
+    /// where each tree's own covering watcher is active and matches `rec.watcher_epoch`.
+    fn snapshot_clean_line_count_indexes(
+        &self,
+    ) -> Vec<(String, String, Arc<crate::trigram_index::WorkspaceTrigramIndex>)> {
+        if !self.is_enabled() {
+            return Vec::new();
+        }
+        let active_watchers: Vec<(String, u64, u64)> = {
+            let watchers = self.watchers.read();
+            watchers
+                .iter()
+                .filter(|wr| wr.watcher.current())
+                .map(|wr| {
+                    (
+                        wr.lkey.clone(),
+                        wr.watcher.id,
+                        wr.watcher.tree_epoch.load(Ordering::Acquire),
+                    )
+                })
+                .collect()
+        };
+        if active_watchers.is_empty() {
+            return Vec::new();
+        }
+        let trees = self.trees.map.read();
+        let mut out: Vec<(String, String, PathBuf, Arc<crate::trigram_index::WorkspaceTrigramIndex>)> =
+            Vec::new();
+        for rec in trees.values() {
+            if rec.dirty.load(Ordering::Acquire) {
+                continue;
+            }
+            let rec_key = lru_key(&rec.root);
+            let rec_clean = rec_key.trim_end_matches('\\');
+            let watcher_ok = active_watchers.iter().any(|(wl, wid, wep)| {
+                wl == rec_clean && *wid == rec.watcher_id && *wep == rec.watcher_epoch
+            });
+            if !watcher_ok {
+                continue;
+            }
+            if let Some(ref idx) = *rec.trigram_index.read() {
+                let rec_slash = format!("{rec_clean}\\");
+                out.push((
+                    rec_clean.to_string(),
+                    rec_slash,
+                    rec.root.clone(),
+                    idx.clone(),
+                ));
+            }
+        }
+        if out.len() > 1 {
+            // Only discard when two cached trees have DISTINCT exact canonical roots that fold to
+            // the same lowercased `lru_key` (e.g. sibling roots `A` and `a`), NOT ordinary filter
+            // variants (`hidden=false` vs `hidden=true`) sharing the exact same canonical root.
+            let mut roots_by_lkey: HashMap<&str, Option<&Path>> = HashMap::with_capacity(out.len());
+            let mut any_conflict = false;
+            for (rl, _, exact_root, _) in &out {
+                match roots_by_lkey.get_mut(rl.as_str()) {
+                    None => {
+                        roots_by_lkey.insert(rl.as_str(), Some(exact_root.as_path()));
+                    }
+                    Some(slot) => {
+                        if slot.is_some_and(|prev| prev != exact_root.as_path()) {
+                            *slot = None;
+                            any_conflict = true;
+                        }
+                    }
+                }
+            }
+            if any_conflict {
+                let conflicting: std::collections::HashSet<String> = roots_by_lkey
+                    .into_iter()
+                    .filter(|(_, v)| v.is_none())
+                    .map(|(k, _)| k.to_string())
+                    .collect();
+                out.retain(|(rl, _, _, _)| !conflicting.contains(rl));
+            }
+        }
+        out.into_iter()
+            .map(|(rl, rs, _, idx)| (rl, rs, idx))
+            .collect()
+    }
+
+    /// Fast zero-syscall lookup of cached `(line_count, byte_size)` for a single path.
+    pub fn get_cached_line_count(&self, path: &Path) -> Option<(usize, usize)> {
+        let indexes = self.snapshot_clean_line_count_indexes();
+        if indexes.is_empty() {
+            return None;
+        }
+        with_lru_key(path, |raw_key| {
+            let clean = raw_key.trim_end_matches('\\');
+            for (rl, rl_slash, idx) in &indexes {
+                if lkey_is_under(clean, rl, rl_slash) {
+                    if let Some(res) = idx.get_clean_line_count(raw_key) {
+                        return Some(res);
+                    }
+                }
+            }
+            None
+        })
+    }
+
+    /// Lock-free batch lookup of cached `(line_count, byte_size)` for many paths in ONE
+    /// snapshot (zero per-file RwLock acquisitions, zero per-file heap allocations).
+    pub fn batch_get_cached_line_counts(
+        &self,
+        paths: &[Result<PathBuf, String>],
+    ) -> Vec<Option<(usize, usize)>> {
+        let mut results = vec![None; paths.len()];
+        let indexes = self.snapshot_clean_line_count_indexes();
+        if indexes.is_empty() {
+            return results;
+        }
+        let mut key_buf = String::with_capacity(256);
+        for (i, path_res) in paths.iter().enumerate() {
+            let Ok(path) = path_res else {
+                continue;
+            };
+            lru_key_into(path, &mut key_buf);
+            let clean = key_buf.trim_end_matches('\\');
+            for (rl, rl_slash, idx) in &indexes {
+                if lkey_is_under(clean, rl, rl_slash) {
+                    if let Some(res) = idx.get_clean_line_count(&key_buf) {
+                        results[i] = Some(res);
+                        break;
+                    }
+                }
+            }
+        }
+        results
+    }
+
+    /// Persist a serialized `.fidx` disk index asynchronously so queries never wait for disk I/O,
+    /// while tracking the handle for clean flush on MCP/batch exit.
+    pub fn schedule_disk_index_save(
+        &self,
+        watcher: &DirWatcher,
+        hidden: bool,
+        no_ignore: bool,
+        max_depth: Option<usize>,
+        idx: Arc<crate::trigram_index::WorkspaceTrigramIndex>,
+        rel_paths: Vec<String>,
+    ) {
+        if !self.is_enabled() {
+            return;
+        }
+        // Bind the write to the original directory even if the name changes
+        // before the asynchronous writer gets scheduled.
+        let Some(id) = watcher.directory_id else {
+            return;
+        };
+        let root = watcher.root.clone();
+        let handle = thread::spawn(move || {
+            if let Some(bytes) = idx.serialize_to_bytes(&rel_paths) {
+                crate::trigram_index::save_disk_index(
+                    &root, id, hidden, no_ignore, max_depth, &bytes,
+                );
+            }
+        });
+        let mut pending = self.pending_index_writes.lock();
+        pending.retain(|h| !h.is_finished());
+        pending.push(handle);
+    }
+
+    pub fn flush_pending_index_writes(&self) {
+        let handles: Vec<thread::JoinHandle<()>> = {
+            let mut pending = self.pending_index_writes.lock();
+            std::mem::take(&mut *pending)
+        };
+        for h in handles {
+            let _ = h.join();
+        }
     }
 
     fn ensure_watcher(&self, canon_root: &Path) -> Arc<DirWatcher> {
@@ -1199,6 +2030,7 @@ impl WorkspaceCache {
             while i < watchers.len() {
                 if !watchers[i].watcher.active.load(Ordering::Acquire)
                     || watchers[i].watcher.stop.load(Ordering::Acquire)
+                    || (watchers[i].lkey == canon_clean && watchers[i].watcher.is_gone())
                 {
                     if let Some(dead) = watchers.remove(i) {
                         evicted.push(dead);
@@ -1216,13 +2048,17 @@ impl WorkspaceCache {
         }
 
         // Release `self.watchers` lock before waiting on `ready_rx.recv_timeout(500ms)`.
-        let watcher = spawn_dir_watcher(canon_root.to_path_buf(), Arc::clone(&self.contents));
+        let watcher = spawn_dir_watcher(
+            canon_root.to_path_buf(),
+            Arc::clone(&self.contents),
+            Arc::clone(&self.trees.map),
+        );
         let mut duplicate_to_stop: Option<Arc<DirWatcher>> = None;
         let ret = {
             let mut watchers = self.watchers.write();
             if let Some(existing) = watchers
                 .iter()
-                .find(|wr| wr.lkey == canon_clean && wr.watcher.active.load(Ordering::Acquire))
+                .find(|wr| wr.lkey == canon_clean && !wr.watcher.is_gone())
             {
                 duplicate_to_stop = Some(watcher);
                 existing.watcher.clone()
@@ -1279,19 +2115,37 @@ impl WorkspaceCache {
                 }
             }
         }
-        best.map(|(_, dw)| dw)
+        best.map(|(_, dw)| dw).filter(|dw| dw.current())
     }
 
-    // Zero-syscall watched-hit probe: watched inserts are canonical-keyed, so an
-    // exact raw-key + active (watcher_id, epoch) match preserves 9dd496f invariants.
+    // The caller validates this tree's directory once before and after visiting
+    // its entries. Never substitute a different watcher's bytes during the walk.
+    pub(crate) fn tree_bytes(&self, path: &Path, tree: &TreeRecord) -> Option<Arc<Vec<u8>>> {
+        with_lru_key(path, |key| {
+            let shard = self.content_shard(key);
+            let epoch = tree.watcher.reset_epoch.load(Ordering::Acquire);
+            let bytes = shard
+                .lru
+                .read()
+                .get_checked_watched(key, tree.watcher_id, epoch)?;
+            shard.hits.fetch_add(1, Ordering::Relaxed);
+            Some(bytes)
+        })
+    }
+
     fn with_raw_watched<T>(
         &self,
         path: &Path,
         f: impl FnOnce(&ContentLru, &str, u64, u64) -> Option<T>,
     ) -> Option<T> {
         with_lru_key(path, |key| {
-            let dw = self.covering_watcher_for_lkey(key)?;
             let shard = self.content_shard(key);
+            // A cold walk probes every file. A miss needs no directory open.
+            // Release the shard before checking the watcher, then recheck the hit.
+            if !shard.lru.read().contains_key(key) {
+                return None;
+            }
+            let dw = self.covering_watcher_for_lkey(key)?;
             let out = f(&shard.lru.read(), key, dw.id, dw.reset_epoch.load(Ordering::Acquire))?;
             shard.hits.fetch_add(1, Ordering::Relaxed);
             Some(out)
@@ -1324,6 +2178,9 @@ impl WorkspaceCache {
         }
         let canon = canonical_key(path);
         if canon != path && is_symlink_or_reparse(&canon) {
+            return None;
+        }
+        if self.path_has_case_sensitive_component(&canon) {
             return None;
         }
         enum Lookup {
@@ -1380,7 +2237,7 @@ impl WorkspaceCache {
                     return None;
                 }
                 let shard = self.content_shard(&key);
-                if metadata_sig(&meta) == (size, mtime_ns) {
+                if metadata_sig(&meta) == (size, mtime_ns) && disk_matches(&canon, &bytes) {
                     shard.lru.read().mark_referenced(&key);
                     shard.hits.fetch_add(1, Ordering::Relaxed);
                     Some(bytes)
@@ -1403,12 +2260,15 @@ impl WorkspaceCache {
         let raw_meta = fs::symlink_metadata(path)?;
         let raw_is_link = raw_meta.file_type().is_symlink()
             || (raw_meta.file_attributes() & 0x0400) != 0;
-        if !raw_is_link && raw_meta.is_file() {
+        if !raw_is_link && raw_meta.is_file() && !self.path_has_case_sensitive_component(path) {
             let (raw_size, raw_mtime_ns) = metadata_sig(&raw_meta);
             if raw_size <= MAX_SINGLE_CACHED_FILE_BYTES as u64 {
                 if let Some(hit) = with_lru_key(path, |k| {
                     let shard = self.content_shard(k);
                     let hit = shard.lru.read().get_if_matching(k, raw_size, raw_mtime_ns)?;
+                    if !disk_matches(path, &hit) {
+                        return None;
+                    }
                     shard.hits.fetch_add(1, Ordering::Relaxed);
                     Some(hit)
                 }) {
@@ -1417,7 +2277,7 @@ impl WorkspaceCache {
             }
         }
         let canon = canonical_key(path);
-        if raw_is_link {
+        if raw_is_link || self.path_has_case_sensitive_component(&canon) {
             return fs::read(&canon).map(Arc::new);
         }
         let meta = if canon == path {
@@ -1443,7 +2303,8 @@ impl WorkspaceCache {
         let key = match with_lru_key(&canon, |k| {
             if canon != path {
                 let shard = self.content_shard(k);
-                if let Some(hit) = shard.lru.read().get_if_matching(k, size, mtime_ns) {
+                let hit = shard.lru.read().get_if_matching(k, size, mtime_ns);
+                if let Some(hit) = hit.filter(|bytes| disk_matches(&canon, bytes)) {
                     shard.hits.fetch_add(1, Ordering::Relaxed);
                     return VerifiedLookup::Hit(hit);
                 }
@@ -1473,7 +2334,10 @@ impl WorkspaceCache {
             return Ok(Arc::new(raw));
         }
         let bytes = Arc::new(raw);
-        if bytes.len() as u64 == h_size && !is_binary_sample(&bytes[..bytes.len().min(8192)]) {
+        if file_link_count(&file) == 1
+            && bytes.len() as u64 == h_size
+            && !is_binary_sample(&bytes[..bytes.len().min(8192)])
+        {
             shard
                 .lru
                 .write()
@@ -1496,7 +2360,7 @@ impl WorkspaceCache {
             return fs::read(path).map(Arc::new);
         }
         let canon = canonical_key(path);
-        if is_symlink_or_reparse(&canon) {
+        if is_symlink_or_reparse(&canon) || self.path_has_case_sensitive_component(&canon) {
             return fs::read(&canon).map(Arc::new);
         }
         enum WalkLookup {
@@ -1553,7 +2417,8 @@ impl WorkspaceCache {
             return Ok(Arc::new(raw));
         }
         let bytes = Arc::new(raw);
-        if bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES
+        if file_link_count(&file) == 1
+            && bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES
             && bytes.len() as u64 == size
             && !is_binary_sample(&bytes[..bytes.len().min(8192)])
         {
@@ -1592,7 +2457,9 @@ impl WorkspaceCache {
             return Ok(SearchReadResult::StreamFromDisk);
         }
         let canon = canonical_key(path);
-        if canon != path && is_symlink_or_reparse(&canon) {
+        if (canon != path && is_symlink_or_reparse(&canon))
+            || self.path_has_case_sensitive_component(&canon)
+        {
             return Ok(SearchReadResult::StreamFromDisk);
         }
 
@@ -1604,40 +2471,19 @@ impl WorkspaceCache {
         });
         let shard = self.content_shard(&key);
 
-        let unwatched_peek = {
+        if let Some((wid, pre_reset, _)) = pre_tag {
             let guard = shard.lru.read();
-            if let Some((wid, pre_reset, _)) = pre_tag {
-                if let Some(res) = guard.get_search_checked_watched(&key, wid, pre_reset) {
-                    match res {
-                        SearchReadResult::SkipBinary if text_mode => None,
-                        other => {
-                            shard.hits.fetch_add(1, Ordering::Relaxed);
-                            return Ok(other);
-                        }
-                    }
-                } else {
-                    guard.peek_search_entry(&key)
+            if let Some(res) = guard.get_search_checked_watched(&key, wid, pre_reset) {
+                if !text_mode || !matches!(res, SearchReadResult::SkipBinary) {
+                    shard.hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(res);
                 }
-            } else {
-                guard.peek_search_entry(&key)
             }
-        };
+        }
 
         let mut file = fs::File::open(&canon)?;
         let meta = file.metadata()?;
         let (size, mtime_ns) = metadata_sig(&meta);
-
-        if let Some((0, _, cached_sz, cached_mt, is_bin, cached_bytes)) = unwatched_peek {
-            if cached_sz == size && cached_mt == mtime_ns && (!is_bin || !text_mode) {
-                shard.lru.read().mark_referenced(&key);
-                shard.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(if is_bin {
-                    SearchReadResult::SkipBinary
-                } else {
-                    SearchReadResult::Bytes(cached_bytes)
-                });
-            }
-        }
 
         shard.misses.fetch_add(1, Ordering::Relaxed);
         if size > MAX_SINGLE_CACHED_FILE_BYTES as u64 {
@@ -1652,8 +2498,6 @@ impl WorkspaceCache {
                                 .write()
                                 .insert_binary(key, size, mtime_ns, wid, pre_reset);
                         }
-                    } else {
-                        shard.lru.write().insert_binary(key, size, mtime_ns, 0, 0);
                     }
                     return Ok(SearchReadResult::SkipBinary);
                 }
@@ -1672,9 +2516,10 @@ impl WorkspaceCache {
             }
             return Ok(SearchReadResult::StreamFromDisk);
         }
+        let single_link = file_link_count(&file) == 1;
         let is_bin = is_binary_sample(&raw[..raw.len().min(8192)]);
         if is_bin {
-            if raw.len() as u64 == size {
+            if single_link && raw.len() as u64 == size {
                 if let (Some(dw), Some((wid, pre_reset, pre_mut))) = (&dw_opt, pre_tag) {
                     if dw.is_unchanged(pre_reset, pre_mut) {
                         shard
@@ -1682,8 +2527,6 @@ impl WorkspaceCache {
                             .write()
                             .insert_binary(key, size, mtime_ns, wid, pre_reset);
                     }
-                } else {
-                    shard.lru.write().insert_binary(key, size, mtime_ns, 0, 0);
                 }
             } else {
                 self.remove_content_key_if_present(&key);
@@ -1695,7 +2538,7 @@ impl WorkspaceCache {
         }
 
         let bytes = Arc::new(raw);
-        if bytes.len() as u64 == size {
+        if single_link && bytes.len() as u64 == size {
             if let (Some(dw), Some((wid, pre_reset, pre_mut))) = (dw_opt, pre_tag) {
                 if dw.is_unchanged(pre_reset, pre_mut) {
                     shard
@@ -1719,10 +2562,7 @@ impl WorkspaceCache {
         let watchers = self.watchers.read();
         watchers
             .iter()
-            .filter(|wr| {
-                wr.watcher.active.load(Ordering::Acquire)
-                    && !wr.watcher.stop.load(Ordering::Acquire)
-            })
+            .filter(|wr| wr.watcher.current())
             .map(|wr| {
                 let (pre_reset, pre_mut) = wr.watcher.snapshot_epochs();
                 (
@@ -1854,9 +2694,35 @@ impl WorkspaceCache {
         (by_shard, any)
     }
 
+    #[cfg(test)]
     pub fn put_file_bytes_batch(&self, items: Vec<(PathBuf, u64, u128, Arc<Vec<u8>>)>) {
+        self.put_file_bytes_batch_inner(items, None);
+    }
+
+    /// Validated non-canonical batch insert bound to a pre-walk watcher snapshot `(dw, pre_reset, pre_mut)`.
+    /// Discards the batch if any concurrent mutation arrived during or after the walk.
+    pub(crate) fn put_file_bytes_batch_for_walk(
+        &self,
+        dw: &Arc<DirWatcher>,
+        pre_reset: u64,
+        pre_mut: u64,
+        items: Vec<(PathBuf, u64, u128, Arc<Vec<u8>>)>,
+    ) {
+        self.put_file_bytes_batch_inner(items, Some((dw, pre_reset, pre_mut)));
+    }
+
+    fn put_file_bytes_batch_inner(
+        &self,
+        items: Vec<(PathBuf, u64, u128, Arc<Vec<u8>>)>,
+        walk_guard: Option<(&Arc<DirWatcher>, u64, u64)>,
+    ) {
         if !self.is_enabled() || items.is_empty() {
             return;
+        }
+        if let Some((wdw, pr, pm)) = walk_guard {
+            if !wdw.is_unchanged(pr, pm) {
+                return;
+            }
         }
         let watchers_snap = self.snapshot_active_watchers();
         if watchers_snap.is_empty() {
@@ -1877,7 +2743,9 @@ impl WorkspaceCache {
             items,
             &watchers_snap,
             |(p, size, mtime_ns, bytes), snap| {
-                if bytes.len() > MAX_SINGLE_CACHED_FILE_BYTES {
+                if bytes.len() > MAX_SINGLE_CACHED_FILE_BYTES
+                    || self.path_has_case_sensitive_component(&p)
+                {
                     return None;
                 }
                 let (idx, key, dw, pre_reset, pre_mut) =
@@ -1904,7 +2772,17 @@ impl WorkspaceCache {
             if batch.is_empty() {
                 continue;
             }
+            if let Some((wdw, pr, pm)) = walk_guard {
+                if !wdw.is_unchanged(pr, pm) {
+                    return;
+                }
+            }
             let mut lru = shard.lru.write();
+            if let Some((wdw, pr, pm)) = walk_guard {
+                if !wdw.is_unchanged(pr, pm) {
+                    return;
+                }
+            }
             for item in batch {
                 if item.dw.is_unchanged(item.pre_reset, item.pre_mut) {
                     lru.insert(
@@ -1999,9 +2877,28 @@ impl WorkspaceCache {
         }
     }
 
-    pub fn put_binary_batch(&self, items: Vec<(PathBuf, u64, u128)>) {
+    pub(crate) fn put_binary_batch_for_walk(
+        &self,
+        dw: &Arc<DirWatcher>,
+        pre_reset: u64,
+        pre_mut: u64,
+        items: Vec<(PathBuf, u64, u128)>,
+    ) {
+        self.put_binary_batch_inner(items, Some((dw, pre_reset, pre_mut)));
+    }
+
+    fn put_binary_batch_inner(
+        &self,
+        items: Vec<(PathBuf, u64, u128)>,
+        walk_guard: Option<(&Arc<DirWatcher>, u64, u64)>,
+    ) {
         if !self.is_enabled() || items.is_empty() {
             return;
+        }
+        if let Some((wdw, pr, pm)) = walk_guard {
+            if !wdw.is_unchanged(pr, pm) {
+                return;
+            }
         }
         let watchers_snap = self.snapshot_active_watchers();
         if watchers_snap.is_empty() {
@@ -2021,6 +2918,9 @@ impl WorkspaceCache {
             items,
             &watchers_snap,
             |(p, size, mtime_ns), snap| {
+                if self.path_has_case_sensitive_component(&p) {
+                    return None;
+                }
                 let (idx, key, dw, pre_reset, pre_mut) =
                     Self::validate_batch_path(&p, size, mtime_ns, snap)?;
                 Some((
@@ -2044,7 +2944,17 @@ impl WorkspaceCache {
             if batch.is_empty() {
                 continue;
             }
+            if let Some((wdw, pr, pm)) = walk_guard {
+                if !wdw.is_unchanged(pr, pm) {
+                    return;
+                }
+            }
             let mut lru = shard.lru.write();
+            if let Some((wdw, pr, pm)) = walk_guard {
+                if !wdw.is_unchanged(pr, pm) {
+                    return;
+                }
+            }
             for item in batch {
                 if item.dw.is_unchanged(item.pre_reset, item.pre_mut) {
                     lru.insert_binary(
@@ -2166,9 +3076,25 @@ impl Drop for OverlappedIoGuard<'_> {
     }
 }
 
+fn mark_trees_dirty_for_keys(
+    trees_map: &RwLock<HashMap<TreeKey, Arc<TreeRecord>>>,
+    keys: &[String],
+) {
+    if keys.is_empty() {
+        return;
+    }
+    let trees = trees_map.read();
+    for rec in trees.values() {
+        if let Some(ref idx) = *rec.trigram_index.read() {
+            idx.mark_dirty_lkeys(keys);
+        }
+    }
+}
+
 fn spawn_dir_watcher(
     root: PathBuf,
     contents: Arc<[ContentShard; CACHE_SHARD_COUNT]>,
+    trees_map: Arc<RwLock<HashMap<TreeKey, Arc<TreeRecord>>>>,
 ) -> Arc<DirWatcher> {
     let id = NEXT_WATCHER_ID.fetch_add(1, Ordering::Relaxed);
     let active = Arc::new(AtomicBool::new(false));
@@ -2186,7 +3112,7 @@ fn spawn_dir_watcher(
     let dir_raw = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            FILE_LIST_DIRECTORY,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             null_mut(),
             OPEN_EXISTING,
@@ -2196,6 +3122,11 @@ fn spawn_dir_watcher(
     };
     if dir_raw == INVALID_HANDLE_VALUE || dir_raw.is_null() {
         return Arc::new(DirWatcher {
+            root,
+            directory_id: None,
+            io_event: None,
+            ping: None,
+            rearming: Arc::new(AtomicBool::new(false)),
             id,
             active,
             stop,
@@ -2208,9 +3139,19 @@ fn spawn_dir_watcher(
         });
     }
     let dir_handle = Arc::new(OwnedHandle(dir_raw));
+    let directory_id = DirectoryId::from_handle(dir_raw);
 
-    let (Ok(io_evt), Ok(stop_evt)) = (create_manual_reset_event(), create_manual_reset_event()) else {
+    let (Ok(io_evt), Ok(stop_evt), Ok(ping_evt)) = (
+        create_manual_reset_event(),
+        create_manual_reset_event(),
+        create_manual_reset_event(),
+    ) else {
         return Arc::new(DirWatcher {
+            root,
+            directory_id: None,
+            io_event: None,
+            ping: None,
+            rearming: Arc::new(AtomicBool::new(false)),
             id,
             active,
             stop,
@@ -2224,6 +3165,11 @@ fn spawn_dir_watcher(
     };
     let io_event = Arc::new(io_evt);
     let stop_event = Arc::new(stop_evt);
+    let ping = Arc::new(Ping {
+        event: ping_evt,
+        asked: AtomicU64::new(0),
+        answered: AtomicU64::new(0),
+    });
 
     let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
 
@@ -2235,9 +3181,13 @@ fn spawn_dir_watcher(
     let settled_seq_t = settled_seq.clone();
     let dir_t = dir_handle.clone();
     let io_t = io_event.clone();
+    let rearming = Arc::new(AtomicBool::new(false));
+    let rearming_t = rearming.clone();
     let stop_ev_t = stop_event.clone();
+    let ping_t = ping.clone();
     let root_t = root.clone();
     let contents_t = contents;
+    let trees_t = trees_map;
 
     let join_handle = thread::spawn(move || {
         let _exit_guard = WatcherExitGuard {
@@ -2256,8 +3206,11 @@ fn spawn_dir_watcher(
             | FILE_NOTIFY_CHANGE_LAST_WRITE
             | FILE_NOTIFY_CHANGE_SIZE;
         let mut armed_sent = false;
+        // Searches wait for this thread's answers, so it goes ahead of ordinary work.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
 
         while !stop_t.load(Ordering::Acquire) {
+            rearming_t.store(true, Ordering::Release);
             unsafe {
                 ResetEvent(io_t.raw());
             }
@@ -2297,14 +3250,20 @@ fn spawn_dir_watcher(
                     break;
                 }
             }
+            rearming_t.store(false, Ordering::Release);
             if !armed_sent {
                 armed_sent = true;
                 active_t.store(true, Ordering::Release);
                 let _ = ready_tx.send(true);
             }
 
-            let handles = [io_t.raw(), stop_ev_t.raw()];
-            let wait_res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+            let handles = [io_t.raw(), stop_ev_t.raw(), ping_t.event.raw()];
+            let wait_res = loop {
+                match unsafe { WaitForMultipleObjects(3, handles.as_ptr(), 0, INFINITE) } {
+                    r if r == WAIT_OBJECT_0 + 2 => ping_t.answer_unless_changed(io_t.raw()),
+                    r => break r,
+                }
+            };
             if wait_res != WAIT_OBJECT_0 || stop_t.load(Ordering::Acquire) {
                 break;
             }
@@ -2363,34 +3322,44 @@ fn spawn_dir_watcher(
                 }
                 let rel = OsString::from_wide(&wide_name);
                 let full_changed = root_t.join(&rel);
-                let raw_key = lru_key(&full_changed);
-                let skip_canon =
-                    action == FILE_ACTION_REMOVED || action == FILE_ACTION_RENAMED_OLD_NAME;
-                let canon_key = if skip_canon {
-                    None
-                } else {
-                    let ck = lru_key(&canonical_key(&full_changed));
-                    (ck != raw_key).then_some(ck)
-                };
-                if action == FILE_ACTION_MODIFIED {
-                    modified_keys.push(raw_key);
-                    if let Some(ck) = canon_key {
-                        modified_keys.push(ck);
-                    }
-                } else {
-                    prefix_keys.push(raw_key);
-                    if let Some(ck) = canon_key {
-                        prefix_keys.push(ck);
-                    }
-                }
-
                 let rel_lower = rel.to_string_lossy().to_ascii_lowercase();
-                if action != FILE_ACTION_MODIFIED
-                    || rel_lower.ends_with(".gitignore")
-                    || rel_lower.ends_with(".ignore")
-                    || is_git_info_exclude(&full_changed)
-                {
-                    structural_change = true;
+                // NTFS fires `FILE_ACTION_MODIFIED` on plain parent directories when flushing
+                // deferred directory mtimes on first open/close; skip benign directory mtime
+                // flushes so they do not spuriously invalidate concurrent cold walks.
+                let is_benign_dir_mtime = action == FILE_ACTION_MODIFIED
+                    && !rel_lower.ends_with(".gitignore")
+                    && !rel_lower.ends_with(".ignore")
+                    && fs::symlink_metadata(&full_changed)
+                        .is_ok_and(|m| m.is_dir() && (m.file_attributes() & 0x0400) == 0);
+                if !is_benign_dir_mtime {
+                    let raw_key = lru_key(&full_changed);
+                    let skip_canon =
+                        action == FILE_ACTION_REMOVED || action == FILE_ACTION_RENAMED_OLD_NAME;
+                    let canon_key = if skip_canon {
+                        None
+                    } else {
+                        let ck = lru_key(&canonical_key(&full_changed));
+                        (ck != raw_key).then_some(ck)
+                    };
+                    if action == FILE_ACTION_MODIFIED {
+                        modified_keys.push(raw_key);
+                        if let Some(ck) = canon_key {
+                            modified_keys.push(ck);
+                        }
+                    } else {
+                        prefix_keys.push(raw_key);
+                        if let Some(ck) = canon_key {
+                            prefix_keys.push(ck);
+                        }
+                    }
+
+                    if action != FILE_ACTION_MODIFIED
+                        || rel_lower.ends_with(".gitignore")
+                        || rel_lower.ends_with(".ignore")
+                        || is_git_info_exclude(&full_changed)
+                    {
+                        structural_change = true;
+                    }
                 }
 
                 if next_entry == 0 {
@@ -2414,6 +3383,7 @@ fn spawn_dir_watcher(
                 prefix_keys.sort();
                 prefix_keys.dedup();
                 apply_invalidation_batch_shards(&contents_t, &modified_keys, &prefix_keys);
+                mark_trees_dirty_for_keys(&trees_t, &modified_keys);
                 settled_seq_t.fetch_add(1, Ordering::AcqRel);
             }
         }
@@ -2422,6 +3392,11 @@ fn spawn_dir_watcher(
     let _ = ready_rx.recv_timeout(Duration::from_millis(500));
 
     Arc::new(DirWatcher {
+        root,
+        directory_id,
+        io_event: Some(io_event),
+        ping: Some(ping),
+        rearming,
         id,
         active,
         stop,
@@ -3422,6 +4397,568 @@ mod tests {
         let tree_mid = dw.tree_epoch.load(Ordering::Acquire);
         cache.invalidate_file_mutation(&exclude, false);
         assert_ne!(dw.tree_epoch.load(Ordering::Acquire), tree_mid);
+
+        cache.unwatch_root(&base);
+        cache.clear_all();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn trigram_index_publication_rejects_concurrent_mutation() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_pub_race_{}_{}",
+            std::process::id(),
+            NEXT_WATCHER_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let f_a = base.join("a.txt");
+        fs::write(&f_a, "initial_word\n").unwrap();
+
+        let cache = WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES);
+        let (dw, tree_epoch) = cache.begin_watched_walk(&base).unwrap();
+        let (pre_reset, pre_mut) = dw.snapshot_epochs();
+
+        let mut scratch = crate::trigram_index::TrigramScratch::new();
+        let ext = crate::trigram_index::extract_file_index(
+            b"initial_word\n",
+            13,
+            1,
+            1,
+            1,
+            &mut scratch,
+        );
+        let idx = Arc::new(crate::trigram_index::WorkspaceTrigramIndex::build(
+            std::slice::from_ref(&f_a),
+            vec![ext],
+            now_unix_ns(),
+        ));
+        let entry = CachedFileEntry {
+            abs_path: f_a.clone(),
+            rel_path: "a.txt".to_string(),
+            file_name: "a.txt".to_string(),
+            ext_lower: "txt".to_string(),
+            is_dir: false,
+            is_file: true,
+            is_symlink: false,
+        };
+
+        // Simulate concurrent mutation arriving BEFORE put_tree_with_index acquires trees lock.
+        dw.mutation_seq.fetch_add(1, Ordering::AcqRel);
+        let published = cache.put_tree_with_index(
+            &base,
+            false,
+            false,
+            None,
+            vec![entry.clone()],
+            0,
+            Some((dw.clone(), tree_epoch)),
+            Some((pre_reset, pre_mut)),
+            Some(idx.clone()),
+        );
+        assert!(
+            !published,
+            "cold publication MUST reject stale index when mutation_seq changed"
+        );
+        let rec = cache.get_tree(&base, false, false, None).unwrap();
+        assert!(
+            rec.get_trigram_index().is_none(),
+            "tree must not expose stale trigram index after concurrent edit"
+        );
+
+        // Warm path: snapshot -> concurrent mutation -> set_trigram_index_if_unchanged MUST reject.
+        let (dw2, pre_r2, pre_m2) = cache.snapshot_watcher_for_root(&rec.root).unwrap();
+        dw2.mutation_seq.fetch_add(1, Ordering::AcqRel);
+        assert!(
+            !rec.set_trigram_index_if_unchanged(&dw2, pre_r2, pre_m2, idx.clone()),
+            "warm publication MUST reject stale index when mutation_seq changed"
+        );
+        assert!(rec.get_trigram_index().is_none());
+
+        // Without concurrent mutation, warm publication succeeds.
+        let (dw3, pre_r3, pre_m3) = cache.snapshot_watcher_for_root(&rec.root).unwrap();
+        assert!(rec.set_trigram_index_if_unchanged(&dw3, pre_r3, pre_m3, idx));
+        assert!(rec.get_trigram_index().is_some());
+
+        cache.unwatch_root(&base);
+        cache.clear_all();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dir_meta_cache_detects_same_size_overwrite_with_restored_mtime() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_dirmeta_{}_{}",
+            std::process::id(),
+            NEXT_WATCHER_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let f = base.join("f.txt");
+        fs::write(&f, b"old\n").unwrap();
+        let orig_mtime = fs::metadata(&f).unwrap().modified().unwrap();
+
+        let s0 = SharedDirMetaCache::new(&base);
+        let mut c0 = DirMetaCache::new(&s0);
+        let (chgt0, fid0) = c0.lookup(&f);
+        assert_ne!(chgt0, 0, "NTFS ChangeTime must be non-zero");
+
+        // In-place overwrite with exact same byte length (4) + restore original mtime.
+        thread::sleep(Duration::from_millis(5));
+        {
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&f)
+                .unwrap();
+            use std::io::Write;
+            let mut w = file;
+            w.write_all(b"newx").unwrap();
+            w.set_modified(orig_mtime).unwrap();
+        }
+        let s1 = SharedDirMetaCache::new(&base);
+        let mut c1 = DirMetaCache::new(&s1);
+        let (chgt1, _fid1) = c1.lookup(&f);
+        assert_ne!(
+            chgt0, chgt1,
+            "NTFS ChangeTime must detect same-size overwrite even when mtime is restored"
+        );
+
+        // Atomic rename replacement with restored mtime: FileId changes.
+        let tmp_f = base.join("tmp.txt");
+        {
+            let mut w = fs::File::create(&tmp_f).unwrap();
+            use std::io::Write;
+            w.write_all(b"new2").unwrap();
+            w.set_modified(orig_mtime).unwrap();
+        }
+        fs::remove_file(&f).unwrap();
+        fs::rename(&tmp_f, &f).unwrap();
+        let s2 = SharedDirMetaCache::new(&base);
+        let mut c2 = DirMetaCache::new(&s2);
+        let (chgt2, fid2) = c2.lookup(&f);
+        assert!(
+            chgt2 != chgt1 || fid2 != fid0,
+            "rename replacement must change ChangeTime or FileId"
+        );
+
+        // Hard-link detection via open handle (P1 #3).
+        let h_file = fs::File::open(&f).unwrap();
+        assert_eq!(file_link_count(&h_file), 1);
+        drop(h_file);
+        let hard = base.join("hard.txt");
+        fs::hard_link(&f, &hard).unwrap();
+        let h_file2 = fs::File::open(&f).unwrap();
+        assert_eq!(file_link_count(&h_file2), 2);
+        drop(h_file2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn filter_variants_same_root_preserve_indexed_line_counts() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_filter_variants_{}_{}",
+            std::process::id(),
+            NEXT_WATCHER_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let f_a = canonical_key(&base).join("a.txt");
+        fs::write(&f_a, "line1\nline2\n").unwrap();
+
+        let cache = WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES);
+        let (dw, tree_epoch) = cache.begin_watched_walk(&base).unwrap();
+        let (pre_r, pre_m) = dw.snapshot_epochs();
+        let mut scratch = crate::trigram_index::TrigramScratch::new();
+        let ext = crate::trigram_index::extract_file_index(
+            b"line1\nline2\n",
+            12,
+            1,
+            1,
+            1,
+            &mut scratch,
+        );
+        let idx1 = Arc::new(crate::trigram_index::WorkspaceTrigramIndex::build(
+            std::slice::from_ref(&f_a),
+            vec![ext.clone()],
+            now_unix_ns(),
+        ));
+        let idx2 = Arc::new(crate::trigram_index::WorkspaceTrigramIndex::build(
+            std::slice::from_ref(&f_a),
+            vec![ext],
+            now_unix_ns(),
+        ));
+        let entry = CachedFileEntry {
+            abs_path: f_a.clone(),
+            rel_path: "a.txt".to_string(),
+            file_name: "a.txt".to_string(),
+            ext_lower: "txt".to_string(),
+            is_dir: false,
+            is_file: true,
+            is_symlink: false,
+        };
+        assert!(cache.put_tree_with_index(
+            &base,
+            false,
+            false,
+            None,
+            vec![entry.clone()],
+            0,
+            Some((dw.clone(), tree_epoch)),
+            Some((pre_r, pre_m)),
+            Some(idx1),
+        ));
+        assert!(cache.put_tree_with_index(
+            &base,
+            true, // hidden=true variant of the SAME exact root
+            false,
+            None,
+            vec![entry],
+            0,
+            Some((dw, tree_epoch)),
+            Some((pre_r, pre_m)),
+            Some(idx2),
+        ));
+
+        assert_eq!(cache.get_cached_line_count(&f_a), Some((2, 12)));
+        let batch = cache.batch_get_cached_line_counts(&[Ok(f_a.clone())]);
+        assert_eq!(batch, vec![Some((2, 12))]);
+
+        cache.unwatch_root(&base);
+        cache.clear_all();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn case_sensitive_dir_bypasses_lowercased_cache() {
+        use windows_sys::Win32::Storage::FileSystem::{
+            SetFileInformationByHandle, FILE_WRITE_ATTRIBUTES,
+        };
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_cs_dir_{}_{}",
+            std::process::id(),
+            NEXT_WATCHER_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let wide: Vec<u16> = base
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                null_mut(),
+            )
+        };
+        let mut enabled_cs = false;
+        if raw != INVALID_HANDLE_VALUE && !raw.is_null() {
+            let h = OwnedHandle(raw);
+            let mut flags: u32 = FILE_CS_FLAG_CASE_SENSITIVE_DIR;
+            let ok = unsafe {
+                SetFileInformationByHandle(
+                    h.0,
+                    FileCaseSensitiveInfo,
+                    std::ptr::addr_of_mut!(flags).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            };
+            enabled_cs = ok != 0 && is_dir_case_sensitive(&base);
+        }
+
+        if enabled_cs {
+            let upper = base.join("A");
+            let lower = base.join("a");
+            fs::write(&upper, b"aaa\n").unwrap();
+            fs::write(&lower, b"bbbzz").unwrap();
+            let cache = WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES);
+            assert!(
+                cache.begin_watched_walk(&base).is_none(),
+                "case-sensitive root must not be watched under lowercased cache keys"
+            );
+            assert_eq!(&*cache.read_file_verified(&upper).unwrap(), b"aaa\n");
+            assert_eq!(&*cache.read_file_verified(&lower).unwrap(), b"bbbzz");
+            assert_eq!(&*cache.read_file_verified(&upper).unwrap(), b"aaa\n");
+            cache.clear_all();
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn identical_file_stamps_do_not_authorize_old_bytes() {
+        let base = std::env::temp_dir().join(format!("fastsh_same_stamp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let path = canonical_key(&base).join("a");
+        let cache = WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES);
+        for watched in [false, true] {
+            fs::write(&path, "old").unwrap();
+            if watched {
+                cache.begin_watched_walk(&base).unwrap();
+            }
+            let read = || {
+                if watched {
+                    cache.read_file_for_watched_walk(&path).unwrap()
+                } else {
+                    cache.read_file_verified(&path).unwrap()
+                }
+            };
+            assert_eq!(&**read(), b"old");
+            let time = fs::metadata(&path).unwrap().modified().unwrap();
+            for (replace, text) in [(false, "one"), (true, "two")] {
+                let tmp = base.join("tmp");
+                let dest = if replace { &tmp } else { &path };
+                fs::write(dest, text).unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(dest)
+                    .unwrap()
+                    .set_modified(time)
+                    .unwrap();
+                if replace {
+                    fs::rename(&tmp, &path).unwrap();
+                }
+                assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), time);
+                assert_eq!(&**read(), text.as_bytes());
+            }
+            cache.clear_all();
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn overflow_cannot_serve_a_tree_while_the_watcher_is_busy() {
+        let base = std::env::temp_dir().join(format!("fastsh_burst_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let root = canonical_key(&base);
+        let path = root.join("a");
+        fs::write(&path, "old").unwrap();
+        let cache = WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES);
+        let ticket = cache.begin_watched_walk(&root).unwrap();
+        cache.read_file_for_watched_walk(&path).unwrap();
+        cache.put_tree(&root, false, false, None, vec![], 0, Some(ticket.clone()));
+        assert!(cache.get_tree(&root, false, false, None).is_some());
+
+        // Pin the first invalidation on the file shard, then generate more
+        // names than the 64 KiB ReadDirectoryChangesW buffer can hold.
+        let guard = cache.content_shard(&lru_key(&path)).lru.write();
+        let seq = ticket.0.mutation_seq.load(Ordering::Acquire);
+        fs::write(&path, "new").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ticket.0.mutation_seq.load(Ordering::Acquire) == seq {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        for i in 0..300 {
+            let name = root.join(format!("{i:0128}"));
+            fs::write(&name, "").unwrap();
+            fs::remove_file(&name).unwrap();
+        }
+        let hit = cache.get_tree(&root, false, false, None);
+        drop(guard);
+        assert!(hit.is_none());
+        assert_eq!(&**cache.read_file_for_watched_walk(&path).unwrap(), b"new");
+        cache.clear_all();
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_stuck_watcher_does_not_hold_up_the_one_who_ends_it() {
+        let base = std::env::temp_dir().join(format!("fastsh_stuck_{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let root = canonical_key(&base);
+        let cache = WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES);
+        let (watcher, _) = cache.begin_watched_walk(&root).unwrap();
+        let stuck = thread::spawn(|| thread::sleep(Duration::from_secs(3)));
+        let real = watcher.thread_handle.lock().replace(stuck);
+        let start = Instant::now();
+        cache.clear_all();
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        real.unwrap().join().unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_busy_watcher_is_passed_by_and_stays() {
+        let base = std::env::temp_dir().join(format!("fastsh_busy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let root = canonical_key(&base);
+        let cache = WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES);
+        let ticket = cache.begin_watched_walk(&root).unwrap();
+        cache.put_tree(&root, false, false, None, vec![], 0, Some(ticket.clone()));
+
+        ticket.0.rearming.store(true, Ordering::Release);
+        assert!(cache.get_tree(&root, false, false, None).is_none());
+        let start = Instant::now();
+        let during = cache.begin_watched_walk(&root);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(during.is_none_or(|(watcher, _)| Arc::ptr_eq(&watcher, &ticket.0)));
+        ticket.0.rearming.store(false, Ordering::Release);
+
+        let after = cache.begin_watched_walk(&root).unwrap();
+        assert!(Arc::ptr_eq(&after.0, &ticket.0));
+        assert!(cache.get_tree(&root, false, false, None).is_some());
+        cache.clear_all();
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn replacing_watched_root_or_parent_junction_rejects_old_tree_and_walk_ticket() {
+        let base = std::env::temp_dir().join(format!("fastsh_root_swap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        for parent in [false, true] {
+            let root = base.join("parent").join("d");
+            if parent {
+                let target = base.join("target");
+                fs::create_dir_all(&target).unwrap();
+                let junction = std::process::Command::new("cmd")
+                    .args(["/d", "/c", "mklink", "/J"])
+                    .arg(root.parent().unwrap())
+                    .arg(target)
+                    .output()
+                    .unwrap();
+                assert!(junction.status.success());
+            }
+            fs::create_dir_all(&root).unwrap();
+            let file = canonical_key(&root).join("a");
+            fs::write(&file, "old").unwrap();
+            let cache = WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES);
+            let ticket = cache.begin_watched_walk(&root).unwrap();
+            cache.read_file_for_watched_walk(&file).unwrap();
+            cache.put_tree(&root, false, false, None, vec![], 0, Some(ticket.clone()));
+            assert!(cache.get_tree(&root, false, false, None).is_some());
+            assert!(cache.probe_raw_watched_bytes(&file).is_some());
+
+            if parent {
+                // Windows may deny renaming a parent with an open descendant.
+                // Change the parent mapping while the watched target stays live.
+                fs::remove_dir(root.parent().unwrap()).unwrap();
+            } else {
+                fs::rename(&root, base.join("old")).unwrap();
+            }
+            fs::create_dir_all(&root).unwrap();
+            let new_file = root.join("a");
+            fs::write(&new_file, "new").unwrap();
+
+            assert!(cache
+                .probe_raw_watched_bytes(&canonical_key(&new_file))
+                .is_none());
+            assert!(cache.get_tree(&root, false, false, None).is_none());
+            cache.put_tree(&root, false, false, None, vec![], 0, Some(ticket.clone()));
+            assert!(cache.get_tree(&root, false, false, None).is_none());
+            assert_ne!(ticket.0.id, cache.begin_watched_walk(&root).unwrap().0.id);
+            assert_eq!(
+                &**cache.read_file_for_watched_walk(&new_file).unwrap(),
+                b"new"
+            );
+            cache.clear_all();
+            fs::remove_dir_all(&base).unwrap();
+        }
+    }
+
+    #[test]
+    fn replacement_watcher_never_revives_previous_watchers_tree() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_watcher_id_{}_{}",
+            std::process::id(),
+            NEXT_WATCHER_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let sub = base.join("sub");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&sub).unwrap();
+        let f_a = canonical_key(&base).join("f.txt");
+        fs::write(&f_a, "old\n").unwrap();
+
+        let cache = WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES);
+        let (dw1, ep1) = cache.begin_watched_walk(&base).unwrap();
+        let (pr1, pm1) = dw1.snapshot_epochs();
+        let mut scratch = crate::trigram_index::TrigramScratch::new();
+        let ext = crate::trigram_index::extract_file_index(b"old\n", 4, 1, 1, 1, &mut scratch);
+        let idx = Arc::new(crate::trigram_index::WorkspaceTrigramIndex::build(
+            std::slice::from_ref(&f_a),
+            vec![ext],
+            now_unix_ns(),
+        ));
+        let entry = CachedFileEntry {
+            abs_path: f_a.clone(),
+            rel_path: "f.txt".to_string(),
+            file_name: "f.txt".to_string(),
+            ext_lower: "txt".to_string(),
+            is_dir: false,
+            is_file: true,
+            is_symlink: false,
+        };
+        assert!(cache.put_tree_with_index(
+            &base,
+            false,
+            false,
+            None,
+            vec![entry],
+            0,
+            Some((dw1.clone(), ep1)),
+            Some((pr1, pm1)),
+            Some(idx),
+        ));
+        assert!(cache.get_tree(&base, false, false, None).is_some());
+        assert_eq!(cache.get_cached_line_count(&f_a), Some((1, 4)));
+
+        // Unwatch `sub` (which also stops ancestor watcher on `base`): MUST evict `base`'s tree too.
+        cache.unwatch_root(&sub);
+        // Start a brand-new replacement watcher on `base` (also starts at tree_epoch == 1!).
+        let (dw2, ep2) = cache.begin_watched_walk(&base).unwrap();
+        assert_ne!(dw1.id, dw2.id);
+        assert_eq!(ep2, 1);
+        assert!(
+            cache.get_tree(&base, false, false, None).is_none(),
+            "replacement watcher at epoch 1 must NEVER revive previous watcher's tree"
+        );
+        assert!(cache.get_cached_line_count(&f_a).is_none());
+
+        // Re-populate under dw2, then evict_cached_file must mark live trigram indexes dirty too.
+        let (pr2, pm2) = dw2.snapshot_epochs();
+        let ext2 = crate::trigram_index::extract_file_index(b"old\n", 4, 1, 1, 1, &mut scratch);
+        let idx2 = Arc::new(crate::trigram_index::WorkspaceTrigramIndex::build(
+            std::slice::from_ref(&f_a),
+            vec![ext2],
+            now_unix_ns(),
+        ));
+        let entry2 = CachedFileEntry {
+            abs_path: f_a.clone(),
+            rel_path: "f.txt".to_string(),
+            file_name: "f.txt".to_string(),
+            ext_lower: "txt".to_string(),
+            is_dir: false,
+            is_file: true,
+            is_symlink: false,
+        };
+        assert!(cache.put_tree_with_index(
+            &base,
+            false,
+            false,
+            None,
+            vec![entry2],
+            0,
+            Some((dw2, ep2)),
+            Some((pr2, pm2)),
+            Some(idx2.clone()),
+        ));
+        assert_eq!(cache.get_cached_line_count(&f_a), Some((1, 4)));
+        cache.evict_cached_file(&f_a);
+        assert!(
+            cache.get_cached_line_count(&f_a).is_none(),
+            "evict_cached_file must mark live trigram indexes dirty so counts are not reused"
+        );
+        assert!(idx2.has_any_dirty());
 
         cache.unwatch_root(&base);
         cache.clear_all();

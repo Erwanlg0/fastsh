@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::handover::{self, HostDeadline};
 use crate::output;
 
-use super::exec::{run_command_with_root_cancel, run_command_with_root_env_and_files_cancel};
+use super::exec::run_command_with_root_env_and_files_cancel;
 use super::fence::canonicalize_clean;
 use super::{BatchJob, BatchOutput, CancelHandle, RunOutput};
 
@@ -86,6 +87,8 @@ struct JobDone {
     ok: bool,
     out: OutEnvValue,
     file_val: Option<PathBuf>,
+    /// The job is still running as a session, so there is no result to build on.
+    handed_over: bool,
 }
 
 enum DepResolution {
@@ -108,6 +111,9 @@ fn resolve_ready_deps(
         let d_idx = id_map[dep_id];
         match &done_states[d_idx] {
             None => all_ready = false,
+            Some(st) if st.handed_over => {
+                return DepResolution::Skip(crate::HOST_NOT_STARTED.to_string());
+            }
             Some(st) if !st.ok => {
                 return DepResolution::Skip(format!("skipped: dependency '{dep_id}' failed"));
             }
@@ -244,18 +250,64 @@ pub async fn run_batch_with_opts(
     root: Option<&Path>,
     fail_fast: bool,
 ) -> BatchOutput {
-    run_batch_with_opts_cancel(jobs, max_concurrency, root, fail_fast, None).await
+    run_batch_with_opts_cancel(jobs, max_concurrency, root, fail_fast, None, None).await
+}
+
+/// The result of a job whose turn came after `cutoff`: it is not started.
+fn refuse_after(cutoff: Option<Instant>, requested_ms: Option<u64>) -> Option<String> {
+    // A requested timeout of 0 already means "do not launch" and keeps its own result.
+    let past = cutoff.is_some_and(|at| Instant::now() >= at) && requested_ms != Some(0);
+    past.then(|| crate::HOST_NOT_STARTED.to_string())
+}
+
+/// Runs one job, which outlives the batch when the host's deadline comes first.
+async fn run_one(
+    job: BatchJob,
+    root: Option<&Path>,
+    env: HashMap<OsString, OsString>,
+    allowed_read_files: Vec<PathBuf>,
+    keep: Option<Arc<BatchTempCleaner>>,
+    cancel: Option<CancelHandle>,
+    host: Option<&HostDeadline>,
+) -> anyhow::Result<RunOutput> {
+    let Some(host) = host else {
+        return run_command_with_root_env_and_files_cancel(
+            &job.cmd,
+            job.cwd.as_deref(),
+            job.timeout_ms,
+            root,
+            Some(&env).filter(|env| !env.is_empty()),
+            allowed_read_files,
+            cancel,
+        )
+        .await;
+    };
+    let job = handover::Job {
+        cmd: job.cmd,
+        cwd: job.cwd,
+        timeout_ms: job.timeout_ms,
+        root: root.map(Path::to_path_buf),
+        env,
+        allowed_read_files,
+        keep: keep.map(|k| k as _),
+    };
+    handover::run(job, cancel.as_ref(), host).await
 }
 
 /// Runs N commands in parallel or topological DAG order with cooperative cancellation.
+/// At the host's deadline running jobs go on as sessions, no further job starts, and all results
+/// so far are kept.
 pub async fn run_batch_with_opts_cancel(
     jobs: Vec<BatchJob>,
     max_concurrency: Option<usize>,
     root: Option<&Path>,
     fail_fast: bool,
     cancel: Option<CancelHandle>,
+    host: Option<HostDeadline>,
 ) -> BatchOutput {
     let start = Instant::now();
+    let cutoff = host.as_ref().map(|h| h.at);
+    let host = host.as_ref();
     let default_conc = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(8)
@@ -282,15 +334,12 @@ pub async fn run_batch_with_opts_cancel(
                 if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
                     return Err("cancelled".to_string());
                 }
-                run_command_with_root_cancel(
-                    &job.cmd,
-                    job.cwd.as_deref(),
-                    job.timeout_ms,
-                    root,
-                    cancel,
-                )
-                .await
-                .map_err(|e| e.to_string())
+                if let Some(reason) = refuse_after(cutoff, job.timeout_ms) {
+                    return Err(reason);
+                }
+                run_one(job, root, HashMap::new(), Vec::new(), None, cancel, host)
+                    .await
+                    .map_err(|e| e.to_string())
             }
         });
         let results = futures::future::join_all(futs).await;
@@ -342,7 +391,8 @@ pub async fn run_batch_with_opts_cancel(
             .collect(),
     );
     let temp_files = Arc::new(parking_lot::Mutex::new(Vec::<PathBuf>::new()));
-    let _temp_cleaner = BatchTempCleaner(temp_files.clone());
+    // A job that goes on as a session keeps the files it reads until it ends.
+    let temp_cleaner = Arc::new(BatchTempCleaner(temp_files.clone()));
     let done_states: Arc<parking_lot::Mutex<Vec<Option<JobDone>>>> =
         Arc::new(parking_lot::Mutex::new(vec![None; n]));
 
@@ -354,6 +404,7 @@ pub async fn run_batch_with_opts_cancel(
         let id_map = id_map.clone();
         let file_referenced_ids = file_referenced_ids.clone();
         let temp_files = temp_files.clone();
+        let temp_cleaner = temp_cleaner.clone();
         let done_states = done_states.clone();
         let my_idx = job.id.as_ref().and_then(|id| id_map.get(id).copied());
 
@@ -437,19 +488,17 @@ pub async fn run_batch_with_opts_cancel(
                             Err("cancelled".to_string())
                         } else if ff_tripped() {
                             Err(FAIL_FAST_SKIP.to_string())
+                        } else if let Some(reason) = refuse_after(cutoff, job.timeout_ms) {
+                            Err(reason)
                         } else {
-                            run_command_with_root_env_and_files_cancel(
-                                &job.cmd,
-                                job.cwd.as_deref(),
-                                job.timeout_ms,
+                            run_one(
+                                job,
                                 root,
-                                if dep_env.is_empty() {
-                                    None
-                                } else {
-                                    Some(&dep_env)
-                                },
+                                dep_env,
                                 dep_allowed_files,
+                                Some(temp_cleaner),
                                 cancel.clone(),
+                                host,
                             )
                             .await
                             .map_err(|e| e.to_string())
@@ -462,6 +511,7 @@ pub async fn run_batch_with_opts_cancel(
                 .as_ref()
                 .map(|r| r.exit_code == 0 && !r.timed_out)
                 .unwrap_or(false);
+            let handed_over = res.as_ref().is_ok_and(|r| handover::session_of(r).is_some());
             if fail_fast && !ok {
                 fail_fast_tripped.store(true, Ordering::Release);
             }
@@ -500,7 +550,12 @@ pub async fn run_batch_with_opts_cancel(
                     }
                     Err(_) => (out_env_value(""), None),
                 };
-                done_states.lock()[idx] = Some(JobDone { ok, out, file_val });
+                done_states.lock()[idx] = Some(JobDone {
+                    ok,
+                    out,
+                    file_val,
+                    handed_over,
+                });
                 notify.notify_waiters();
             } else if fail_fast && !ok {
                 notify.notify_waiters();

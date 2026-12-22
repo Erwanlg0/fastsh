@@ -27,7 +27,23 @@ Each run executes the same read-only 14-item prompt inside an isolated workspace
 
 *\*See [Caveats & Reproduction Notes](#caveats--reproduction-notes). \*\*Antigravity logs tool durations at 1-second resolution.*
 
-> Once tool execution drops from `12.6–38.0 s` to `0.45–1.0 s`, over **95%** of the remaining wall time (`~18–20 s`) is LLM reasoning and token streaming. Consolidating 6–12 calls into 1 compact batch eliminates repeated prompt replay, reducing Claude Code API cost by **42–48%**.
+> Once tool execution drops from `12.6–38.0 s` to `0.45–1.0 s`, over **95%** of the remaining wall time (`~18–20 s`) is LLM reasoning and token streaming. Consolidating 6–12 calls into 1 compact batch eliminates repeated prompt replay. In these recorded runs Claude Code cost **42–48%** less. Newer runs of the same kind of job, and of everyday tasks, are in the next section.
+
+### Ordinary tasks and newer versions (v2.0.0, December 2026)
+
+Headless agents, answers graded by a script, both sides started at the same moment. Claude Code: `claude-sonnet-5-6`, medium effort. Codex: `gpt-6.3-astra`, medium effort. Ranges are 95 % intervals from redrawing the tasks or pairs.
+
+| Work | Runs | Right | Time with `fastsh` | API price |
+| --- | ---: | ---: | --- | --- |
+| **The job of section 1, rebuilt:** repository counts, 60,000 log lines, a program that keeps its output open, 8 web pages; against Bash and WebFetch | 64 | 64 | **-31 % (-51 to -4 %)**, sooner in 25 of 32 pairs | +5 % (0 to +11 %) |
+| 8 web pages, or 4 web pages + repository counts + 60,000 log lines; against Bash and WebFetch | 16 | 16 | -14 % without the pair below | -2 % |
+| Explain code, fix a bug, join data, release job, failing build, long test log; against Bash | 24 | 24 | 0 % (-4 to +5 %) | +18 % (+3 to +34 %) |
+| The same six tasks in Codex; against PowerShell 5.1 | 24 | 24 | -8 % (-13 to +2 %), not proven | not measured |
+
+- First row: 694 s against 1,007 s in total, from four sets of eight pairs with the last builds before v2.0.0; half the pairs with `claude-sonnet-5-6`, half with `claude-opus-5-6`. In two pairs the Bash agent wrote `cat > /dev/null; python - <<'E'` and Git Bash waited two minutes for input. `fastsh` gives such a program an empty input, so it does not wait (0.3 s with a short script). Without these two pairs the row reads -7 % (-14 to 0 %), sooner in 23 of 30. The repository was a Rust project of 39 files instead of `django/django`.
+- In one pair of the second row the Bash agent lost two minutes: Git Bash hangs on `python - < /dev/null` and on an empty heredoc to `python -` on this PC. `fastsh` runs both in 0.1 s. With that pair the row reads -60 %.
+- The second row has only 8 pairs. For the pages with counts and logs alone, `fastsh` was sooner in 2 of 4.
+- Part of the higher price is fixed: the texts of the three tools make every request about 725 tokens longer.
 
 ---
 

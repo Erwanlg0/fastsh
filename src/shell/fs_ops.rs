@@ -23,7 +23,7 @@ use super::fence::{
     resolve_safe_write_target, validate_safe_write_path_components, DirTargetPolicy, ExecCtx,
     NullDevicePolicy, PathAccess, ResolvedWriteTarget,
 };
-use super::ExecStats;
+use super::{read_stdin, ExecStats, LINE_RECORD};
 
 pub(super) struct PipeReadAdapter(pub(super) ShellPipeReader);
 
@@ -225,12 +225,13 @@ pub(crate) fn read_text_inputs(
     let mut lines = Vec::new();
     for f in targets {
         let data: Arc<Vec<u8>> = if f == "-" {
-            let mut buf = Vec::new();
-            if let Err(e) = stdin.clone().pipe_to(&mut buf) {
-                let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
-                return Err(2);
+            match read_stdin(stdin, ctx, LINE_RECORD) {
+                Ok(buf) => Arc::new(buf),
+                Err(e) => {
+                    let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
+                    return Err(2);
+                }
             }
-            Arc::new(buf)
         } else if is_null_device(&f) {
             // `/dev/null` / `NUL` is a virtual empty file: never joined onto
             // `cwd`, fenced by `--root`, or `symlink_metadata`-probed.
@@ -386,7 +387,7 @@ pub(super) fn run_ls_sync(
             Ok(p) => p,
             Err(msg) => {
                 err.push_str(&format!("{msg}\n"));
-                exit_code = 1;
+                exit_code = 2;
                 continue;
             }
         };
@@ -406,7 +407,7 @@ pub(super) fn run_ls_sync(
             }
             Err(e) => {
                 err.push_str(&format!("ls: cannot access '{t}': {e}\n"));
-                exit_code = 1;
+                exit_code = 2;
             }
         }
     }
@@ -495,7 +496,7 @@ fn list_dir_recursive(
         Ok(rd) => rd,
         Err(e) => {
             err.push_str(&format!("ls: cannot open '{display}': {e}\n"));
-            *exit_code = 1;
+            *exit_code = (*exit_code).max(1);
             return;
         }
     };
@@ -634,7 +635,7 @@ fn format_ls_entry(
         } else {
             ""
         }
-    } else if meta.is_dir() {
+    } else if !opts.dir_only && meta.is_dir() {
         "/"
     } else {
         ""
@@ -766,6 +767,32 @@ impl ShellCommand for CatCommand {
     }
 }
 
+/// Writes `bytes` to `stdout`, reporting real I/O errors (such as Win32 lock violations or disk
+/// full) to `stderr` while treating closed downstream pipes as a clean stop.
+/// Returns `Ok(())` on success, `Err(true)` on normal broken pipe, `Err(false)` on real error.
+fn write_stdout_checked(
+    stdout: &mut ShellPipeWriter,
+    stderr: &mut ShellPipeWriter,
+    cmd_name: &str,
+    bytes: &[u8],
+) -> Result<(), bool> {
+    match stdout.write_all(bytes) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let is_pipe = matches!(stdout, ShellPipeWriter::OsPipe(_));
+            if is_pipe
+                && (e.kind() == io::ErrorKind::BrokenPipe
+                    || matches!(e.raw_os_error(), Some(109 | 232)))
+            {
+                Err(true)
+            } else {
+                let _ = stderr.write_line(&format!("{cmd_name}: write error: {e}"));
+                Err(false)
+            }
+        }
+    }
+}
+
 pub(super) fn run_cat_sync(
     args: &[String],
     cwd: &Path,
@@ -800,9 +827,30 @@ pub(super) fn run_cat_sync(
         }
         if !number_all && !number_nonblank && !squeeze_blank {
             if path_str == "-" {
-                if let Err(e) = stdin.clone().pipe_to_sender(stdout.clone()) {
-                    let _ = stderr.write_line(&format!("cat: {e}"));
-                    exit_code = 1;
+                let mut r = PipeReadAdapter(stdin.clone());
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        return 124;
+                    }
+                    match r.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Err(is_bp) =
+                                write_stdout_checked(stdout, stderr, "cat", &buf[..n])
+                            {
+                                if !is_bp {
+                                    exit_code = 1;
+                                }
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = stderr.write_line(&format!("cat: {e}"));
+                            exit_code = 1;
+                            break;
+                        }
+                    }
                 }
             } else {
                 let full = match ctx.resolve_path(cwd, &path_str, PathAccess::Read) {
@@ -820,7 +868,12 @@ pub(super) fn run_cat_sync(
                             match f.read(&mut buf) {
                                 Ok(0) => break,
                                 Ok(n) => {
-                                    if stdout.write_all(&buf[..n]).is_err() {
+                                    if let Err(is_bp) =
+                                        write_stdout_checked(stdout, stderr, "cat", &buf[..n])
+                                    {
+                                        if !is_bp {
+                                            exit_code = 1;
+                                        }
                                         break;
                                     }
                                 }
@@ -874,20 +927,28 @@ pub(super) fn run_cat_sync(
                         continue;
                     }
                     prev_blank = is_blank;
-                    if number_nonblank {
+                    let write_res = if number_nonblank {
                         if is_blank {
-                            let _ = stdout.write_all(&raw_line);
+                            write_stdout_checked(stdout, stderr, "cat", &raw_line)
                         } else {
-                            let _ = stdout.write_all(format!("{line_num:6}\t").as_bytes());
-                            let _ = stdout.write_all(&raw_line);
+                            let prefix = format!("{line_num:6}\t");
                             line_num += 1;
+                            write_stdout_checked(stdout, stderr, "cat", prefix.as_bytes())
+                                .and_then(|()| write_stdout_checked(stdout, stderr, "cat", &raw_line))
                         }
                     } else if number_all {
-                        let _ = stdout.write_all(format!("{line_num:6}\t").as_bytes());
-                        let _ = stdout.write_all(&raw_line);
+                        let prefix = format!("{line_num:6}\t");
                         line_num += 1;
+                        write_stdout_checked(stdout, stderr, "cat", prefix.as_bytes())
+                            .and_then(|()| write_stdout_checked(stdout, stderr, "cat", &raw_line))
                     } else {
-                        let _ = stdout.write_all(&raw_line);
+                        write_stdout_checked(stdout, stderr, "cat", &raw_line)
+                    };
+                    if let Err(is_bp) = write_res {
+                        if !is_bp {
+                            exit_code = 1;
+                        }
+                        break;
                     }
                 }
                 Err(e) => {
@@ -937,22 +998,53 @@ impl ShellCommand for TailCommand {
 
 pub(super) enum SliceCount {
     Lines(usize),
+    ExceptLast(usize),
     FromLine(usize),
     Bytes(usize),
 }
 
 pub(super) fn parse_slice_line_count(is_head: bool, v: &str) -> Result<SliceCount, String> {
-    if !is_head {
-        if let Some(plus) = v.strip_prefix('+') {
-            return plus
+    if is_head {
+        if let Some(digits) = v.strip_prefix('-') {
+            return digits
                 .parse::<usize>()
-                .map(|n| SliceCount::FromLine(n.max(1)))
+                .map(SliceCount::ExceptLast)
                 .map_err(|_| format!("invalid line count '{v}'"));
         }
+    } else if let Some(plus) = v.strip_prefix('+') {
+        return plus
+            .parse::<usize>()
+            .map(|n| SliceCount::FromLine(n.max(1)))
+            .map_err(|_| format!("invalid line count '{v}'"));
     }
     v.parse::<usize>()
         .map(SliceCount::Lines)
         .map_err(|_| format!("invalid line count '{v}'"))
+}
+
+/// How much `head` or `tail` shows. The last of several counts is the one that counts.
+fn slice_count(parsed: &crate::args::ParsedArgs, is_head: bool) -> Result<SliceCount, String> {
+    let mut count = SliceCount::Lines(10);
+    if let Some(num) = parsed.dash_number() {
+        count = match num.parse::<usize>() {
+            Ok(n) => SliceCount::Lines(n),
+            Err(_) => return Err(format!("invalid count '-{num}'")),
+        };
+    }
+    for (id, val) in parsed.occurrences() {
+        match (id, val) {
+            ("lines", ParsedValue::Str(v)) => count = parse_slice_line_count(is_head, v)?,
+            ("bytes", ParsedValue::Usize(n)) => count = SliceCount::Bytes(*n),
+            _ => {}
+        }
+    }
+    Ok(count)
+}
+
+/// Whether `-n 0` or `-c 0` asks for nothing, so that the input stays as it is.
+pub(super) fn wants_nothing(parsed: &crate::args::ParsedArgs, is_head: bool) -> bool {
+    let count = slice_count(parsed, is_head);
+    matches!(count, Ok(SliceCount::Lines(0) | SliceCount::Bytes(0)))
 }
 
 fn execute_head_or_tail(
@@ -1075,7 +1167,7 @@ fn try_tail_seek_regular_file(
                 Err(code) => Some(code),
             }
         }
-        SliceCount::FromLine(_) => None,
+        SliceCount::FromLine(_) | SliceCount::ExceptLast(_) => None,
     }
 }
 
@@ -1105,29 +1197,13 @@ pub(super) fn run_head_or_tail_sync(
         }
     };
 
-    let mut count = SliceCount::Lines(10);
-    if let Some(num) = parsed.dash_number() {
-        match num.parse::<usize>() {
-            Ok(n) => count = SliceCount::Lines(n),
-            Err(_) => {
-                let _ = stderr.write_line(&format!("{cmd_name}: invalid count '-{num}'"));
-                return 1;
-            }
+    let count = match slice_count(&parsed, is_head) {
+        Ok(count) => count,
+        Err(msg) => {
+            let _ = stderr.write_line(&format!("{cmd_name}: {msg}"));
+            return 1;
         }
-    }
-    for (id, val) in parsed.occurrences() {
-        match (id, val) {
-            ("lines", ParsedValue::Str(v)) => match parse_slice_line_count(is_head, v) {
-                Ok(c) => count = c,
-                Err(msg) => {
-                    let _ = stderr.write_line(&format!("{cmd_name}: {msg}"));
-                    return 1;
-                }
-            },
-            ("bytes", ParsedValue::Usize(n)) => count = SliceCount::Bytes(*n),
-            _ => {}
-        }
-    }
+    };
 
     let quiet = parsed.has("quiet");
     let verbose = parsed.has("verbose");
@@ -1144,6 +1220,14 @@ pub(super) fn run_head_or_tail_sync(
             return 124;
         }
         let mut wrote_header = false;
+        let stdin_start_pos: Option<u64> = if is_head && path_str == "-" {
+            match &stdin {
+                ShellPipeReader::StdFile(f) => (&*f).stream_position().ok(),
+                ShellPipeReader::OsPipe(_) => None,
+            }
+        } else {
+            None
+        };
         let mut reader: Box<dyn BufRead> = if path_str == "-" {
             Box::new(BufReader::with_capacity(64 * 1024, PipeReadAdapter(stdin.clone())))
         } else if is_null_device(path_str) {
@@ -1211,6 +1295,8 @@ pub(super) fn run_head_or_tail_sync(
         match (&count, is_head) {
             (SliceCount::Lines(n), true) => {
                 let mut line = Vec::new();
+                let mut consumed: u64 = 0;
+                let mut read_ok = true;
                 for _ in 0..*n {
                     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                         return 124;
@@ -1218,19 +1304,28 @@ pub(super) fn run_head_or_tail_sync(
                     line.clear();
                     match reader.read_until(b'\n', &mut line) {
                         Ok(0) => break,
-                        Ok(_) => {
+                        Ok(got) => {
+                            consumed += got as u64;
                             let _ = stdout.write_all(&line);
                         }
                         Err(e) => {
                             let _ = stderr.write_line(&format!("{cmd_name}: {e}"));
                             exit_code = 1;
+                            read_ok = false;
                             break;
                         }
+                    }
+                }
+                if read_ok {
+                    if let (Some(sp), ShellPipeReader::StdFile(f)) = (stdin_start_pos, &stdin) {
+                        let _ = (&*f).seek(SeekFrom::Start(sp + consumed));
                     }
                 }
             }
             (SliceCount::Bytes(n), true) => {
                 let mut remaining = *n;
+                let mut consumed: u64 = 0;
+                let mut read_ok = true;
                 let mut buf = [0u8; 8192];
                 while remaining > 0 {
                     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
@@ -1240,18 +1335,39 @@ pub(super) fn run_head_or_tail_sync(
                     match reader.read(&mut buf[..to_read]) {
                         Ok(0) => break,
                         Ok(got) => {
+                            consumed += got as u64;
                             let _ = stdout.write_all(&buf[..got]);
                             remaining -= got;
                         }
                         Err(e) => {
                             let _ = stderr.write_line(&format!("{cmd_name}: {e}"));
                             exit_code = 1;
+                            read_ok = false;
                             break;
                         }
                     }
                 }
+                if read_ok {
+                    if let (Some(sp), ShellPipeReader::StdFile(f)) = (stdin_start_pos, &stdin) {
+                        let _ = (&*f).seek(SeekFrom::Start(sp + consumed));
+                    }
+                }
             }
-            (SliceCount::Lines(n), false) => {
+            (SliceCount::ExceptLast(0), true) => {
+                if let Err(code) = stream_file_tail_from(
+                    &mut reader,
+                    stdout,
+                    stderr,
+                    cmd_name,
+                    &ctx.stats.abort_flag,
+                ) {
+                    if code == 124 {
+                        return code;
+                    }
+                    exit_code = code;
+                }
+            }
+            (SliceCount::Lines(n), false) | (SliceCount::ExceptLast(n), true) => {
                 if *n == 0 {
                     continue;
                 }
@@ -1265,10 +1381,15 @@ pub(super) fn run_head_or_tail_sync(
                     match reader.read_until(b'\n', &mut line) {
                         Ok(0) => break,
                         Ok(_) => {
+                            let mut next = Vec::new();
                             if ring.len() == *n {
-                                ring.pop_front();
+                                next = ring.pop_front().unwrap();
+                                if is_head && stdout.write_all(&next).is_err() {
+                                    return exit_code;
+                                }
                             }
-                            ring.push_back(line.clone());
+                            ring.push_back(line);
+                            line = next;
                         }
                         Err(e) => {
                             let _ = stderr.write_line(&format!("{cmd_name}: {e}"));
@@ -1276,6 +1397,9 @@ pub(super) fn run_head_or_tail_sync(
                             break;
                         }
                     }
+                }
+                if is_head {
+                    continue;
                 }
                 for l in ring {
                     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
@@ -1339,7 +1463,7 @@ pub(super) fn run_head_or_tail_sync(
                 let _ = stdout.write_all(s1);
                 let _ = stdout.write_all(s2);
             }
-            (SliceCount::FromLine(_), true) => {}
+            (SliceCount::FromLine(_), true) | (SliceCount::ExceptLast(_), false) => unreachable!(),
         }
     }
 
@@ -1364,6 +1488,7 @@ pub(super) struct WcCommand {
 
 #[derive(Default, Clone, Copy)]
 struct WcCounts {
+    directory: bool,
     lines: usize,
     words: usize,
     bytes: usize,
@@ -1430,47 +1555,146 @@ pub(super) fn run_wc_sync(
     let mut exit_code = 0;
     let parallel = files.len() > 1 && files.iter().all(|f| f != "-");
     if parallel {
-        let n = std::thread::available_parallelism()
-            .map(|p| p.get())
-            .unwrap_or(4)
-            .min(files.len())
-            .max(1);
-        let mut loaded = Vec::new();
-        std::thread::scope(|scope| {
-            let mut jobs = Vec::new();
-            for c in files.chunks(files.len().div_ceil(n)) {
-                jobs.push(scope.spawn(|| {
-                    c.iter()
-                        .map(|f| -> Result<WcCounts, String> {
-                            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                                return Err("wc: aborted".to_string());
-                            }
-                            if is_null_device(f) {
-                                return Ok(WcCounts::default());
-                            }
-                            let full = ctx.resolve_path(cwd, f, PathAccess::Read)?;
-                            count_wc_file(
-                                &full,
-                                f,
-                                show_l,
-                                show_w,
-                                show_c,
-                                show_m,
-                                show_max,
-                                Some(&ctx.stats.abort_flag),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                }));
-            }
-            for job in jobs {
-                loaded.extend(job.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
-            }
-        });
+        let mut loaded: Vec<Result<WcCounts, String>> =
+            if !ctx.stats.ephemeral && show_l && !show_w && !show_m && !show_max {
+                // Fast batch path for `wc -l` / `wc -l -c`: resolve paths and query cached
+                // line counts in ONE lock-free pass (avoids spawning threads on cache hits!).
+                let resolved: Vec<Result<PathBuf, String>> = files
+                    .iter()
+                    .map(|f| ctx.resolve_path(cwd, f, PathAccess::Read))
+                    .collect();
+                let cached_hits = workspace_cache::global().batch_get_cached_line_counts(&resolved);
+                let mut out: Vec<Option<Result<WcCounts, String>>> = vec![None; files.len()];
+                let mut misses: Vec<usize> = Vec::new();
+                for (i, (res_path, hit)) in resolved.iter().zip(cached_hits).enumerate() {
+                    if is_null_device(&files[i]) {
+                        out[i] = Some(Ok(WcCounts::default()));
+                        continue;
+                    }
+                    match (res_path, hit) {
+                        (Err(msg), _) => out[i] = Some(Err(msg.clone())),
+                        (Ok(_), Some((lines, bytes))) => {
+                            out[i] = Some(Ok(WcCounts {
+                                lines,
+                                bytes,
+                                ..Default::default()
+                            }));
+                        }
+                        (Ok(_), None) => misses.push(i),
+                    }
+                }
+                if misses.len() >= 16 {
+                    let n = std::thread::available_parallelism()
+                        .map(|p| p.get())
+                        .unwrap_or(4)
+                        .min(misses.len())
+                        .max(1);
+                    let mut miss_results: Vec<(usize, Result<WcCounts, String>)> =
+                        Vec::with_capacity(misses.len());
+                    std::thread::scope(|scope| {
+                        let mut jobs = Vec::new();
+                        for chunk in misses.chunks(misses.len().div_ceil(n)) {
+                            jobs.push(scope.spawn(|| {
+                                chunk
+                                    .iter()
+                                    .map(|&idx| {
+                                        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                                            return (idx, Err("wc: aborted".to_string()));
+                                        }
+                                        let full = resolved[idx].as_ref().unwrap();
+                                        let res = count_wc_file(
+                                            full,
+                                            &files[idx],
+                                            show_l,
+                                            show_w,
+                                            show_c,
+                                            show_m,
+                                            show_max,
+                                            false,
+                                            Some(&ctx.stats.abort_flag),
+                                        );
+                                        (idx, res)
+                                    })
+                                    .collect::<Vec<_>>()
+                            }));
+                        }
+                        for job in jobs {
+                            miss_results.extend(
+                                job.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+                            );
+                        }
+                    });
+                    for (idx, res) in miss_results {
+                        out[idx] = Some(res);
+                    }
+                } else {
+                    for idx in misses {
+                        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                            out[idx] = Some(Err("wc: aborted".to_string()));
+                            continue;
+                        }
+                        let full = resolved[idx].as_ref().unwrap();
+                        out[idx] = Some(count_wc_file(
+                            full,
+                            &files[idx],
+                            show_l,
+                            show_w,
+                            show_c,
+                            show_m,
+                            show_max,
+                            false,
+                            Some(&ctx.stats.abort_flag),
+                        ));
+                    }
+                }
+                out.into_iter()
+                    .map(|o| o.unwrap_or_else(|| Err("wc: internal error".to_string())))
+                    .collect()
+            } else {
+                let n = std::thread::available_parallelism()
+                    .map(|p| p.get())
+                    .unwrap_or(4)
+                    .min(files.len())
+                    .max(1);
+                let mut acc = Vec::new();
+                std::thread::scope(|scope| {
+                    let mut jobs = Vec::new();
+                    for c in files.chunks(files.len().div_ceil(n)) {
+                        jobs.push(scope.spawn(|| {
+                            c.iter()
+                                .map(|f| -> Result<WcCounts, String> {
+                                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                                        return Err("wc: aborted".to_string());
+                                    }
+                                    if is_null_device(f) {
+                                        return Ok(WcCounts::default());
+                                    }
+                                    let full = ctx.resolve_path(cwd, f, PathAccess::Read)?;
+                                    count_wc_file(
+                                        &full,
+                                        f,
+                                        show_l,
+                                        show_w,
+                                        show_c,
+                                        show_m,
+                                        show_max,
+                                        !ctx.stats.ephemeral,
+                                        Some(&ctx.stats.abort_flag),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        }));
+                    }
+                    for job in jobs {
+                        acc.extend(job.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+                    }
+                });
+                acc
+            };
         if ctx.stats.abort_flag.load(Ordering::Relaxed) {
             return 124;
         }
-        for (f, res) in files.iter().zip(loaded) {
+        for (f, res) in files.iter().zip(loaded.drain(..)) {
             match res {
                 Ok(c) => {
                     total.lines += c.lines;
@@ -1529,6 +1753,7 @@ pub(super) fn run_wc_sync(
                     show_c,
                     show_m,
                     show_max,
+                    !ctx.stats.ephemeral,
                     Some(&ctx.stats.abort_flag),
                 ) {
                     Ok(c) => c,
@@ -1551,14 +1776,35 @@ pub(super) fn run_wc_sync(
         }
     }
 
-    let multi = rows.len() > 1;
+    let multi = files.len() > 1;
     let only_one_metric = [show_l, show_w, show_c, show_m, show_max]
         .iter()
         .filter(|&&b| b)
         .count()
         == 1;
+    // Like GNU `wc`: every column is as wide as the total size of the files, and at least 7
+    // when an input is not a regular file and has no size to look up.
+    let has_unsized_input = rows.iter().any(|(counts, _)| counts.directory)
+        || files.iter().any(|f| match f.as_str() {
+            "-" => !matches!(&stdin, ShellPipeReader::StdFile(file)
+            if file.metadata().is_ok_and(|m| m.is_file())),
+            f => is_null_device(f),
+        });
+    let width = if !multi && only_one_metric {
+        1
+    } else {
+        let digits = total.bytes.to_string().len();
+        digits.max(if has_unsized_input { 7 } else { 1 })
+    };
 
     for (counts, name) in &rows {
+        if counts.directory {
+            let _ = stderr.write_line(&format!(
+                "wc: {}: Is a directory",
+                name.as_deref().unwrap_or_default()
+            ));
+            exit_code = 1;
+        }
         let line = format_wc_row(
             *counts,
             name.as_deref(),
@@ -1567,12 +1813,21 @@ pub(super) fn run_wc_sync(
             show_c,
             show_m,
             show_max,
-            only_one_metric && name.is_none(),
+            width,
         );
         let _ = stdout.write_line(&line);
     }
     if multi {
-        let line = format_wc_row(total, Some("total"), show_l, show_w, show_c, show_m, show_max, false);
+        let line = format_wc_row(
+            total,
+            Some("total"),
+            show_l,
+            show_w,
+            show_c,
+            show_m,
+            show_max,
+            width,
+        );
         let _ = stdout.write_line(&line);
     }
 
@@ -1751,6 +2006,7 @@ fn count_wc_file(
     need_bytes: bool,
     need_chars: bool,
     need_max: bool,
+    allow_index_cache: bool,
     abort_flag: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<WcCounts, String> {
     if need_bytes && !need_lines && !need_words && !need_chars && !need_max {
@@ -1763,11 +2019,29 @@ fn count_wc_file(
             }
         }
     }
+    if allow_index_cache && need_lines && !need_words && !need_chars && !need_max {
+        if let Some((lines, bytes)) = workspace_cache::global().get_cached_line_count(full) {
+            return Ok(WcCounts {
+                lines,
+                bytes,
+                ..Default::default()
+            });
+        }
+    }
     if let Some(cached) = workspace_cache::global().get_cached_bytes(full) {
         return count_wc(&cached, need_words, need_chars, need_max, abort_flag)
             .ok_or_else(|| "wc: aborted".to_string());
     }
-    let mut file = File::open(full).map_err(|e| format!("wc: {display}: {e}"))?;
+    let mut file = match File::open(full) {
+        Ok(file) => file,
+        Err(_) if full.is_dir() => {
+            return Ok(WcCounts {
+                directory: true,
+                ..Default::default()
+            })
+        }
+        Err(e) => return Err(format!("wc: {display}: {e}")),
+    };
     count_wc_reader(&mut file, display, need_words, need_chars, need_max, abort_flag)?
         .ok_or_else(|| "wc: aborted".to_string())
 }
@@ -1801,7 +2075,7 @@ fn format_wc_row(
     show_c: bool,
     show_m: bool,
     show_max: bool,
-    compact_single: bool,
+    width: usize,
 ) -> String {
     let mut vals = Vec::new();
     if show_l {
@@ -1819,12 +2093,9 @@ fn format_wc_row(
     if show_max {
         vals.push(c.max_line);
     }
-    if compact_single && vals.len() == 1 {
-        return vals[0].to_string();
-    }
     let mut out = vals
         .iter()
-        .map(|v| format!("{v:>7}"))
+        .map(|v| format!("{v:>width$}"))
         .collect::<Vec<_>>()
         .join(" ");
     if let Some(n) = name {
@@ -2095,6 +2366,16 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         }
         let meta = match fs::symlink_metadata(&clean) {
             Ok(m) => m,
+            // An unmatched wildcard remains literal after shell expansion.
+            // Windows reports an invalid name for it, rather than NotFound.
+            Err(e)
+                if force
+                    && e.raw_os_error()
+                        == Some(windows_sys::Win32::Foundation::ERROR_INVALID_NAME as i32)
+                    && raw.contains(['*', '?']) =>
+            {
+                continue;
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if !force {
                     err.push_str(&format!("rm: {raw}: No such file or directory\n"));
@@ -2573,7 +2854,33 @@ fn copy_dir_recursive(src: &Path, dst: &Path, root: Option<&Path>) -> io::Result
     Ok(())
 }
 
-const MV_FLAGS: &[FlagSpec] = &[FlagSpec::flag("force", Some('f'), Some("force"))];
+const MV_FLAGS: &[FlagSpec] = &[
+    FlagSpec::flag("force", Some('f'), Some("force")),
+    FlagSpec::flag("no_clobber", Some('n'), Some("no-clobber")),
+];
+
+/// Let the filesystem enforce -n. Checking first and then calling fs::rename
+/// would overwrite a file another process created after the check.
+fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let wide = |p: &Path| -> io::Result<Vec<u16>> {
+        let mut buf: Vec<u16> = p.as_os_str().encode_wide().collect();
+        if buf.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        buf.push(0);
+        Ok(buf)
+    };
+    let (src, dst) = (wide(src)?, wide(dst)?);
+    // SAFETY: both buffers are NUL terminated and live for the call. Zero
+    // flags disallow replacement and a non-atomic cross-volume copy.
+    if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 pub(super) struct GuardedMvCommand {
     pub ctx: ExecCtx,
@@ -2584,7 +2891,9 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         Ok(p) => p,
         Err(msg) => return (1, String::new(), format!("{msg}\n")),
     };
-    let force = parsed.has("force");
+    let mode = parsed.last_of(&["force", "no_clobber"]);
+    let force = mode == Some("force");
+    let no_clobber = mode == Some("no_clobber");
     let mut paths = parsed.into_positionals();
     if paths.len() < 2 {
         return (1, String::new(), "mv: missing file operand\n".to_string());
@@ -2741,7 +3050,18 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             workspace_cache::global().unwatch_root(&canon_src);
         }
         workspace_cache::global().invalidate_file_mutation(&canon_src, true);
-        let rename_res = match fs::rename(&src, &target) {
+        let result = if no_clobber {
+            rename_no_replace(&src, &target)
+        } else {
+            fs::rename(&src, &target)
+        };
+        let rename_res = match result {
+            Err(e)
+                if no_clobber && e.kind() == io::ErrorKind::AlreadyExists && src_meta.is_ok() =>
+            {
+                continue;
+            }
+            Err(e) if no_clobber => Err(e),
             Ok(()) => Ok(()),
             Err(e) if force && e.kind() == io::ErrorKind::PermissionDenied => {
                 if let Ok(tmeta) = fs::symlink_metadata(&target) {
@@ -2810,6 +3130,79 @@ mod tests {
 
     fn args(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn replay_wc_directory_in_glob() {
+        let dir = temp_dir("wcdir");
+        fs::create_dir_all(dir.join("q/dir")).unwrap();
+        fs::create_dir(dir.join("s")).unwrap();
+        fs::write(dir.join("q/g.txt"), "alpha\n").unwrap();
+        let cwd = dir.join("s").to_string_lossy().into_owned();
+        let r = crate::shell::run_command("wc -l ../q/*", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 1);
+        assert_eq!(r.stderr, "wc: ../q/dir: Is a directory\n");
+        assert_eq!(
+            r.stdout,
+            "      0 ../q/dir\n      1 ../q/g.txt\n      1 total\n"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn replay_mixed_cat_output_preserves_redirect_bytes() {
+        let dir = temp_dir("mixed_cat");
+        let log = b"\xff\xfeh\0i\0\n\0";
+        let tail = b"status\n";
+        fs::write(dir.join("log"), log).unwrap();
+        fs::write(dir.join("tail"), tail).unwrap();
+        let cwd = dir.to_string_lossy();
+        let r = crate::shell::run_command("cat log tail > combined", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(
+            fs::read(dir.join("combined")).unwrap(),
+            [log.as_slice(), tail].concat()
+        );
+        for cmd in ["cat log tail", "cat log; head -c 900 tail"] {
+            let r = crate::shell::run_command(cmd, Some(&cwd), None)
+                .await
+                .unwrap();
+            assert_eq!(r.stdout, "hi\nstatus\n", "{cmd}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mv_no_clobber_preserves_collisions_and_obeys_the_last_option() {
+        let dir = canonicalize_clean(&temp_dir("mv_no_clobber")).unwrap();
+        let ctx = fs_ctx(Some(dir.clone()));
+        let move_one = |flags, from, to| run_mv_sync(&args(&[flags, "--", from, to]), &dir, &ctx);
+        fs::create_dir(dir.join("out")).unwrap();
+        fs::write(dir.join("a b"), b"first").unwrap();
+        assert_eq!(
+            move_one("-n", "a b", "out"),
+            (0, String::new(), String::new())
+        );
+        assert!(!dir.join("a b").exists());
+        fs::write(dir.join("a b"), b"second").unwrap();
+        for flag in ["-n", "--no-clobber", "-fn"] {
+            assert_eq!(
+                move_one(flag, "a b", "out"),
+                (0, String::new(), String::new())
+            );
+            assert_eq!(fs::read(dir.join("a b")).unwrap(), b"second");
+            assert_eq!(fs::read(dir.join("out/a b")).unwrap(), b"first");
+        }
+        assert_ne!(move_one("-n", "absent", "out/a b").0, 0);
+        assert_ne!(move_one("-n", "a b", "../escape").0, 0);
+        assert_eq!(move_one("-nf", "a b", "out").0, 0);
+        assert_eq!(fs::read(dir.join("out/a b")).unwrap(), b"second");
+        assert!(!dir.join("a b").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2901,6 +3294,95 @@ mod tests {
 
         let future = UNIX_EPOCH + std::time::Duration::from_secs((now + 86_400) as u64);
         assert!(!format_ls_mtime(future, now).contains(':'));
+    }
+
+    #[tokio::test]
+    async fn negative_head_omits_the_trailing_lines_per_input() {
+        let dir = temp_dir("negative_head");
+        fs::write(dir.join("a"), "one\n\ntwo").unwrap();
+        fs::write(dir.join("b"), "three\nfour\n").unwrap();
+        let cwd = dir.to_string_lossy();
+        for (cmd, want) in [
+            ("head -n -1 a", "one\n\n"),
+            ("head --lines=-0 b", "three\nfour\n"),
+            ("head -n -4 a", ""),
+            ("head -n -3 a", ""),
+            ("head -qn -1 a b", "one\n\nthree\n"),
+            ("cat a | head -n -2", "one\n"),
+            ("head -2 b", "three\nfour\n"),
+        ] {
+            let r = crate::shell::run_command(cmd, Some(&cwd), None)
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout, want, "{cmd}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ls_missing_operand_exits_two_and_lists_remaining_files() {
+        let dir = temp_dir("missing_ls");
+        fs::write(dir.join("present"), "").unwrap();
+        let cwd = dir.to_string_lossy();
+        for cmd in ["ls absent", "ls absent present", "ls present absent"] {
+            let r = crate::shell::run_command(cmd, Some(&cwd), None)
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 2, "{cmd}: {}", r.stderr);
+            assert!(r.stderr.contains("absent"));
+            assert_eq!(
+                r.stdout,
+                if cmd.contains("present") {
+                    "present\n"
+                } else {
+                    ""
+                }
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ls_directory_operand_keeps_its_spelling_unless_classified() {
+        let dir = temp_dir("ls_operand");
+        fs::create_dir_all(dir.join("x/y")).unwrap();
+        let cwd = dir.to_string_lossy();
+        for (cmd, want) in [
+            ("ls -d x/y", "x/y\n"),
+            ("ls -d x/y/", "x/y/\n"),
+            ("ls -dF x/y", "x/y/\n"),
+        ] {
+            let r = crate::shell::run_command(cmd, Some(&cwd), None)
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout, want, "{cmd}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn forced_rm_accepts_unmatched_patterns_only() {
+        let dir = temp_dir("rm_unmatched");
+        fs::write(dir.join("keep.txt"), "keep").unwrap();
+        let cwd = dir.to_string_lossy();
+        for cmd in [
+            "rm -f *.missing",
+            "rm -f '?.missing'",
+            "true; rm -f *.missing",
+        ] {
+            let r = crate::shell::run_command(cmd, Some(&cwd), None)
+                .await
+                .unwrap();
+            assert_eq!((r.exit_code, r.stderr.as_str()), (0, ""), "{cmd}");
+        }
+        let r = crate::shell::run_command("rm *.missing", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_ne!(r.exit_code, 0);
+        assert_eq!(fs::read(dir.join("keep.txt")).unwrap(), b"keep");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
