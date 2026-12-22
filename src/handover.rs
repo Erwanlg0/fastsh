@@ -120,11 +120,15 @@ pub(crate) async fn run(
         }
         First::Cancelled => false,
         First::Deadline => match host.sessions.adopt(&output, &cancel, label) {
-            Some(id) => {
+            Some(adopted) => {
                 unowned.0 = None;
-                let (text, dropped) = output.take_text();
                 host.sessions.follow(output, cancel, task);
-                return Ok(unfinished(&id, text, dropped, start.elapsed()));
+                return Ok(unfinished(
+                    &adopted.id,
+                    adopted.text,
+                    adopted.dropped,
+                    start.elapsed(),
+                ));
             }
             None => true,
         },

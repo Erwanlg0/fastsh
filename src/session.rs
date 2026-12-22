@@ -574,6 +574,13 @@ type CommandLabel = (String, Option<String>);
 
 /// The output of a running command in the form that sessions read.
 #[derive(Clone)]
+/// Snapshot returned when a running command is adopted as a session.
+pub(crate) struct AdoptedSession {
+    pub(crate) id: String,
+    pub(crate) text: String,
+    pub(crate) dropped: u64,
+}
+
 pub(crate) struct RunningOutput(Arc<(Mutex<SessionOutputState>, Condvar)>);
 
 impl RunningOutput {
@@ -597,6 +604,7 @@ impl RunningOutput {
     /// The output so far, and how many bytes before it were dropped.
     pub(crate) fn take_text(&self) -> (String, u64) {
         let mut state = lock_unpoisoned(&self.0 .0);
+        state.last_read = Some(Instant::now());
         let dropped = state.base_offset;
         // A line that is just being written belongs to the rest.
         let whole = match state.open_line {
@@ -975,17 +983,16 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Registers a command that is still running and returns its new session id, or `None` when
-    /// every session slot is taken.
+    /// Registers a command that is still running and returns its new session id together with the
+    /// initial output drained before publication, or `None` when every session slot is taken.
     pub(crate) fn adopt(
         &self,
         output: &RunningOutput,
         cancel: &CancelHandle,
         label: CommandLabel,
-    ) -> Option<String> {
+    ) -> Option<AdoptedSession> {
         self.ensure_capacity_before_spawn().ok()?;
         let shutdown_event = Arc::new(runner_win::create_manual_reset_event().ok()?);
-        lock_unpoisoned(&output.0 .0).last_read = Some(Instant::now());
         let session = Session {
             pid: 0,
             job: None,
@@ -1004,9 +1011,12 @@ impl SessionManager {
         if sessions.len() >= self.max_sessions {
             return None;
         }
+        // Drain initial bytes while holding `self.sessions` and before inserting the session so a
+        // concurrent reader cannot race with the handover prefix.
+        let (text, dropped) = output.take_text();
         let id = format!("s{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         sessions.insert(id.clone(), session);
-        Some(id)
+        Some(AdoptedSession { id, text, dropped })
     }
 
     /// Reports the end of an adopted command to its session, and ends it when nobody reads it.
@@ -5911,5 +5921,42 @@ mod tests {
         guard.push_stream(Stream::Stderr, b"done\n", MAX_SESSION_BUF_BYTES);
         guard.end_stream(Stream::Stdout);
         assert_eq!(guard.drain_string(), "50 %done\n");
+    }
+
+    #[test]
+    fn adopt_drains_initial_output_before_publishing_and_leaves_buffer_untouched_when_full() {
+        let output = RunningOutput::new();
+        lock_unpoisoned(&output.0 .0).push_stream(
+            Stream::Stdout,
+            b"prefix line\n",
+            runner_win::MAX_PIPE_CAPTURE_BYTES,
+        );
+        let cancel = CancelHandle::new();
+        let label: CommandLabel = ("echo hi".to_string(), None);
+
+        // Fill the single available slot; a second adopt must fail without draining output.
+        let full = SessionManager::with_max_sessions(1);
+        let filler = RunningOutput::new();
+        assert!(full.adopt(&filler, &cancel, label.clone()).is_some());
+        assert!(full.adopt(&output, &cancel, label.clone()).is_none());
+        let buf_bytes: Vec<u8> = lock_unpoisoned(&output.0 .0).buf.iter().copied().collect();
+        assert_eq!(buf_bytes, b"prefix line\n");
+
+        // With capacity, adopt drains the initial prefix atomically before inserting the session.
+        let mgr = SessionManager::with_max_sessions(2);
+        let adopted = mgr.adopt(&output, &cancel, label).expect("adopt succeeds");
+        assert_eq!(adopted.text, "prefix line\n");
+        assert_eq!(adopted.dropped, 0);
+        // Immediate session read sees only bytes written after adoption, never the drained prefix.
+        lock_unpoisoned(&output.0 .0).push_stream(
+            Stream::Stdout,
+            b"after adopt\n",
+            runner_win::MAX_PIPE_CAPTURE_BYTES,
+        );
+        let read = mgr
+            .read_opts(&adopted.id, None, None, Some(100))
+            .expect("read succeeds");
+        assert!(read.contains("after adopt\n"), "{read}");
+        assert!(!read.contains("prefix line"), "{read}");
     }
 }
