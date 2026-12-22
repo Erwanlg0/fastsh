@@ -16039,4 +16039,43 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn sourced_file_respects_1mib_read_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "fastsh_plan_source_cap_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let exact = dir.join("exact_1mib.sh");
+        let over = dir.join("over_1mib.sh");
+        let mut exact_bytes = vec![b'#'; 1024 * 1024];
+        exact_bytes[1024 * 1024 - 1] = b'\n';
+        std::fs::write(&exact, &exact_bytes).unwrap();
+        let mut over_bytes = exact_bytes;
+        over_bytes.push(b'\n');
+        std::fs::write(&over, &over_bytes).unwrap();
+
+        let env = std::collections::HashMap::new();
+        let inspect = |script: &str| {
+            let stmts = super::parse_script(script).unwrap();
+            let mut check = super::Preflight::new(&env, &dir);
+            check.sequence(&stmts);
+            check.issue
+        };
+
+        assert!(
+            inspect("source exact_1mib.sh").is_none(),
+            "file of exactly 1 MiB should be pre-read without fallback"
+        );
+        let over_issue = inspect("source over_1mib.sh").expect("file > 1 MiB should trigger cap");
+        assert!(
+            over_issue.contains("cannot be read before the script starts"),
+            "{over_issue}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
