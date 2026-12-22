@@ -3946,6 +3946,8 @@ impl<'a> Preflight<'a> {
     }
 
     fn sourced_file(&mut self, word: Option<&str>) {
+        // Bound planner pre-reads so sourcing a huge or unbounded file cannot exhaust memory.
+        const MAX_SOURCED_PLAN_BYTES: u64 = 1024 * 1024;
         let file = word.and_then(unquote_static_literal);
         let path = file.and_then(|f| {
             let known = super::fence::normalize_windows_path(&f).is_absolute();
@@ -3957,7 +3959,16 @@ impl<'a> Preflight<'a> {
                 return; // Blocked with its own message when the script gets there.
             }
         }
-        match path.and_then(|p| std::fs::read(p).ok()) {
+        let read_capped = |p: PathBuf| -> Option<Vec<u8>> {
+            use std::io::Read as _;
+            let f = std::fs::File::open(p).ok()?;
+            let mut bytes = Vec::new();
+            f.take(MAX_SOURCED_PLAN_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            (bytes.len() as u64 <= MAX_SOURCED_PLAN_BYTES).then_some(bytes)
+        };
+        match path.and_then(read_capped) {
             Some(bytes) => {
                 let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
                 self.moves |= changes_folder(&text);
@@ -4040,23 +4051,45 @@ fn run_in_git_bash(
 ) -> Result<i32, String> {
     use std::os::windows::fs::OpenOptionsExt as _;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE, FILE_SHARE_READ,
     };
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "fastsh-{}-{}.sh",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
     let failed = |e: std::io::Error| format!("cannot hand the script to Git Bash: {e}");
-    // Windows removes the file when this handle closes, even if fastsh is killed.
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-        .open(&path)
-        .map_err(failed)?;
+    let temp_dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let (path, mut file) = {
+        let mut created = None;
+        for attempt in 0..16u32 {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let candidate = temp_dir.join(format!(
+                "fastsh-{pid}-{}-{stamp:x}.sh",
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            // Windows removes the file when this handle closes, even if fastsh is killed.
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    created = Some((candidate, f));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 15 => continue,
+                Err(e) => return Err(failed(e)),
+            }
+        }
+        created.ok_or_else(|| {
+            failed(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate unique temporary script path",
+            ))
+        })?
+    };
     file.write_all(script.replace("\r\n", "\n").as_bytes())
         .map_err(failed)?;
     let args = [OsString::from(path.to_string_lossy().replace('\\', "/"))];
