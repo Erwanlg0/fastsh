@@ -1080,8 +1080,10 @@ fn launch_powershell(script: &str, pwsh: Option<PathBuf>) -> Result<Launch, Stri
         "$ProgressPreference='SilentlyContinue';\
          try{{[Console]::OutputEncoding=$OutputEncoding=[Text.UTF8Encoding]::new($false)}}catch{{}};\
          $fastsh_ok=$true;\
-         try{{$fastsh_text={source};$null=[ScriptBlock]::Create($fastsh_text);\
-         $fastsh_run=[ScriptBlock]::Create($fastsh_text+\"`n`$fastsh_ok=`$?\")}}\
+         try{{$fastsh_text={source};$fastsh_sb=[ScriptBlock]::Create($fastsh_text);\
+         if($fastsh_sb.Ast.ParamBlock -or $fastsh_sb.Ast.UsingStatements.Count -or $fastsh_sb.Ast.BeginBlock -or $fastsh_sb.Ast.ProcessBlock -or $fastsh_sb.Ast.DynamicParamBlock){{\
+         $fastsh_run=[ScriptBlock]::Create($fastsh_text+\"`n`$fastsh_ok=`$?\")}}else{{\
+         $fastsh_run=[ScriptBlock]::Create(\"try{{\"+$fastsh_text+\"`n}}finally{{`$fastsh_ok=`$?}}\")}}}}\
          catch{{[Console]::Error.WriteLine($_.Exception.GetBaseException().Message);exit 1}};\
          {feed}. $fastsh_run|Out-Default;\
          if($LASTEXITCODE){{exit $LASTEXITCODE}};if(!$fastsh_ok){{exit 1}};exit 0"
@@ -1601,6 +1603,8 @@ mod tests {
             ("Get-ChildItem a.txt | Select-Object Name; cmd.exe /c exit 7", 7, "a.txt", ""),
             ("Get-Content a.txt; cmd.exe /c exit 3", 3, "hello", ""),
             ("Get-Content missing.txt", 1, "", "Get-Content"),
+            ("Get-Content missing.txt; return", 1, "", "Get-Content"),
+            ("Get-Content a.txt; return", 0, "hello", ""),
             ("throw 'boom'; $x = 1", 1, "", "boom"),
             (
                 "Get-Date | Out-Null; New-Item b.txt | Out-Null; if () { 1 }",
