@@ -1081,7 +1081,8 @@ fn launch_powershell(script: &str, pwsh: Option<PathBuf>) -> Result<Launch, Stri
          try{{[Console]::OutputEncoding=$OutputEncoding=[Text.UTF8Encoding]::new($false)}}catch{{}};\
          $fastsh_ok=$true;\
          try{{$fastsh_text={source};$fastsh_sb=[ScriptBlock]::Create($fastsh_text);\
-         if($fastsh_sb.Ast.ParamBlock -or $fastsh_sb.Ast.UsingStatements.Count -or $fastsh_sb.Ast.BeginBlock -or $fastsh_sb.Ast.ProcessBlock -or $fastsh_sb.Ast.DynamicParamBlock){{\
+         if($fastsh_sb.Ast.BeginBlock -or $fastsh_sb.Ast.ProcessBlock -or $fastsh_sb.Ast.DynamicParamBlock -or ($fastsh_sb.Ast.EndBlock -and !$fastsh_sb.Ast.EndBlock.Unnamed)){{\
+         $fastsh_run=$fastsh_sb}}elseif($fastsh_sb.Ast.ParamBlock -or $fastsh_sb.Ast.UsingStatements.Count){{\
          $fastsh_run=[ScriptBlock]::Create($fastsh_text+\"`n`$fastsh_ok=`$?\")}}else{{\
          $fastsh_run=[ScriptBlock]::Create(\"try{{\"+$fastsh_text+\"`n}}finally{{`$fastsh_ok=`$?}}\")}}}}\
          catch{{[Console]::Error.WriteLine($_.Exception.GetBaseException().Message);exit 1}};\
@@ -1605,6 +1606,7 @@ mod tests {
             ("Get-Content missing.txt", 1, "", "Get-Content"),
             ("Get-Content missing.txt; return", 1, "", "Get-Content"),
             ("Get-Content a.txt; return", 0, "hello", ""),
+            ("end { Write-Output hi }", 0, "hi", ""),
             ("throw 'boom'; $x = 1", 1, "", "boom"),
             (
                 "Get-Date | Out-Null; New-Item b.txt | Out-Null; if () { 1 }",

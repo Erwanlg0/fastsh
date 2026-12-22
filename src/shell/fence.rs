@@ -954,6 +954,15 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let spill_file = std::env::temp_dir().join(format!(
+            "fastsh_fence_spill_{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&spill_file, b"spill content").unwrap();
+        let spill_id = crate::ledger::register_spill(spill_file.clone())
+            .expect("spill handle registration succeeds");
+        let token = format!("@{spill_id}");
+
         let ctx = ExecCtx {
             stats: Arc::new(ExecStats::default()),
             root: Some(dir.clone()),
@@ -961,30 +970,38 @@ mod tests {
             allowed_read_files: Arc::new(Vec::new()),
         };
 
-        // Without a local `@1` file, `@1` still resolves as a spill handle (unknown / read-only).
+        // Without a local `@N` file, an unregistered handle fails as unknown, and a live handle
+        // resolves to the spill file for reads while remaining read-only for unlinks/writes.
         assert!(ctx
-            .resolve_path(&dir, "@1", PathAccess::Read)
+            .resolve_path(&dir, "@999999999", PathAccess::Read)
             .unwrap_err()
             .contains("unknown spill handle"));
+        let resolved_spill = ctx.resolve_path(&dir, &token, PathAccess::Read).unwrap();
+        assert_eq!(
+            canonicalize_clean(&resolved_spill).unwrap(),
+            canonicalize_clean(&spill_file).unwrap()
+        );
         assert!(ctx
-            .resolve_path(&dir, "@1", PathAccess::Unlink)
+            .resolve_path(&dir, &token, PathAccess::Unlink)
             .unwrap_err()
             .contains("read-only"));
 
-        // Once a literal local file named `@1` exists, local resolution wins (still under --root).
-        let local = dir.join("@1");
+        // Once a literal local file named `@N` exists, local resolution beats even a live spill
+        // handle (still constrained by `--root`).
+        let local = dir.join(&token);
         std::fs::write(&local, b"local content").unwrap();
-        let read_path = ctx.resolve_path(&dir, "@1", PathAccess::Read).unwrap();
+        let read_path = ctx.resolve_path(&dir, &token, PathAccess::Read).unwrap();
         assert_eq!(
             canonicalize_clean(&read_path).unwrap(),
             canonicalize_clean(&local).unwrap()
         );
-        let unlink_path = ctx.resolve_path(&dir, "@1", PathAccess::Unlink).unwrap();
+        let unlink_path = ctx.resolve_path(&dir, &token, PathAccess::Unlink).unwrap();
         assert_eq!(
             canonicalize_clean(&unlink_path).unwrap(),
             canonicalize_clean(&local).unwrap()
         );
 
+        let _ = std::fs::remove_file(&spill_file);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -5055,7 +5055,7 @@ impl ShellCommand for FindCommand {
 pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
     let mut i = 0;
     let mut action = false;
-    let mut negated = false;
+    let mut pending_negation = false;
     while i < args.len() {
         let a = &args[i];
         if a.starts_with('-') || a == "!" {
@@ -5069,11 +5069,11 @@ pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
         }
         match args[i].as_str() {
             "!" | "-not" => {
-                negated = !negated;
+                pending_negation = true;
                 i += 1;
             }
             "-a" | "-and" => {
-                if negated {
+                if pending_negation {
                     return Some(format!(
                         "find: unsupported flag/expression '{}' after negation",
                         args[i]
@@ -5081,15 +5081,21 @@ pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
                 }
                 i += 1;
             }
+            "-maxdepth" | "-mindepth" => {
+                if pending_negation {
+                    return Some(format!("find: unsupported negated '{}'", args[i]));
+                }
+                i += 2;
+            }
             "-print" => {
-                if negated {
+                if pending_negation {
                     return Some("find: unsupported negated '-print'".to_string());
                 }
                 action = true;
                 i += 1;
             }
             "-print0" if i + 1 == args.len() => {
-                if negated {
+                if pending_negation {
                     return Some("find: unsupported negated '-print0'".to_string());
                 }
                 i += 1;
@@ -5097,13 +5103,12 @@ pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
             "-type" if args.get(i + 1).is_some_and(|v| find_types(v).is_none()) => {
                 return Some(format!("find: unsupported flag/expression '-type {}'", args[i + 1]));
             }
-            "-maxdepth" | "-mindepth" | "-type" | "-name" | "-iname" | "-path" | "-size"
-            | "-newermt" => {
-                negated = false;
+            "-type" | "-name" | "-iname" | "-path" | "-size" | "-newermt" => {
+                pending_negation = false;
                 i += 2;
             }
             "-exec" => {
-                if negated {
+                if pending_negation {
                     return Some("find: unsupported negated '-exec'".to_string());
                 }
                 action = true;
@@ -5116,7 +5121,7 @@ pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
             other => return Some(format!("find: unsupported flag/expression '{other}'")),
         }
     }
-    if negated {
+    if pending_negation {
         return Some("find: dangling negation '!'".to_string());
     }
     None
@@ -5278,6 +5283,7 @@ pub(super) fn run_find_raw_sync(
 
     let mut null_sep = false;
     let mut printed = false;
+    let mut pending_negation = false;
     let mut next_negated = false;
     while i < args.len() {
         let a = &args[i];
@@ -5286,21 +5292,26 @@ pub(super) fn run_find_raw_sync(
         }
         match a.as_str() {
             "!" | "-not" => {
+                pending_negation = true;
                 next_negated = !next_negated;
                 i += 1;
             }
             "-maxdepth" => {
+                if pending_negation {
+                    return Err("unsupported negated '-maxdepth'".to_string());
+                }
                 i += 1;
                 let v = args.get(i).ok_or("-maxdepth requires a value")?;
                 max_depth = Some(v.parse().map_err(|_| format!("invalid -maxdepth '{v}'"))?);
-                next_negated = false;
                 i += 1;
             }
             "-mindepth" => {
+                if pending_negation {
+                    return Err("unsupported negated '-mindepth'".to_string());
+                }
                 i += 1;
                 let v = args.get(i).ok_or("-mindepth requires a value")?;
                 min_depth = v.parse().map_err(|_| format!("invalid -mindepth '{v}'"))?;
-                next_negated = false;
                 i += 1;
             }
             "-type" => {
@@ -5308,6 +5319,7 @@ pub(super) fn run_find_raw_sync(
                 let v = args.get(i).ok_or("-type requires a value")?;
                 let kinds = find_types(v).ok_or_else(|| format!("unsupported -type '{v}'"))?;
                 type_filters.push((next_negated, kinds));
+                pending_negation = false;
                 next_negated = false;
                 i += 1;
             }
@@ -5317,6 +5329,7 @@ pub(super) fn run_find_raw_sync(
                 let pat =
                     glob::Pattern::new(v).map_err(|e| format!("invalid -name '{v}': {e}"))?;
                 name_filters.push((next_negated, false, pat));
+                pending_negation = false;
                 next_negated = false;
                 i += 1;
             }
@@ -5326,6 +5339,7 @@ pub(super) fn run_find_raw_sync(
                 let pat = glob::Pattern::new(&v.to_ascii_lowercase())
                     .map_err(|e| format!("invalid -iname '{v}': {e}"))?;
                 name_filters.push((next_negated, true, pat));
+                pending_negation = false;
                 next_negated = false;
                 i += 1;
             }
@@ -5334,6 +5348,7 @@ pub(super) fn run_find_raw_sync(
                 let v = args.get(i).ok_or("-path requires a pattern")?;
                 let pat = glob::Pattern::new(v).map_err(|e| format!("invalid -path '{v}': {e}"))?;
                 path_filters.push((next_negated, pat));
+                pending_negation = false;
                 next_negated = false;
                 i += 1;
             }
@@ -5341,6 +5356,7 @@ pub(super) fn run_find_raw_sync(
                 i += 1;
                 let v = args.get(i).ok_or("-size requires a value")?;
                 size_filters.push((next_negated, SizeFilter::parse(v)?));
+                pending_negation = false;
                 next_negated = false;
                 i += 1;
             }
@@ -5350,11 +5366,12 @@ pub(super) fn run_find_raw_sync(
                 let cutoff = parse_time_spec(v, SystemTime::now())
                     .map_err(|why| format!("invalid -newermt: {why}"))?;
                 newer_filters.push((next_negated, cutoff));
+                pending_negation = false;
                 next_negated = false;
                 i += 1;
             }
             "-exec" => {
-                if next_negated {
+                if pending_negation {
                     return Err("unsupported negated '-exec'".to_string());
                 }
                 i += 1;
@@ -5379,25 +5396,24 @@ pub(super) fn run_find_raw_sync(
                 }
                 let prog = cmd_parts.remove(0);
                 exec_cmd = Some((prog, cmd_parts, batch_plus));
-                next_negated = false;
                 i += 1;
             }
             "-print0" if i + 1 == args.len() => {
-                if next_negated {
+                if pending_negation {
                     return Err("unsupported negated '-print0'".to_string());
                 }
                 null_sep = true;
                 i += 1;
             }
             "-print" => {
-                if next_negated {
+                if pending_negation {
                     return Err("unsupported negated '-print'".to_string());
                 }
                 printed = true;
                 i += 1;
             }
             "-a" | "-and" => {
-                if next_negated {
+                if pending_negation {
                     return Err(format!("unexpected '{a}' after negation"));
                 }
                 i += 1;
@@ -5405,7 +5421,7 @@ pub(super) fn run_find_raw_sync(
             other => return Err(format!("unsupported expression '{other}'")),
         }
     }
-    if next_negated {
+    if pending_negation {
         return Err("expected expression after '!'".to_string());
     }
 
@@ -6862,11 +6878,18 @@ mod tests {
         for bad in [
             argv(&[".", "!", "-print"]),
             argv(&[".", "-not", "-print"]),
+            argv(&[".", "!", "!", "-print"]),
             argv(&[".", "!", "-print0"]),
+            argv(&[".", "!", "!", "-print0"]),
             argv(&[".", "!", "-exec", "echo", "{}", ";"]),
+            argv(&[".", "!", "!", "-exec", "echo", "{}", ";"]),
             argv(&[".", "!", "-a", "-type", "f"]),
             argv(&[".", "-not", "-and", "-type", "f"]),
+            argv(&[".", "!", "!", "-a", "-type", "f"]),
+            argv(&[".", "!", "-maxdepth", "1"]),
+            argv(&[".", "!", "!", "-mindepth", "0"]),
             argv(&[".", "!"]),
+            argv(&[".", "!", "!"]),
         ] {
             assert!(
                 check_find_unsupported_expr(&bad).is_some(),
