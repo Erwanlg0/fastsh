@@ -255,6 +255,18 @@ pub(super) fn format_echo_output_bytes(args: &[String]) -> Vec<u8> {
                             buf.push(val);
                         }
                     }
+                    kind @ (b'u' | b'U') => {
+                        i += 1;
+                        let max = if kind == b'u' { 4 } else { 8 };
+                        let digits = bytes[i..].iter().take(max);
+                        let count = digits.take_while(|b| b.is_ascii_hexdigit()).count();
+                        let value = u32::from_str_radix(&joined[i..i + count], 16);
+                        match value.ok().and_then(char::from_u32) {
+                            Some(c) => buf.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+                            None => buf.extend_from_slice(&bytes[i - 2..i + count]),
+                        }
+                        i += count;
+                    }
                     other => {
                         buf.push(b'\\');
                         buf.push(other);
@@ -1245,6 +1257,11 @@ pub(super) fn check_unsupported_flag_for_fallback(name: &str, args: &[String]) -
         ),
         "jq" => (crate::builtins_code::JQ_SPECS, ParseOptions::default()),
         "iconv" => (crate::encoding::ICONV_SPECS, ParseOptions::default()),
+        "cp" => (super::fs_ops::CP_FLAGS, ParseOptions::default()),
+        "mv" => (super::fs_ops::MV_FLAGS, ParseOptions::default()),
+        "rm" => (super::fs_ops::RM_FLAGS, ParseOptions::default()),
+        "mkdir" => (super::fs_ops::MKDIR_FLAGS, ParseOptions::default()),
+        "touch" => (crate::builtins_text::TOUCH_SPECS, ParseOptions::default()),
         "md5sum" | "sha1sum" | "sha256sum" | "sha384sum" | "sha512sum" => {
             (crate::hash_ops::HASH_FLAGS, ParseOptions::default())
         }
@@ -1261,6 +1278,12 @@ pub(super) fn check_unsupported_flag_for_fallback(name: &str, args: &[String]) -
         }
         Ok(parsed) if name == "stat" => crate::builtins_text::stat_unsupported_format(&parsed),
         Ok(_) if name == "jq" => crate::builtins_code::jq_unsupported_filter_reason(args),
+        Ok(parsed) if name == "touch" => crate::builtins_text::touch_unknown_date(&parsed),
+        Ok(parsed) if name == "sort" => {
+            let odd = |key: &&str| key.contains(['d', 'g', 'i', 'M', 'R']);
+            let key = parsed.strs("key").into_iter().find(odd)?;
+            Some(format!("sort: unsupported flag '-k {key}'"))
+        }
         _ => None,
     }
 }
@@ -1294,6 +1317,11 @@ fn is_unsupported_flag_fallback_allowed(name: &str, ctx: &ExecCtx) -> bool {
                 | "awk"
                 | "jq"
                 | "iconv"
+                | "cp"
+                | "mv"
+                | "rm"
+                | "mkdir"
+                | "touch"
                 | "md5sum"
                 | "sha1sum"
                 | "sha256sum"
@@ -3796,11 +3824,22 @@ fn eval_test_unary(op: &str, arg: &str, cwd: &Path, ctx: &ExecCtx) -> Result<boo
             let meta = std::fs::symlink_metadata(&resolved).ok();
             Ok(meta.is_some_and(|m| is_reparse_or_symlink(&m)))
         }
-        "-e" | "-f" | "-d" | "-s" | "-r" | "-w" | "-x" => {
-            let resolved = ctx.resolve_path(cwd, arg, PathAccess::Read)?;
-            let meta = std::fs::metadata(&resolved).ok();
+        // Nothing here is a terminal, and Windows has no such files or permission bits.
+        "-t" | "-b" | "-p" | "-S" | "-g" | "-u" | "-k" => Ok(false),
+        "-c" => Ok(super::fence::is_null_device(arg)),
+        _ if super::fence::is_null_device(arg) => {
+            Ok(matches!(op, "-e" | "-a" | "-O" | "-G" | "-r" | "-w"))
+        }
+        "-e" | "-a" | "-O" | "-G" | "-f" | "-d" | "-s" | "-r" | "-w" | "-x" => {
+            let mut resolved = ctx.resolve_path(cwd, arg, PathAccess::Read)?;
+            let mut meta = std::fs::metadata(&resolved).ok();
+            // As in Git Bash, `bin/tool` also means `bin/tool.exe`.
+            if meta.is_none() && resolved.extension().is_none() {
+                resolved.set_extension("exe");
+                meta = std::fs::metadata(&resolved).ok();
+            }
             Ok(match op {
-                "-e" => meta.is_some(),
+                "-e" | "-a" | "-O" | "-G" => meta.is_some(),
                 "-f" => meta.is_some_and(|m| m.is_file()),
                 "-d" => meta.is_some_and(|m| m.is_dir()),
                 "-s" => meta.is_some_and(|m| m.len() > 0),
@@ -3819,6 +3858,7 @@ fn eval_test_unary(op: &str, arg: &str, cwd: &Path, ctx: &ExecCtx) -> Result<boo
                                 "exe" | "cmd" | "bat" | "com" | "ps1" | "sh"
                             )
                         })
+                        || runner_win::first_line(&resolved).is_some()
                 }),
                 _ => unreachable!(),
             })
@@ -4813,7 +4853,7 @@ impl ShellCommand for ExternalWinCommand {
                     Ok(p) => p,
                     Err(msg) => {
                         let _ = stderr.write_line(&msg);
-                        return if msg.contains("command not found") { 127 } else { 1 };
+                        return runner_win::unresolved_status(&msg);
                     }
                 };
                 if let Some(msg) =
@@ -4822,6 +4862,14 @@ impl ShellCommand for ExternalWinCommand {
                     let _ = stderr.write_line(&msg);
                     return 1;
                 }
+                let launch = runner_win::with_interpreter(&command_name, exe, args, &cwd, &env);
+                let (exe, args) = match launch {
+                    Ok(launch) => launch,
+                    Err(msg) => {
+                        let _ = stderr.write_line(&msg);
+                        return 126;
+                    }
+                };
                 let res = runner_win::run_external(
                     &exe,
                     &args,
@@ -5292,13 +5340,19 @@ async fn try_direct_external(
         let exe = match runner_win::resolve_executable(OsStr::new(&name_owned), &cwd_owned, proc_env) {
             Ok(p) => p,
             Err(msg) => {
-                let code = if msg.contains("command not found") { 127 } else { 1 };
+                let code = runner_win::unresolved_status(&msg);
                 return (code, String::new(), format!("{msg}\n"));
             }
         };
         if let Some(msg) = refuse_program_outside_root(&name_owned, &exe, root_owned.as_deref()) {
             return (1, String::new(), format!("{msg}\n"));
         }
+        let launch =
+            runner_win::with_interpreter(&name_owned, exe, os_args, &cwd_owned, proc_env);
+        let (exe, os_args) = match launch {
+            Ok(launch) => launch,
+            Err(msg) => return (126, String::new(), format!("{msg}\n")),
+        };
         let res = runner_win::run_external_with_cap(
             &exe,
             &os_args,
@@ -7313,11 +7367,7 @@ fn dispatch_subcommand_inner(
         Ok(p) => p,
         Err(msg) => {
             return DispatchCapture::Raw(SubcommandOutput {
-                exit_code: if msg.contains("command not found") {
-                    127
-                } else {
-                    1
-                },
+                exit_code: runner_win::unresolved_status(&msg),
                 stderr: format!("{msg}\n").into_bytes(),
                 external: true,
                 ..SubcommandOutput::default()
@@ -7336,6 +7386,17 @@ fn dispatch_subcommand_inner(
         .iter()
         .map(|a| OsString::from(&*super::preprocess::to_native_program_arg(a)))
         .collect();
+    let (exe, os_args) = match runner_win::with_interpreter(cmd_name, exe, os_args, cwd, env) {
+        Ok(launch) => launch,
+        Err(msg) => {
+            return DispatchCapture::Raw(SubcommandOutput {
+                exit_code: 126,
+                stderr: format!("{msg}\n").into_bytes(),
+                external: true,
+                ..SubcommandOutput::default()
+            });
+        }
+    };
     let ext_stdin = stdin_opt.map(PipeReadAdapter);
     let res = runner_win::run_external(
         &exe,

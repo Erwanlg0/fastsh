@@ -115,7 +115,7 @@ impl WordRoles {
 
 /// Spells an argument the way a Windows program can read it: `/c/dir` as `C:/dir` (also after
 /// `--option=`) and `/dev/null` as `NUL`. Git Bash does the same for native programs.
-pub(super) fn to_native_program_arg(arg: &str) -> Cow<'_, str> {
+pub(crate) fn to_native_program_arg(arg: &str) -> Cow<'_, str> {
     let start = match arg.find('=') {
         Some(eq) if arg.starts_with('-') || is_valid_var_assign_prefix(&arg[..=eq]) => eq + 1,
         _ => 0,
@@ -131,6 +131,39 @@ pub(super) fn to_native_program_arg(arg: &str) -> Cow<'_, str> {
         }
         _ => Cow::Borrowed(arg),
     }
+}
+
+/// The value that a program gets for the variable `name`. Scripts join folders with `:`, which
+/// Windows programs read as `;`, so `PATH=$PWD/bin:$PATH` becomes a list that they can use.
+pub(crate) fn to_native_env_value<'a>(name: &str, value: &'a str) -> Cow<'a, str> {
+    let lists = ["PATH", "PYTHONPATH", "NODE_PATH", "CLASSPATH", "GOPATH", "RUBYLIB", "PKG_CONFIG_PATH"];
+    // `C:bin` is a folder on drive C, not the two folders `C` and `bin`, and so is `C:` before a `;`.
+    let is_on_drive = |part: &str| match part.as_bytes() {
+        [d, b':', next @ ..] if d.is_ascii_alphabetic() => {
+            next.first().map_or(value.contains(';'), |next| !matches!(next, b'/' | b'\\'))
+        }
+        _ => false,
+    };
+    if !value.contains([':', '/'])
+        || value.split(';').any(is_on_drive)
+        || !lists.iter().any(|list| name.eq_ignore_ascii_case(list))
+    {
+        return Cow::Borrowed(value);
+    }
+    let mut folders = Vec::new();
+    for mut part in value.split(';') {
+        loop {
+            let has_drive = matches!(part.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic());
+            let from = if has_drive { 2 } else { 0 };
+            let end = part[from..].find(':').map(|i| from + i);
+            folders.push(to_native_program_arg(&part[..end.unwrap_or(part.len())]));
+            match end {
+                Some(end) => part = &part[end + 1..],
+                None => break,
+            }
+        }
+    }
+    Cow::Owned(folders.join(";"))
 }
 
 fn is_shell_op_byte(b: u8) -> bool {
@@ -3366,30 +3399,23 @@ fn parse_unsigned_int_literal(s: &str) -> Result<u64, String> {
     }
 }
 
-fn parse_int_literal(s: &str) -> Result<i64, String> {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return Ok(0);
+/// `16#ff`. Above base 36 the capital letters, `@` and `_` are digits of their own.
+fn digits_in_base(base: &str, digits: &str) -> Option<u64> {
+    let base = base.parse::<u64>().ok().filter(|b| (2..=64).contains(b))?;
+    let mut value = 0u64;
+    for b in digits.bytes() {
+        let digit = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'z' => b - b'a' + 10,
+            b'A'..=b'Z' if base <= 36 => b - b'A' + 10,
+            b'A'..=b'Z' => b - b'A' + 36,
+            b'@' => 62,
+            _ => 63,
+        };
+        let digit = Some(u64::from(digit)).filter(|d| *d < base)?;
+        value = value.checked_mul(base)?.checked_add(digit)?;
     }
-    let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
-        (true, r.trim_start())
-    } else if let Some(r) = trimmed.strip_prefix('+') {
-        (false, r.trim_start())
-    } else {
-        (false, trimmed)
-    };
-    let mag = parse_unsigned_int_literal(rest)?;
-    if neg {
-        if mag == (i64::MAX as u64) + 1 {
-            Ok(i64::MIN)
-        } else if mag <= i64::MAX as u64 {
-            Ok(-(mag as i64))
-        } else {
-            Err(format!("integer overflow `{s}`"))
-        }
-    } else {
-        i64::try_from(mag).map_err(|_| format!("integer overflow `{s}`"))
-    }
+    (!digits.is_empty()).then_some(value)
 }
 
 fn tokenize_arith(expr: &str, allow_subst_placeholders: bool) -> Result<Vec<ArithTok>, String> {
@@ -3463,14 +3489,13 @@ fn tokenize_arith(expr: &str, allow_subst_placeholders: bool) -> Result<Vec<Arit
                 // `16#ff`: digits in the given base.
                 let digits = i + 1;
                 i = digits;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'@'))
+                {
                     i += 1;
                 }
-                let base = expr[start..digits - 1].parse::<u32>().ok();
-                let base = base.filter(|b| (2..=36).contains(b));
-                let mag = base.and_then(|b| u64::from_str_radix(&expr[digits..i], b).ok());
-                let mag =
-                    mag.ok_or_else(|| format!("invalid integer literal `{}`", &expr[start..i]))?;
+                let mag = digits_in_base(&expr[start..digits - 1], &expr[digits..i])
+                    .ok_or_else(|| format!("invalid integer literal `{}`", &expr[start..i]))?;
                 toks.push(ArithTok::Num(mag));
                 continue;
             }
@@ -3482,6 +3507,10 @@ fn tokenize_arith(expr: &str, allow_subst_placeholders: bool) -> Result<Vec<Arit
             let start = i;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
+            }
+            if bytes.get(i) == Some(&b'[') {
+                i = super::plan::subscript_end(expr, i + 1)
+                    .ok_or_else(|| "missing `]` in arithmetic expression".to_string())?;
             }
             toks.push(ArithTok::Ident(expr[start..i].to_string()));
             continue;
@@ -3555,17 +3584,69 @@ fn tokenize_arith(expr: &str, allow_subst_placeholders: bool) -> Result<Vec<Arit
     Ok(toks)
 }
 
+/// The variables that an arithmetic expression reads and writes.
+pub(super) trait ArithScope {
+    /// Evaluates the text between the brackets of `name[...]`.
+    fn key(&mut self, name: &str, subscript: &str) -> Result<String, String>;
+    /// The text of a variable or element; `None` counts as 0.
+    fn read(&mut self, name: &str, key: Option<&str>) -> Result<Option<String>, String>;
+    fn store(&mut self, name: &str, key: Option<&str>, val: i64) -> Result<(), String>;
+}
+
+/// Plain variables that can only be read.
+struct ReadOnlyScope<'a>(&'a dyn Fn(&str) -> Option<String>);
+
+impl ArithScope for ReadOnlyScope<'_> {
+    fn key(&mut self, name: &str, _: &str) -> Result<String, String> {
+        Err(format!("unexpected subscript after `{name}` in arithmetic expression"))
+    }
+
+    fn read(&mut self, name: &str, _: Option<&str>) -> Result<Option<String>, String> {
+        Ok((self.0)(name))
+    }
+
+    fn store(&mut self, _: &str, _: Option<&str>, _: i64) -> Result<(), String> {
+        Err("assignment is not supported in this arithmetic expression".to_string())
+    }
+}
+
+/// A variable, or an array element with its evaluated subscript.
+type ArithPlace = (String, Option<String>);
+
 struct ArithParser<'a> {
     toks: &'a [ArithTok],
     pos: usize,
     depth: usize,
     syntax_only: bool,
-    lookup_var: &'a dyn Fn(&str) -> Option<String>,
-    /// Values assigned by the expression so far; the caller stores them afterwards.
-    assigned: Vec<(String, i64)>,
+    scope: &'a mut dyn ArithScope,
 }
 
-impl<'a> ArithParser<'a> {
+impl ArithParser<'_> {
+    fn eval(
+        expr: &str,
+        placeholders: bool,
+        syntax_only: bool,
+        depth: usize,
+        scope: &mut dyn ArithScope,
+    ) -> Result<i64, String> {
+        let toks = tokenize_arith(expr, placeholders)?;
+        if toks.is_empty() {
+            return Err("empty arithmetic expression".to_string());
+        }
+        let mut parser = ArithParser {
+            toks: &toks,
+            pos: 0,
+            depth,
+            syntax_only,
+            scope,
+        };
+        let val = parser.parse_expr()?;
+        if parser.pos != toks.len() {
+            return Err("unexpected trailing tokens in arithmetic expression".to_string());
+        }
+        Ok(val)
+    }
+
     fn peek(&self) -> Option<&ArithTok> {
         self.toks.get(self.pos)
     }
@@ -3600,32 +3681,39 @@ impl<'a> ArithParser<'a> {
         Ok(val)
     }
 
-    fn read_var(&self, name: &str) -> Result<i64, String> {
+    fn place(&mut self, name: &str) -> Result<ArithPlace, String> {
+        let Some((name, subscript)) = name.split_once('[') else {
+            return Ok((name.to_string(), None));
+        };
+        if self.syntax_only {
+            return Ok((name.to_string(), None));
+        }
+        let key = self.scope.key(name, &subscript[..subscript.len() - 1])?;
+        Ok((name.to_string(), Some(key)))
+    }
+
+    /// The text of a variable is an expression of its own: `x=y+1; y=3; $((x * 2))` is 8.
+    fn read_var(&mut self, (name, key): &ArithPlace) -> Result<i64, String> {
         if self.syntax_only {
             return Ok(1);
         }
-        if let Some((_, v)) = self.assigned.iter().rev().find(|(n, _)| n == name) {
-            return Ok(*v);
+        let text = self.scope.read(name, key.as_deref())?.unwrap_or_default();
+        if text.trim().is_empty() {
+            return Ok(0);
         }
-        // A variable may hold the name of another variable (`x=y; y=3; $((x))`).
-        let mut name = name.to_string();
-        for _ in 0..8 {
-            let raw = (self.lookup_var)(&name).unwrap_or_default();
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Ok(0);
-            }
-            if !is_valid_param_var_name(trimmed) {
-                return parse_int_literal(trimmed);
-            }
-            name = trimmed.to_string();
+        if text.contains(['$', '`']) {
+            return Err(format!("invalid integer literal `{text}`"));
         }
-        Err(format!("`{name}`: expression recursion level exceeded"))
+        self.enter()?;
+        let val = Self::eval(&text, false, false, self.depth, self.scope)?;
+        self.leave();
+        Ok(val)
     }
 
-    fn store_var(&mut self, name: &str, val: i64) {
-        if !self.syntax_only {
-            self.assigned.push((name.to_string(), val));
+    fn store_var(&mut self, (name, key): &ArithPlace, val: i64) -> Result<(), String> {
+        match self.syntax_only {
+            true => Ok(()),
+            false => self.scope.store(name, key.as_deref(), val),
         }
     }
 
@@ -3635,19 +3723,21 @@ impl<'a> ArithParser<'a> {
         else {
             return self.parse_ternary();
         };
-        let (name, op) = (name.clone(), *op);
+        let op = *op;
+        let place = self.place(name)?;
         self.pos += 2;
+        let cur = match op {
+            Some(_) => self.read_var(&place)?,
+            None => 0,
+        };
         self.enter()?;
         let rhs = self.parse_assign()?;
         self.leave();
         let val = match op {
             None => rhs,
-            Some(op) => {
-                let cur = self.read_var(&name)?;
-                apply_arith_op(op, cur, rhs, self.syntax_only)?
-            }
+            Some(op) => apply_arith_op(op, cur, rhs, self.syntax_only)?,
         };
-        self.store_var(&name, val);
+        self.store_var(&place, val)?;
         Ok(val)
     }
 
@@ -3891,8 +3981,9 @@ impl<'a> ArithParser<'a> {
                     return Err("expected a variable after `++` or `--`".to_string());
                 };
                 let step = if tok == ArithTok::Incr { 1 } else { -1 };
-                let val = self.read_var(&name)?.wrapping_add(step);
-                self.store_var(&name, val);
+                let place = self.place(&name)?;
+                let val = self.read_var(&place)?.wrapping_add(step);
+                self.store_var(&place, val)?;
                 Ok(val)
             }
             _ => self.parse_primary(),
@@ -3914,14 +4005,15 @@ impl<'a> ArithParser<'a> {
                 }
             }
             Some(ArithTok::Ident(name)) => {
-                let val = self.read_var(&name)?;
+                let place = self.place(&name)?;
+                let val = self.read_var(&place)?;
                 let step = match self.peek() {
                     Some(ArithTok::Incr) => 1,
                     Some(ArithTok::Decr) => -1,
                     _ => return Ok(val),
                 };
                 self.next();
-                self.store_var(&name, val.wrapping_add(step));
+                self.store_var(&place, val.wrapping_add(step))?;
                 Ok(val)
             }
             Some(ArithTok::LParen) => {
@@ -3957,95 +4049,26 @@ fn apply_arith_op(op: &str, lhs: i64, rhs: i64, syntax_only: bool) -> Result<i64
     }
 }
 
-/// Like [`eval_arith_expr`], but also returns the variables the expression assigned
-/// (`i++`, `x = 5`, `n += 2`), in order.
-pub(super) fn eval_arith_with_assignments(
-    expr: &str,
-    lookup_var: &dyn Fn(&str) -> Option<String>,
-) -> Result<(i64, Vec<(String, i64)>), String> {
-    let toks = tokenize_arith(expr.trim(), false)?;
-    if toks.is_empty() {
-        return Err("empty arithmetic expression".to_string());
-    }
-    let mut parser = ArithParser {
-        toks: &toks,
-        pos: 0,
-        depth: 0,
-        syntax_only: false,
-        lookup_var,
-        assigned: Vec::new(),
-    };
-    let val = parser.parse_expr()?;
-    if parser.pos != toks.len() {
-        return Err("unexpected trailing tokens in arithmetic expression".to_string());
-    }
-    Ok((val, parser.assigned))
+/// Evaluates an expression that may also assign (`i++`, `a[i] = 5`, `n += 2`).
+pub(super) fn eval_arith_in(expr: &str, scope: &mut dyn ArithScope) -> Result<i64, String> {
+    ArithParser::eval(expr, false, false, 0, scope)
 }
 
 pub(super) fn eval_arith_expr(
     expr: &str,
     lookup_var: &dyn Fn(&str) -> Option<String>,
 ) -> Result<i64, String> {
-    let trimmed = expr.trim();
-    if trimmed.is_empty() {
-        return Err("empty arithmetic expression".to_string());
-    }
-    let toks = tokenize_arith(trimmed, false)?;
-    let mut parser = ArithParser {
-        toks: &toks,
-        pos: 0,
-        depth: 0,
-        syntax_only: false,
-        lookup_var,
-        assigned: Vec::new(),
-    };
-    let val = parser.parse_expr()?;
-    if parser.pos != toks.len() {
-        return Err("unexpected trailing tokens in arithmetic expression".to_string());
-    }
-    if !parser.assigned.is_empty() {
-        return Err("assignment is not supported in this arithmetic expression".to_string());
-    }
-    Ok(val)
+    eval_arith_in(expr, &mut ReadOnlyScope(lookup_var))
 }
 
-fn validate_arith_syntax(expr: &str) -> Result<bool, String> {
-    let trimmed = expr.trim();
-    if trimmed.is_empty() {
-        return Err("empty arithmetic expression".to_string());
-    }
-    let toks = tokenize_arith(trimmed, true)?;
-    let has_dynamic = toks
+pub(super) fn validate_arith_syntax(expr: &str) -> Result<bool, String> {
+    let is_dynamic = tokenize_arith(expr, true)?
         .iter()
         .any(|t| matches!(t, ArithTok::Ident(_) | ArithTok::SubstPlaceholder));
-    if !has_dynamic {
-        let mut parser = ArithParser {
-            toks: &toks,
-            pos: 0,
-            depth: 0,
-            syntax_only: false,
-            lookup_var: &|_| None,
-            assigned: Vec::new(),
-        };
-        let _ = parser.parse_expr()?;
-        if parser.pos != toks.len() {
-            return Err("unexpected trailing tokens in arithmetic expression".to_string());
-        }
-        return Ok(false);
-    }
-    let mut parser = ArithParser {
-        toks: &toks,
-        pos: 0,
-        depth: 0,
-        syntax_only: true,
-        lookup_var: &|_| None,
-        assigned: Vec::new(),
-    };
-    let _ = parser.parse_expr()?;
-    if parser.pos != toks.len() {
-        return Err("unexpected trailing tokens in arithmetic expression".to_string());
-    }
-    Ok(true)
+    ArithParser::eval(expr, true, true, 0, &mut ReadOnlyScope(&|_| None))?;
+    // `1/0` is an error only where it runs, not for the whole script.
+    let fails = || ArithParser::eval(expr, true, false, 0, &mut ReadOnlyScope(&|_| None)).is_err();
+    Ok(is_dynamic || fails())
 }
 
 /// Validates and expands/rewrites POSIX `$(( ... ))` arithmetic expressions before `deno_task_shell::parser::parse`.
@@ -6025,6 +6048,16 @@ pub(super) fn literal_simple_command(list: &SequentialList) -> Option<(String, V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_lists_reach_programs_in_the_windows_form() {
+        let native = |value| to_native_env_value("Path", value).into_owned();
+        assert_eq!(native(r"/c/a:bin:C:\x;C:/y z"), r"C:/a;bin;C:\x;C:/y z");
+        for same in [r"C:\x;C:\y", "C:bin;C:/libs", "C:bin", ""] {
+            assert_eq!(native(same), same);
+        }
+        assert_eq!(to_native_env_value("OTHER", "/c/a:/c/b"), "/c/a:/c/b");
+    }
 
     #[test]
     fn preprocess_command_cow_borrows_when_no_rewrite_trigger() {

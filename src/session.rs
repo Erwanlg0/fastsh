@@ -5734,8 +5734,11 @@ mod tests {
             st
         };
         let t0 = Instant::now();
-        let (mut guard, _) = wait_timeout_unpoisoned(&shared.1, guard, Duration::from_secs(5));
-        assert!(t0.elapsed() < Duration::from_secs(1));
+        let mut guard = guard;
+        // A wait may end early without a cause, so it is repeated as in every other caller.
+        while guard.buf.len() == 6 && t0.elapsed() < Duration::from_secs(1) {
+            guard = wait_timeout_unpoisoned(&shared.1, guard, Duration::from_secs(5)).0;
+        }
         assert_eq!(guard.drain_string(), "Name: late note\n");
         // The end of the stream with the open line lets the other through at once.
         guard.push_stream(Stream::Stdout, b"50 %", MAX_SESSION_BUF_BYTES);

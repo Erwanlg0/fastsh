@@ -359,6 +359,61 @@ fn changed_just_now(mtime_ns: Option<u128>) -> bool {
     mtime_ns.is_some_and(|t| t + 2_000_000_000 > now)
 }
 
+/// What follows `#!` in the first line of a script. Empty for a `.sh` file without that line,
+/// `None` for a file that is no script.
+pub(crate) fn first_line(file: &Path) -> Option<String> {
+    let mut start = Vec::new();
+    let opened = std::fs::File::open(file).ok()?;
+    opened.take(512).read_to_end(&mut start).ok()?;
+    let line = start.split(|b| *b == b'\n').next()?;
+    if let Some(command) = line.strip_prefix(b"#!") {
+        return Some(String::from_utf8_lossy(command).trim().to_string());
+    }
+    let is_shell = file.extension().is_some_and(|ext| ext == "sh" || ext == "bash");
+    is_shell.then(String::new)
+}
+
+/// Puts the interpreter in front of a script, because Windows itself starts only programs.
+/// `typed` is the command as it was written, which becomes `$0`.
+pub fn with_interpreter(
+    typed: &str,
+    exe: PathBuf,
+    args: Vec<OsString>,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+) -> Result<(PathBuf, Vec<OsString>), String> {
+    let ext = exe.extension().map(|ext| format!(".{}", ext.to_string_lossy().to_ascii_lowercase()));
+    if ext.is_some_and(|ext| is_win32_runnable_ext(&ext)) {
+        return Ok((exe, args));
+    }
+    let Some(line) = first_line(&exe) else {
+        return Ok((exe, args));
+    };
+    let mut words = line.split_whitespace();
+    let mut program = words.next().unwrap_or("bash");
+    let base = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or_default().to_string();
+    if base(program) == "env" {
+        program = words.find(|word| *word != "-S").unwrap_or("bash");
+    }
+    let name = base(program);
+    let mut found = resolve_executable(OsStr::new(&name), cwd, env);
+    if found.is_err() && name == "python3" {
+        found = resolve_executable(OsStr::new("python"), cwd, env);
+    }
+    let found = found.map_err(|_| {
+        format!("{typed}: {program}: bad interpreter: No such file or directory")
+    })?;
+    // A script found on PATH is named by its full path, as in Bash.
+    let script = match typed.contains(['/', '\\']) {
+        true => crate::shell::to_native_program_arg(typed).replace('\\', "/"),
+        false => exe.to_string_lossy().replace('\\', "/"),
+    };
+    let mut all: Vec<OsString> = words.map(OsString::from).collect();
+    all.push(script.into());
+    all.extend(args);
+    Ok((found, all))
+}
+
 fn resolve_candidate_in_dir(candidate: &Path, exts: &[String]) -> Option<PathBuf> {
     let ext_lower = candidate
         .extension()
@@ -387,10 +442,8 @@ fn resolve_candidate_in_dir(candidate: &Path, exts: &[String]) -> Option<PathBuf
                     return Some(with_ext);
                 }
             }
-            if ext_lower.is_none() && candidate.is_file() {
-                return Some(candidate.to_path_buf());
-            }
-            None
+            let runs = candidate.is_file() && (ext_lower.is_none() || first_line(candidate).is_some());
+            runs.then(|| candidate.to_path_buf())
         }
     }
 }
@@ -903,6 +956,50 @@ mod git_bash {
     }
 }
 
+fn native_name(raw: &str) -> String {
+    let mut native = raw.replace('/', "\\");
+    if matches!(raw.as_bytes(), [b'/', drive, b'/', ..] if drive.is_ascii_alphabetic()) {
+        native.replace_range(..2, &format!("{}:", raw[1..2].to_ascii_uppercase()));
+    }
+    native
+}
+
+/// The status a shell gives a command it could not start: 127 not found, 126 a folder.
+pub fn unresolved_status(message: &str) -> i32 {
+    if message.contains("command not found") {
+        127
+    } else if message.ends_with(IS_A_DIRECTORY) {
+        126
+    } else {
+        1
+    }
+}
+
+const IS_A_DIRECTORY: &str = ": Is a directory";
+
+/// The program that a name with a path means. As in Git Bash, `/c/dir/tool` is on drive C and
+/// `/usr/bin/tool` is the one that comes with Git for Windows.
+fn named_file(
+    raw: &str,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    exts: &[String],
+) -> Option<PathBuf> {
+    let hit = resolve_candidate_in_dir(&cwd.join(native_name(raw)), exts);
+    hit.or_else(|| {
+        let (folder, name) = raw.rsplit_once('/')?;
+        if !matches!(folder, "/bin" | "/usr/bin" | "/mingw64/bin") {
+            return None;
+        }
+        let path_var = env
+            .iter()
+            .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| v.as_os_str());
+        let hash = path_var.map(hash_os_str).unwrap_or(0);
+        git_bash::tool(OsStr::new(name), hash, &path_search_dirs(path_var, cwd))
+    })
+}
+
 fn resolve_on_path(
     cmd_name: &OsStr,
     cwd: &Path,
@@ -912,15 +1009,15 @@ fn resolve_on_path(
     if raw.is_empty() || raw.contains('\0') {
         return Err(format!("{}: command not found", raw));
     }
-    let has_sep = raw.contains('/') || raw.contains('\\') || raw.contains(':');
     let exts = pathext_candidates(env);
-    if has_sep {
-        let p = PathBuf::from(raw.replace('/', "\\"));
-        let candidate = if p.is_absolute() { p } else { cwd.join(p) };
-        if let Some(hit) = resolve_candidate_in_dir(&candidate, &exts) {
-            return Ok(hit);
-        }
-        return Err(format!("{}: command not found", raw));
+    if raw.contains(['/', '\\', ':']) {
+        return named_file(&raw, cwd, env, &exts).ok_or_else(|| {
+            if cwd.join(native_name(&raw)).is_dir() {
+                format!("{raw}{IS_A_DIRECTORY}")
+            } else {
+                format!("{raw}: command not found")
+            }
+        });
     }
 
     let skip_default_cwd = has_no_default_cwd_in_exe_path(env);
@@ -1054,12 +1151,9 @@ pub fn resolve_all_executables(
     if raw.is_empty() || raw.contains('\0') {
         return Vec::new();
     }
-    let has_sep = raw.contains('/') || raw.contains('\\') || raw.contains(':');
     let exts = pathext_candidates(env);
-    if has_sep {
-        let p = PathBuf::from(raw.replace('/', "\\"));
-        let candidate = if p.is_absolute() { p } else { cwd.join(p) };
-        return resolve_candidate_in_dir(&candidate, &exts).into_iter().collect();
+    if raw.contains(['/', '\\', ':']) {
+        return named_file(&raw, cwd, env, &exts).into_iter().collect();
     }
 
     let skip_default_cwd = has_no_default_cwd_in_exe_path(env);
@@ -1385,7 +1479,7 @@ mod msys_args {
             || bytes.starts_with(b"@")
             || bytes.iter().any(|&c| {
                 c.is_ascii_whitespace()
-                    || matches!(c, b'"' | b'\'' | b'*' | b'?' | b'[' | b'{' | b'}' | b'~')
+                    || matches!(c, b'"' | b'\'' | b'*' | b'?' | b'[' | b'{' | b'}' | b'(' | b')' | b'~')
             });
         if !quote {
             out.extend(arg.encode_wide());
@@ -1728,6 +1822,31 @@ mod msys_args {
     }
 }
 
+/// Whether `program` reads `/x` as an option: the tools of Windows itself and those for building.
+fn takes_slash_switches(program: &Path) -> bool {
+    let name = program.file_stem().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let mut folders = program.iter();
+    let ships_with_windows = Path::new(&windows)
+        .iter()
+        .all(|part| folders.next().is_some_and(|folder| folder.eq_ignore_ascii_case(part)));
+    let unix_style = ["bash", "curl", "py", "pyw", "scp", "sftp", "ssh", "tar", "wsl"];
+    let build_tools = [
+        "cl", "csc", "devenv", "dumpbin", "editbin", "iscc", "lib", "link", "makensis", "midl",
+        "ml", "ml64", "msbuild", "mt", "nmake", "rc", "signtool", "vbc", "vstest.console",
+    ];
+    (ships_with_windows && !unix_style.contains(&name.as_str()))
+        || build_tools.contains(&name.as_str())
+}
+
+/// `cmd //c` as people write it for Git Bash, which would take `/c` for a drive: `/c`.
+fn escaped_switch(arg: &OsStr) -> Option<OsString> {
+    let switch = arg.to_str()?.strip_prefix('/')?;
+    let name = switch.strip_prefix('/')?;
+    let starts_well = name.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '?');
+    (starts_well && !name.contains(['/', '\\'])).then(|| switch.into())
+}
+
 fn build_command_line(program: &Path, args: &[OsString], cwd: &Path) -> Result<Vec<u16>, String> {
     if has_embedded_nul(program.as_os_str()) {
         return Err("program path contains embedded NUL".to_string());
@@ -1747,9 +1866,11 @@ fn build_command_line(program: &Path, args: &[OsString], cwd: &Path) -> Result<V
         wide.push(0);
         wide
     } else {
+        let takes_switches = takes_slash_switches(program);
         for arg in args {
             cmdline.push(' ');
-            append_quoted_arg(&mut cmdline, arg);
+            let switch = takes_switches.then(|| escaped_switch(arg)).flatten();
+            append_quoted_arg(&mut cmdline, switch.as_deref().unwrap_or(arg));
         }
         cmdline.encode_utf16().chain(std::iter::once(0)).collect()
     };

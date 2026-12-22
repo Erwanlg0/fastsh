@@ -19,7 +19,7 @@ use super::fence::{
     canonicalize_clean, check_path_within_root_access, is_null_device, paths_equal_ci,
     raw_implies_dir_target, validate_safe_write_path_components, ExecCtx, PathAccess,
 };
-use super::fs_ops::{arg_strings, cmp_ascii_ci};
+use super::fs_ops::arg_strings;
 
 // ============================================================================
 // Line splitting that keeps each record's own line ending
@@ -246,6 +246,7 @@ pub(super) const SORT_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("human", Some('h'), Some("human-numeric-sort")),
     FlagSpec::flag("version", Some('V'), Some("version-sort")),
     FlagSpec::flag("unique", Some('u'), Some("unique")),
+    FlagSpec::flag("stable", Some('s'), Some("stable")),
     FlagSpec::flag("ignore_case", Some('f'), Some("ignore-case")),
     FlagSpec::flag("ignore_blanks", Some('b'), Some("ignore-leading-blanks")),
     FlagSpec::str("key", Some('k'), Some("key")),
@@ -277,52 +278,45 @@ impl ShellCommand for SortCommand {
     }
 }
 
-fn leading_numeric_prefix(s: &str) -> f64 {
-    let trimmed = s.trim_start();
-    let mut end = 0;
-    let mut seen_digit = false;
-    let mut seen_dot = false;
-    for (idx, ch) in trimmed.char_indices() {
-        if idx == 0 && (ch == '-' || ch == '+') {
-            end = idx + ch.len_utf8();
-        } else if ch.is_ascii_digit() {
-            seen_digit = true;
-            end = idx + 1;
-        } else if ch == '.' && !seen_dot {
-            seen_dot = true;
-            end = idx + 1;
-        } else {
-            break;
-        }
+/// The number at the start of `s` after blanks: its value, its text and what follows.
+fn leading_number(s: &str) -> (f64, &str, &str) {
+    let trimmed = s.trim_start_matches([' ', '\t']);
+    let digits = trimmed.strip_prefix('-').unwrap_or(trimmed);
+    let is_digit = |c: char| c.is_ascii_digit();
+    let mut after = digits.trim_start_matches(is_digit);
+    if let Some(fraction) = after.strip_prefix('.') {
+        after = fraction.trim_start_matches(is_digit);
     }
-    if !seen_digit {
-        return 0.0;
-    }
-    trimmed[..end].parse::<f64>().unwrap_or(0.0)
+    let text = &trimmed[..trimmed.len() - after.len()];
+    (text.parse().unwrap_or(0.0), text, after)
 }
 
-fn parse_human_sort_num(s: &str) -> f64 {
-    let trimmed = s.trim_start();
-    let mut end = 0;
-    for (idx, ch) in trimmed.char_indices() {
-        if (idx == 0 && (ch == '-' || ch == '+')) || ch.is_ascii_digit() || ch == '.' {
-            end = idx + ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    if end == 0 {
-        return 0.0;
-    }
-    let base = trimmed[..end].parse::<f64>().unwrap_or(0.0);
-    let mul = match trimmed[end..].chars().next().map(|c| c.to_ascii_uppercase()) {
-        Some('K') => 1024.0,
-        Some('M') => 1024.0 * 1024.0,
-        Some('G') => 1024.0 * 1024.0 * 1024.0,
-        Some('T') => 1024.0 * 1024.0 * 1024.0 * 1024.0,
-        _ => 1.0,
+/// The place of a size's unit for `sort -h`: a unit counts for more than the number before it.
+fn human_unit(value: f64, after: &str) -> i8 {
+    let units = "KMGTPEZY";
+    let unit = match after.chars().next() {
+        Some('k') => 1,
+        Some(c) => units.find(c).map_or(0, |i| i as i8 + 1),
+        None => 0,
     };
-    base * mul
+    if value < 0.0 { -unit } else if value == 0.0 { 0 } else { unit }
+}
+
+/// Compares numbers that are too long for an `f64` digit by digit.
+fn compare_long_numbers(a: &str, b: &str) -> std::cmp::Ordering {
+    let (a, b) = (leading_number(a).1, leading_number(b).1);
+    if a.len().max(b.len()) < 16 {
+        return std::cmp::Ordering::Equal;
+    }
+    let parts = |s: &str| -> (bool, String, String) {
+        let digits = s.trim_start_matches('-');
+        let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+        let (whole, fraction) = (whole.trim_start_matches('0'), fraction.trim_end_matches('0'));
+        (s.starts_with('-'), whole.to_string(), fraction.to_string())
+    };
+    let ((negative, a_whole, a_part), (_, b_whole, b_part)) = (parts(a), parts(b));
+    let size = (a_whole.len(), a_whole, a_part).cmp(&(b_whole.len(), b_whole, b_part));
+    if negative { size.reverse() } else { size }
 }
 
 /// Length of the prefix of `s` before its file-suffix (`(\.[A-Za-z~][A-Za-z0-9~]*)*$`),
@@ -474,7 +468,9 @@ struct SortKeySpec {
     human: bool,
     version: bool,
     ignore_case: bool,
-    ignore_blanks: bool,
+    /// Whether blanks before the first and before the last field of the key are skipped.
+    skip_start_blanks: bool,
+    skip_end_blanks: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -482,6 +478,7 @@ struct SortKeyVal {
     start: usize,
     end: usize,
     num: f64,
+    unit: i8,
 }
 
 struct SortItem {
@@ -490,113 +487,56 @@ struct SortItem {
     keys: Vec<SortKeyVal>,
 }
 
-fn find_field_bounds(line: &str, field_sep: Option<char>, target_1based: usize) -> Option<(usize, usize)> {
-    if target_1based == 0 {
-        return None;
-    }
-    if let Some(sep) = field_sep {
-        let mut idx = 1usize;
-        let mut start = 0usize;
-        for (byte_idx, ch) in line.char_indices() {
-            if ch == sep {
-                if idx == target_1based {
-                    return Some((start, byte_idx));
-                }
-                idx += 1;
-                start = byte_idx + ch.len_utf8();
-            }
-        }
-        if idx == target_1based {
-            Some((start, line.len()))
-        } else {
-            None
-        }
-    } else {
-        let mut idx = 0usize;
-        let mut in_word = false;
-        let mut word_start = 0usize;
-        for (byte_idx, ch) in line.char_indices() {
-            if ch.is_whitespace() {
-                if in_word {
-                    if idx == target_1based {
-                        return Some((word_start, byte_idx));
-                    }
-                    in_word = false;
-                }
-            } else if !in_word {
-                in_word = true;
-                idx += 1;
-                word_start = byte_idx;
-            }
-        }
-        if in_word && idx == target_1based {
-            Some((word_start, line.len()))
-        } else {
-            None
-        }
-    }
-}
-
+/// The bytes of `line` that a key compares; `sort` counts bytes, so a key can start inside a
+/// character. Without `-t` a field starts with the blanks before it.
 fn sort_key_span(line: &str, spec: SortKeySpec, field_sep: Option<char>) -> (usize, usize) {
-    let (mut start, mut end) = match spec.start_col {
-        None => (0, line.len()),
-        Some(sc) => {
-            let Some((s0, _)) = find_field_bounds(line, field_sep, sc) else {
-                return (0, 0);
-            };
-            let e0 = match spec.end_col {
-                Some(ec) => {
-                    if ec < sc {
-                        return (0, 0);
-                    }
-                    match find_field_bounds(line, field_sep, ec) {
-                        Some((_, e_end)) => e_end,
-                        None => line.len(),
-                    }
-                }
-                None => line.len(),
-            };
-            if s0 > e0 {
-                return (0, 0);
-            }
-            (s0, e0)
+    let is_blank = |c: char| c == ' ' || c == '\t';
+    let after_blanks = |at: usize| line.len() - line[at..].trim_start_matches(is_blank).len();
+    let next_field = |at: usize| match field_sep {
+        Some(sep) => line[at..].find(sep).map_or(line.len(), |i| at + i + sep.len_utf8()),
+        None => {
+            let word = after_blanks(at);
+            line[word..].find(is_blank).map_or(line.len(), |i| word + i)
         }
     };
-
-    if spec.ignore_blanks && start < end {
-        let trimmed = line[start..end].trim_start();
-        start = end - trimmed.len();
-    }
-    if let Some(c_off) = spec.start_char {
-        let skip = c_off.saturating_sub(1);
-        if let Some((rel, _)) = line[start..end].char_indices().nth(skip) {
-            start += rel;
-        } else {
-            return (0, 0);
+    let nth_byte = |at: usize, n: usize| at.saturating_add(n).min(line.len());
+    let field_start = |field: usize| {
+        let mut at = 0;
+        for _ in 1..field {
+            if at == line.len() {
+                break;
+            }
+            at = next_field(at);
         }
+        at
+    };
+    let Some(first) = spec.start_col else {
+        let start = if spec.skip_start_blanks { after_blanks(0) } else { 0 };
+        return (start, line.len());
+    };
+    let mut start = field_start(first);
+    if spec.skip_start_blanks {
+        start = after_blanks(start);
     }
-    if let (Some(ec), Some(e_char)) = (spec.end_col, spec.end_char) {
-        if e_char > 0 {
-            if let Some((es, ee)) = find_field_bounds(line, field_sep, ec) {
-                let mut field_slice_start = es;
-                if spec.ignore_blanks && field_slice_start < ee {
-                    let trimmed = line[field_slice_start..ee].trim_start();
-                    field_slice_start = ee - trimmed.len();
-                }
-                let cut = line[field_slice_start..ee]
-                    .char_indices()
-                    .nth(e_char)
-                    .map(|(rel, _)| field_slice_start + rel)
-                    .unwrap_or(ee);
-                end = end.min(cut);
+    start = nth_byte(start, spec.start_char.unwrap_or(1).saturating_sub(1));
+    let end = match (spec.end_col, spec.end_char.unwrap_or(0)) {
+        (None, _) => line.len(),
+        (Some(last), 0) => {
+            let at = field_start(last);
+            match field_sep {
+                Some(sep) => line[at..].find(sep).map_or(line.len(), |i| at + i),
+                None => next_field(at),
             }
         }
-    }
-    if start > end {
-        (0, 0)
-    } else {
-        (start, end)
-    }
+        (Some(last), chars) => {
+            let mut at = field_start(last);
+            if spec.skip_end_blanks {
+                at = after_blanks(at);
+            }
+            nth_byte(at, chars)
+        }
+    };
+    (start, end.max(start))
 }
 
 fn parse_key_endpoint<'a>(part: &'a str, full_spec: &str) -> Result<(usize, Option<usize>, &'a str), String> {
@@ -648,7 +588,9 @@ fn parse_sort_key_spec(spec: &str, globals: SortKeySpec) -> Result<SortKeySpec, 
     let mut human = false;
     let mut version = false;
     let mut ignore_case = false;
-    let mut ignore_blanks = false;
+    let inherits = start_mods.is_empty() && end_mods.is_empty();
+    let skip_start_blanks = start_mods.contains('b') || (inherits && globals.skip_start_blanks);
+    let skip_end_blanks = end_mods.contains('b') || (inherits && globals.skip_end_blanks);
     let mut any_mod = false;
 
     for ch in start_mods.chars().chain(end_mods.chars()) {
@@ -673,10 +615,7 @@ fn parse_sort_key_spec(spec: &str, globals: SortKeySpec) -> Result<SortKeySpec, 
                 ignore_case = true;
                 any_mod = true;
             }
-            'b' => {
-                ignore_blanks = true;
-                any_mod = true;
-            }
+            'b' => any_mod = true,
             other => {
                 return Err(format!(
                     "sort: unsupported key modifier '-{other}' in '{spec}'"
@@ -691,7 +630,6 @@ fn parse_sort_key_spec(spec: &str, globals: SortKeySpec) -> Result<SortKeySpec, 
         human = globals.human;
         version = globals.version;
         ignore_case = globals.ignore_case;
-        ignore_blanks = globals.ignore_blanks;
     }
 
     Ok(SortKeySpec {
@@ -704,8 +642,15 @@ fn parse_sort_key_spec(spec: &str, globals: SortKeySpec) -> Result<SortKeySpec, 
         human,
         version,
         ignore_case,
-        ignore_blanks,
+        skip_start_blanks,
+        skip_end_blanks,
     })
+}
+
+/// A key as text, up to a character that the key cuts in two.
+fn number_text(line: &str, start: usize, end: usize) -> &str {
+    let end = (start..=end).rev().find(|&i| line.is_char_boundary(i)).unwrap_or(start);
+    line.get(start..end).unwrap_or("")
 }
 
 fn compare_key_val(
@@ -715,14 +660,16 @@ fn compare_key_val(
     kb: SortKeyVal,
     spec: SortKeySpec,
 ) -> std::cmp::Ordering {
-    let sa = &a_line[ka.start..ka.end];
-    let sb = &b_line[kb.start..kb.end];
+    use std::cmp::Ordering::Equal;
+    let sa = &a_line.as_bytes()[ka.start..ka.end];
+    let sb = &b_line.as_bytes()[kb.start..kb.end];
     let ord = if spec.human || spec.numeric {
-        ka.num.total_cmp(&kb.num)
+        let by_value = ka.unit.cmp(&kb.unit).then(ka.num.partial_cmp(&kb.num).unwrap_or(Equal));
+        by_value.then_with(|| compare_long_numbers(number_text(a_line, ka.start, ka.end), number_text(b_line, kb.start, kb.end)))
     } else if spec.version {
-        version_cmp(sa.as_bytes(), sb.as_bytes())
+        version_cmp(sa, sb)
     } else if spec.ignore_case {
-        cmp_ascii_ci(sa, sb)
+        sa.iter().map(u8::to_ascii_uppercase).cmp(sb.iter().map(u8::to_ascii_uppercase))
     } else {
         sa.cmp(sb)
     };
@@ -758,9 +705,11 @@ pub(super) fn run_sort_sync(
         human: parsed.has("human"),
         version: parsed.has("version"),
         ignore_case: parsed.has("ignore_case"),
-        ignore_blanks: parsed.has("ignore_blanks"),
+        skip_start_blanks: parsed.has("ignore_blanks"),
+        skip_end_blanks: parsed.has("ignore_blanks"),
     };
     let unique = parsed.has("unique");
+    let stable = unique || parsed.has("stable");
     let field_sep = parsed
         .last_str("field_sep")
         .and_then(|v| v.chars().next());
@@ -775,9 +724,16 @@ pub(super) fn run_sort_sync(
             }
         }
     }
-    let has_explicit_keys = !key_specs.is_empty();
-    if !has_explicit_keys {
+    if key_specs.is_empty() {
         key_specs.push(global_spec);
+    }
+    for spec in &key_specs {
+        let kinds = [(spec.human, 'h'), (spec.numeric, 'n'), (spec.version, 'V')];
+        let kinds: String = kinds.iter().filter(|(on, _)| *on).map(|(_, c)| *c).collect();
+        if kinds.len() > 1 {
+            let _ = stderr.write_line(&format!("sort: options '-{kinds}' are incompatible"));
+            return 2;
+        }
     }
 
     let files = parsed.into_positionals();
@@ -793,15 +749,14 @@ pub(super) fn run_sort_sync(
                 .iter()
                 .map(|&spec| {
                     let (start, end) = sort_key_span(&line, spec, field_sep);
-                    let key_slice = &line[start..end];
-                    let num = if spec.human {
-                        parse_human_sort_num(key_slice)
-                    } else if spec.numeric {
-                        leading_numeric_prefix(key_slice)
-                    } else {
-                        0.0
-                    };
-                    SortKeyVal { start, end, num }
+                    let key_slice = number_text(&line, start, end);
+                    let (mut num, mut unit) = (0.0, 0);
+                    if spec.human || spec.numeric {
+                        let (value, _, after) = leading_number(key_slice);
+                        num = value;
+                        unit = if spec.human { human_unit(value, after) } else { 0 };
+                    }
+                    SortKeyVal { start, end, num, unit }
                 })
                 .collect();
             SortItem { line, eol, keys }
@@ -815,11 +770,10 @@ pub(super) fn run_sort_sync(
                 return ord;
             }
         }
-        let tie = if global_spec.ignore_case && !has_explicit_keys {
-            cmp_ascii_ci(&a.line, &b.line)
-        } else {
-            a.line.cmp(&b.line)
-        };
+        if stable {
+            return std::cmp::Ordering::Equal;
+        }
+        let tie = a.line.cmp(&b.line);
         if global_spec.reverse {
             tie.reverse()
         } else {
@@ -829,24 +783,9 @@ pub(super) fn run_sort_sync(
 
     if unique {
         items.dedup_by(|a, b| {
-            key_specs
-                .iter()
-                .zip(&a.keys)
-                .zip(&b.keys)
-                .all(|((&spec, &ka), &kb)| {
-                    if spec.human || spec.numeric {
-                        ka.num == kb.num
-                    } else if spec.version {
-                        version_cmp(
-                            &a.line.as_bytes()[ka.start..ka.end],
-                            &b.line.as_bytes()[kb.start..kb.end],
-                        ) == std::cmp::Ordering::Equal
-                    } else if spec.ignore_case {
-                        a.line[ka.start..ka.end].eq_ignore_ascii_case(&b.line[kb.start..kb.end])
-                    } else {
-                        a.line[ka.start..ka.end] == b.line[kb.start..kb.end]
-                    }
-                })
+            let keys = key_specs.iter().zip(&a.keys).zip(&b.keys);
+            keys.map(|((&spec, &ka), &kb)| compare_key_val(&a.line, &b.line, ka, kb, spec))
+                .all(|order| order.is_eq())
         });
     }
 
@@ -1928,7 +1867,7 @@ pub(super) fn sed_unsupported_reason(args: &[String]) -> Option<String> {
 }
 
 /// Ends an argument that has a shell expansion in it, so its text is only known at run time.
-pub(super) const RUN_TIME_ARG: char = '\0';
+pub(crate) const RUN_TIME_ARG: char = '\0';
 
 /// Why `sed` cannot run these arguments, if its script is the reason.
 pub(super) fn sed_script_error(args: &[String]) -> Option<String> {
@@ -2491,6 +2430,7 @@ pub(super) fn run_sed_sync(
 
 pub(super) const DIFF_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("unified", Some('u'), Some("unified")),
+    FlagSpec::flag("normal", None, Some("normal")),
     FlagSpec::flag("new_file", Some('N'), Some("new-file")),
     FlagSpec::flag("brief", Some('q'), Some("brief")),
     FlagSpec::flag("ignore_case", Some('i'), Some("ignore-case")),
@@ -2582,6 +2522,51 @@ fn adjust_ops_for_trailing_newline(
             }
             other => out.push(other),
         }
+    }
+    out
+}
+
+/// The format of `diff` without options, which scripts take apart (`diff a b | grep '^<'`).
+fn format_normal(a: &DiffFileLines, b: &DiffFileLines, ops: &[DiffOp]) -> String {
+    let mut out = String::new();
+    let (mut a_pos, mut b_pos) = (0, 0);
+    let is_equal = |op: &DiffOp| matches!(op, DiffOp::Equal(_, _));
+    for group in ops.chunk_by(|x, y| is_equal(x) == is_equal(y)) {
+        if is_equal(&group[0]) {
+            a_pos += group.len();
+            b_pos += group.len();
+            continue;
+        }
+        let deleted = group.iter().filter(|op| matches!(op, DiffOp::Delete(_))).count();
+        let inserted = group.len() - deleted;
+        let range = |start: usize, count: usize| match count {
+            0 => start.to_string(),
+            1 => (start + 1).to_string(),
+            _ => format!("{},{}", start + 1, start + count),
+        };
+        let kind = match (deleted, inserted) {
+            (0, _) => 'a',
+            (_, 0) => 'd',
+            _ => 'c',
+        };
+        out.push_str(&format!("{}{kind}{}\n", range(a_pos, deleted), range(b_pos, inserted)));
+        let show = |mark: char, file: &DiffFileLines, from: usize, count: usize| {
+            let mut text = String::new();
+            for (i, line) in file.lines.iter().enumerate().skip(from).take(count) {
+                text.push_str(&format!("{mark} {line}\n"));
+                if i + 1 == file.lines.len() && !file.ends_with_newline {
+                    text.push_str("\\ No newline at end of file\n");
+                }
+            }
+            text
+        };
+        out.push_str(&show('<', a, a_pos, deleted));
+        if kind == 'c' {
+            out.push_str("---\n");
+        }
+        out.push_str(&show('>', b, b_pos, inserted));
+        a_pos += deleted;
+        b_pos += inserted;
     }
     out
 }
@@ -2681,7 +2666,11 @@ fn format_unified_hunks(
         } else {
             b_start.unwrap_or(b_before + 1)
         };
-        out.push_str(&format!("@@ -{sa},{a_count} +{sb},{b_count} @@\n"));
+        let range = |start: usize, count: usize| match count {
+            1 => start.to_string(),
+            _ => format!("{start},{count}"),
+        };
+        out.push_str(&format!("@@ -{} +{} @@\n", range(sa, a_count), range(sb, b_count)));
         for op in slice {
             match *op {
                 DiffOp::Equal(ai, bi) => {
@@ -2724,6 +2713,7 @@ pub(super) fn run_diff_sync(
         }
     };
     let context_lines = parsed.last_usize("context").unwrap_or(3);
+    let normal = parsed.has("normal") && !parsed.has("unified") && !parsed.has("context");
     let new_file = parsed.has("new_file");
     let brief = parsed.has("brief");
     let ignore_case = parsed.has("ignore_case");
@@ -2824,6 +2814,10 @@ pub(super) fn run_diff_sync(
         return 1;
     }
 
+    if normal {
+        let _ = stdout.write_all(format_normal(&a_file, &b_file, &ops).as_bytes());
+        return 1;
+    }
     let mut out = format!("--- {}\n+++ {}\n", files[0], files[1]);
     out.push_str(&format_unified_hunks(
         &a_file.lines,
@@ -2909,6 +2903,7 @@ pub(super) fn run_diff_with_virtual_bytes(
         Err(msg) => return (2, Vec::new(), format!("{msg}\n").into_bytes()),
     };
     let context_lines = parsed.last_usize("context").unwrap_or(3);
+    let normal = parsed.has("normal") && !parsed.has("unified") && !parsed.has("context");
     let new_file = parsed.has("new_file");
     let brief = parsed.has("brief");
     let ignore_case = parsed.has("ignore_case");
@@ -3000,6 +2995,9 @@ pub(super) fn run_diff_with_virtual_bytes(
     if brief {
         return (1, format!("Files {la} and {lb} differ\n").into_bytes(), Vec::new());
     }
+    if normal {
+        return (1, format_normal(&a_file, &b_file, &ops).into_bytes(), Vec::new());
+    }
     let mut out = format!("--- {la}\n+++ {lb}\n");
     out.push_str(&format_unified_hunks(
         &a_file.lines,
@@ -3025,17 +3023,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sort_ignore_case_orders_like_lowercase_compare() {
-        let r = crate::shell::run_command("printf 'b\\nA\\na\\nB\\n_\\n' | sort -f", None, None)
-            .await
-            .unwrap();
-        assert_eq!(r.exit_code, 0, "{}", r.stderr);
-        let lines: Vec<&str> = r.stdout.lines().collect();
-        assert_eq!(lines.len(), 5, "{}", r.stdout);
-        // `_` (0x5F) sorts before lowercase letters once case is folded.
-        assert_eq!(lines[0], "_", "{}", r.stdout);
-        assert!(lines[1].eq_ignore_ascii_case("a") && lines[2].eq_ignore_ascii_case("a"));
-        assert!(lines[3].eq_ignore_ascii_case("b") && lines[4].eq_ignore_ascii_case("b"));
+    async fn sort_keys_and_ties_follow_gnu_sort() {
+        let cases = [
+            // `-f` folds to upper case, so `_` comes last. A tie is decided by the bytes.
+            ("'b\\nA\\na\\nB\\n_\\n' | sort -f", "A a B b _"),
+            // Without `-t` a field starts with the blanks before it.
+            ("'a  2\\nb 1\\n' | sort -k2,2", "a  2 b 1"),
+            ("'a  2\\nb 1\\n' | sort -b -k2,2", "b 1 a  2"),
+            ("'x\\ty z\\nx a z\\n' | sort -k2,2", "x\ty z x a z"),
+            // With `-u` and `-s` the first of equal lines stays the first.
+            ("'a\\nb\\n' | sort -r -n -u", "a"),
+            ("'2 b\\n1 x\\n2 a\\n' | sort -s -k1,1", "1 x 2 b 2 a"),
+            // A unit counts for more than the number before it.
+            ("'2000K\\n1M\\n5\\n-1K\\n' | sort -h", "-1K 5 2000K 1M"),
+            ("'+5\\n3\\n' | sort -n", "+5 3"),
+            // Digits beyond the exact range of a float still count.
+            ("'90071992547409931\\n90071992547409930\\n' | sort -n -u", "90071992547409930 90071992547409931"),
+        ];
+        for (script, expected) in cases {
+            let r = crate::shell::run_command(&format!("printf {script}"), None, None).await.unwrap();
+            assert_eq!(r.stdout.trim_end().replace('\n', " "), expected, "{script}: {}", r.stderr);
+        }
+        let mixed = crate::shell::run_command("printf 'a\\n' | sort -h -n", None, None).await.unwrap();
+        assert_eq!(mixed.exit_code, 2, "{}", mixed.stdout);
     }
 
     #[test]

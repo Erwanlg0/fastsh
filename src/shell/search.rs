@@ -1979,7 +1979,7 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
 pub(super) const GREP_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("ignore_case", Some('i'), Some("ignore-case")),
     FlagSpec::flag("smart_case", Some('S'), Some("smart-case")),
-    FlagSpec::flag("case_sensitive", Some('s'), Some("case-sensitive")),
+    FlagSpec::flag("case_sensitive", None, Some("case-sensitive")),
     FlagSpec::flag("fixed_strings", Some('F'), Some("fixed-strings")),
     FlagSpec::flag("word_regexp", Some('w'), Some("word-regexp")),
     FlagSpec::flag("invert_match", Some('v'), Some("invert-match")),
@@ -2012,7 +2012,7 @@ pub(super) const GREP_FLAGS: &[FlagSpec] = &[
     FlagSpec::usize_range("context", Some('C'), Some("context"), 0, usize::MAX),
     FlagSpec::str("regexp", Some('e'), Some("regexp")),
     FlagSpec::str("encoding", None, Some("encoding")),
-    FlagSpec::flag("no_messages", None, Some("no-messages")),
+    FlagSpec::flag("no_messages", Some('s'), Some("no-messages")),
     FlagSpec::flag("line_regexp", Some('x'), Some("line-regexp")),
     FlagSpec::str("include", None, Some("include")),
     FlagSpec::str("exclude", None, Some("exclude")),
@@ -2108,6 +2108,8 @@ struct LineOutput<'a> {
     keep_eol: bool,
     /// `rg -o -c` counts matches, not lines.
     count_matches: bool,
+    /// GNU `grep`: `-o` skips empty matches, prints nothing under `-v` and still separates groups.
+    gnu: bool,
 }
 
 const OMITTED_MATCHING_LINE: &str = "[Omitted long matching line]";
@@ -2196,6 +2198,9 @@ impl Sink for SearchSink<'_> {
             }
             return Ok(true);
         }
+        if self.only_matching && self.invert_match && self.line_output.gnu {
+            return Ok(true);
+        }
         let lnum = mat.line_number().unwrap_or(0);
         let max_columns = self.line_output.max_columns;
         if self.only_matching && !self.invert_match {
@@ -2212,7 +2217,9 @@ impl Sink for SearchSink<'_> {
                 });
             } else {
                 let _ = self.matcher.find_iter(line_bytes, |m| {
-                    pieces.push(line_bytes[m.start()..m.end()].into());
+                    if !(m.is_empty() && self.line_output.gnu) {
+                        pieces.push(line_bytes[m.start()..m.end()].into());
+                    }
                     true
                 });
             }
@@ -2313,7 +2320,7 @@ impl Sink for SearchSink<'_> {
         if !self.quiet
             && !self.count_only
             && !self.files_with_matches
-            && !self.only_matching
+            && (!self.only_matching || self.line_output.gnu)
             && !self.out.is_empty()
         {
             self.out.push_str("--\n");
@@ -2776,6 +2783,7 @@ pub(super) fn run_search_sync(
         max_columns: parsed.last_usize("max_columns").filter(|&n| n > 0),
         keep_eol: !is_rg || replace.is_some(),
         count_matches: is_rg && only_matching,
+        gnu: !is_rg,
     };
     let text_mode = parsed.last_of(&["text", "ignore_binary"]) == Some("text");
     let encoding_mode = if let Some(enc_name) = parsed.last_str("encoding") {
@@ -2800,19 +2808,10 @@ pub(super) fn run_search_sync(
     };
     let max_count = parsed.last_u64("max_count");
     let max_depth = parsed.last_usize("max_depth");
-    let mut before_ctx: usize = 0;
-    let mut after_ctx: usize = 0;
-    for (id, val) in parsed.occurrences() {
-        match (id, val) {
-            ("before_context", ParsedValue::Usize(n)) => before_ctx = *n,
-            ("after_context", ParsedValue::Usize(n)) => after_ctx = *n,
-            ("context", ParsedValue::Usize(n)) => {
-                before_ctx = *n;
-                after_ctx = *n;
-            }
-            _ => {}
-        }
-    }
+    // `-C` counts only for the side that `-A` or `-B` leaves open, in any order.
+    let both = parsed.last_usize("context").unwrap_or(0);
+    let before_ctx = parsed.last_usize("before_context").unwrap_or(both);
+    let after_ctx = parsed.last_usize("after_context").unwrap_or(both);
     let mut globs: Vec<String> = parsed
         .strs("glob")
         .into_iter()
@@ -2877,8 +2876,19 @@ pub(super) fn run_search_sync(
     let mut path_args: Vec<String> = pos_iter.collect();
     // GNU `grep -r PATTERN` searches the current folder and leaves its input alone.
     let has_stdin = has_stdin && !(grep_recursive && path_args.is_empty());
+    // GNU `grep` answers in the order of its operands, ripgrep by name with its input at the end.
+    let mut rank_of: HashMap<String, usize> = HashMap::new();
+    if !is_rg {
+        for (rank, operand) in path_args.iter().enumerate() {
+            rank_of.entry(operand.clone()).or_insert(rank);
+        }
+    }
     // `-` is the standard input, wherever it stands among the files.
-    let stdin_first = path_args.first().is_some_and(|p| p == "-");
+    let stdin_rank = match path_args.iter().position(|p| p == "-") {
+        Some(0) => 0,
+        Some(rank) if !is_rg => rank,
+        _ => usize::MAX,
+    };
     let operand_count = path_args.len();
     path_args.retain(|p| p != "-" || files_mode);
     let stdin_operand = path_args.len() < operand_count;
@@ -3153,13 +3163,26 @@ pub(super) fn run_search_sync(
     let ov_base = WorkspaceWalk::override_base(&roots, cwd);
     let ov = WorkspaceWalk::compile_overrides(ov_base, &globs).map_err(|e| (2, e))?;
 
-    let results: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    // The rank of the operand, the printed name and the text of each file.
+    let results: Mutex<Vec<(usize, String, String)>> = Mutex::new(Vec::new());
+    let root_ranks: Vec<(&Path, usize)> = roots
+        .iter()
+        .zip(&real_path_args)
+        .filter_map(|(root, operand)| Some((root.as_path(), *rank_of.get(operand)?)))
+        .collect();
+    let file_ranks: HashMap<&Path, usize> = root_ranks.iter().rev().copied().collect();
+    let rank_of_path = |path: &Path| {
+        file_ranks.get(path).copied().unwrap_or_else(|| {
+            let root = root_ranks.iter().find(|(root, _)| path.starts_with(root));
+            root.map_or(0, |(_, rank)| *rank)
+        })
+    };
     let search_errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let found_any = AtomicBool::new(stdin_result.as_ref().is_some_and(|(n, _)| *n > 0));
     let explicit_files: HashSet<PathBuf> = roots.iter().filter(|r| r.is_file()).cloned().collect();
 
     struct SearchWorkerState {
-        local: Vec<(String, String)>,
+        local: Vec<(usize, String, String)>,
         local_errs: Vec<String>,
         walk_searcher: grep_searcher::Searcher,
         explicit_searcher: Option<grep_searcher::Searcher>,
@@ -3285,7 +3308,10 @@ pub(super) fn run_search_sync(
                 !is_rg,
                 line_output,
             ) {
-                Ok(Some(chunk)) => ws.local.push((display.to_owned(), chunk)),
+                Ok(Some(chunk)) => {
+                    let rank = rank_of_path(entry.abs_path);
+                    ws.local.push((rank, display.to_owned(), chunk));
+                }
                 Ok(None) => {}
                 Err(err) => {
                     // GNU grep reports unreadable files too (exit 2 unless a
@@ -3343,20 +3369,27 @@ pub(super) fn run_search_sync(
     // Null-device operands are empty files: only GNU `grep -c` reports them (`NUL:0`).
     if !is_rg && count_only && !files_with_matches {
         for raw in &null_operands {
-            collected.push((raw.clone(), format_count_line(raw, 0, show_prefix)));
+            let rank = rank_of.get(raw).copied().unwrap_or(0);
+            collected.push((rank, raw.clone(), format_count_line(raw, 0, show_prefix)));
         }
     }
-    collected.sort_by(|a, b| a.0.cmp(&b.0));
-    let total_len: usize = collected.iter().map(|(_, chunk)| chunk.len()).sum();
-    let mut out = String::with_capacity(total_len);
-    for (_, chunk) in collected {
-        out.push_str(&chunk);
-    }
+    collected.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     if let Some((_, chunk)) = stdin_result {
-        out = match stdin_first {
-            true => chunk + &out,
-            false => out + &chunk,
-        };
+        let at = collected.partition_point(|(rank, ..)| stdin_rank != 0 && *rank < stdin_rank);
+        collected.insert(at, (stdin_rank, String::new(), chunk));
+    }
+    let shows_lines = !count_only && !files_with_matches;
+    let between = match shows_lines && before_ctx + after_ctx > 0 {
+        true => "--\n",
+        false => "",
+    };
+    let total_len: usize = collected.iter().map(|(_, _, chunk)| chunk.len() + between.len()).sum();
+    let mut out = String::with_capacity(total_len);
+    for (_, _, chunk) in collected.iter().filter(|(_, _, chunk)| !chunk.is_empty()) {
+        if !out.is_empty() {
+            out.push_str(between);
+        }
+        out.push_str(chunk);
     }
 
     Ok((code, out, err_out))
@@ -3506,6 +3539,7 @@ pub(super) fn search_cached_tree(
                                 max_columns: None,
                                 keep_eol: !is_rg,
                                 count_matches: false,
+                                gnu: !is_rg,
                             },
                         ) {
                             Ok(Some(chunk_out)) => local.push((display, chunk_out)),
