@@ -6508,9 +6508,13 @@ async fn run_command_core(
     let mut stdin = stdin;
     // A command fastsh does not have, or not in this form, may exist in another shell. The
     // evaluator decides that for whole scripts.
-    let may_need_other_shell = !has_background_job
-        && literal_simple_command(&list)
-            .is_some_and(|(name, args)| super::plan::lacks_command(&name, &args, &resolved_cwd));
+    let may_need_other_shell = match (!has_background_job)
+        .then(|| literal_simple_command(&list))
+        .flatten()
+    {
+        Some((name, args)) => super::plan::lacks_command(&name, &args, &resolved_cwd).await,
+        None => false,
+    };
     if !may_need_other_shell && extra_env.is_none_or(|env| env.is_empty()) {
         if let Some(out) = try_direct_builtin(
             &list,

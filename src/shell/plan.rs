@@ -4032,20 +4032,26 @@ impl<'a> Preflight<'a> {
 
 /// Whether a literal command is neither built in nor on PATH, or is a built-in used in a way
 /// that only the real program supports, or may be meant for cmd.exe.
-pub(super) fn lacks_command(name: &str, args: &[String], cwd: &Path) -> bool {
+///
+/// The PATH probe walks the file system, so it runs on `spawn_blocking` to avoid blocking the
+/// single-threaded `LocalSet` executor.
+pub(super) async fn lacks_command(name: &str, args: &[String], cwd: &Path) -> bool {
     if is_cmd_form(name, args.iter().map(String::as_str)) || matches!(name, "egrep" | "fgrep") {
         return true;
     }
     if is_builtin_name(name) {
         return has_builtin_gap(name, args);
     }
-    !name.contains(['/', '\\', ':'])
-        && runner_win::resolve_executable(
-            OsStr::new(name),
-            cwd,
-            runner_win::cached_process_env_ref(),
-        )
-        .is_err()
+    if name.contains(['/', '\\', ':']) {
+        return false;
+    }
+    let name = OsString::from(name);
+    let cwd = cwd.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        runner_win::resolve_executable(&name, &cwd, runner_win::cached_process_env_ref()).is_err()
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Whether a built-in would reject these arguments although the real program accepts them.
@@ -16544,5 +16550,16 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lacks_command_offloads_path_probe_and_preserves_classification() {
+        let cwd = std::env::temp_dir();
+        assert!(!super::lacks_command("echo", &["hi".to_string()], &cwd).await);
+        assert!(!super::lacks_command("C:/Windows/System32/cmd.exe", &[], &cwd).await);
+        assert!(!super::lacks_command("cmd", &[], &cwd).await);
+        assert!(
+            super::lacks_command("fastsh_definitely_nonexistent_cmd_9f8e7d6c", &[], &cwd).await
+        );
     }
 }
