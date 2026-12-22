@@ -572,8 +572,6 @@ struct Adopted {
 /// Command text and working directory as the caller gave them.
 type CommandLabel = (String, Option<String>);
 
-/// The output of a running command in the form that sessions read.
-#[derive(Clone)]
 /// Snapshot returned when a running command is adopted as a session.
 pub(crate) struct AdoptedSession {
     pub(crate) id: String,
@@ -581,6 +579,8 @@ pub(crate) struct AdoptedSession {
     pub(crate) dropped: u64,
 }
 
+/// The output of a running command in the form that sessions read.
+#[derive(Clone)]
 pub(crate) struct RunningOutput(Arc<(Mutex<SessionOutputState>, Condvar)>);
 
 impl RunningOutput {
