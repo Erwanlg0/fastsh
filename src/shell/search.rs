@@ -5055,6 +5055,7 @@ impl ShellCommand for FindCommand {
 pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
     let mut i = 0;
     let mut action = false;
+    let mut negated = false;
     while i < args.len() {
         let a = &args[i];
         if a.starts_with('-') || a == "!" {
@@ -5067,20 +5068,44 @@ pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
             return Some(format!("find: unsupported flag/expression '{}' after an action", args[i]));
         }
         match args[i].as_str() {
-            "!" | "-not" | "-a" | "-and" => i += 1,
+            "!" | "-not" => {
+                negated = !negated;
+                i += 1;
+            }
+            "-a" | "-and" => {
+                if negated {
+                    return Some(format!(
+                        "find: unsupported flag/expression '{}' after negation",
+                        args[i]
+                    ));
+                }
+                i += 1;
+            }
             "-print" => {
+                if negated {
+                    return Some("find: unsupported negated '-print'".to_string());
+                }
                 action = true;
                 i += 1;
             }
-            "-print0" if i + 1 == args.len() => i += 1,
+            "-print0" if i + 1 == args.len() => {
+                if negated {
+                    return Some("find: unsupported negated '-print0'".to_string());
+                }
+                i += 1;
+            }
             "-type" if args.get(i + 1).is_some_and(|v| find_types(v).is_none()) => {
                 return Some(format!("find: unsupported flag/expression '-type {}'", args[i + 1]));
             }
             "-maxdepth" | "-mindepth" | "-type" | "-name" | "-iname" | "-path" | "-size"
             | "-newermt" => {
+                negated = false;
                 i += 2;
             }
             "-exec" => {
+                if negated {
+                    return Some("find: unsupported negated '-exec'".to_string());
+                }
                 action = true;
                 i += 1;
                 while i < args.len() && args[i] != ";" && args[i] != "+" {
@@ -5090,6 +5115,9 @@ pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
             }
             other => return Some(format!("find: unsupported flag/expression '{other}'")),
         }
+    }
+    if negated {
+        return Some("find: dangling negation '!'".to_string());
     }
     None
 }
@@ -5326,6 +5354,9 @@ pub(super) fn run_find_raw_sync(
                 i += 1;
             }
             "-exec" => {
+                if next_negated {
+                    return Err("unsupported negated '-exec'".to_string());
+                }
                 i += 1;
                 let mut cmd_parts = Vec::new();
                 let mut batch_plus = false;
@@ -5352,16 +5383,30 @@ pub(super) fn run_find_raw_sync(
                 i += 1;
             }
             "-print0" if i + 1 == args.len() => {
+                if next_negated {
+                    return Err("unsupported negated '-print0'".to_string());
+                }
                 null_sep = true;
                 i += 1;
             }
-            "-print" | "-a" | "-and" => {
-                printed |= a == "-print";
-                next_negated = false;
+            "-print" => {
+                if next_negated {
+                    return Err("unsupported negated '-print'".to_string());
+                }
+                printed = true;
+                i += 1;
+            }
+            "-a" | "-and" => {
+                if next_negated {
+                    return Err(format!("unexpected '{a}' after negation"));
+                }
                 i += 1;
             }
             other => return Err(format!("unsupported expression '{other}'")),
         }
+    }
+    if next_negated {
+        return Err("expected expression after '!'".to_string());
     }
 
     let out_paths = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -6804,6 +6849,50 @@ mod tests {
             "{r:?}"
         );
         assert!(check_find_unsupported_expr(&argv(&[".", "-print0", "-name", "*.foo"])).is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn find_rejects_negated_actions_and_isolated_negation() {
+        let dir = canonical_temp_dir("find_neg_actions");
+        fs::write(dir.join("a.txt"), "hello").unwrap();
+        let env = HashMap::new();
+        let ctx = test_ctx();
+
+        for bad in [
+            argv(&[".", "!", "-print"]),
+            argv(&[".", "-not", "-print"]),
+            argv(&[".", "!", "-print0"]),
+            argv(&[".", "!", "-exec", "echo", "{}", ";"]),
+            argv(&[".", "!", "-a", "-type", "f"]),
+            argv(&[".", "-not", "-and", "-type", "f"]),
+            argv(&[".", "!"]),
+        ] {
+            assert!(
+                check_find_unsupported_expr(&bad).is_some(),
+                "expected unsupported for {bad:?}"
+            );
+            assert!(
+                run_find_raw_sync(&bad, &dir, &env, &ctx).is_err(),
+                "expected Err from built-in find for {bad:?}"
+            );
+        }
+
+        // Valid negated predicates and double negation still work.
+        for ok in [
+            argv(&[".", "!", "-type", "d"]),
+            argv(&[".", "!", "!", "-type", "f"]),
+            argv(&[".", "-type", "f", "-a", "!", "-name", "*.rs"]),
+        ] {
+            assert!(
+                check_find_unsupported_expr(&ok).is_none(),
+                "expected supported for {ok:?}"
+            );
+            let res = run_find_raw_sync(&ok, &dir, &env, &ctx).unwrap();
+            assert_eq!(res.code, 0, "{ok:?}");
+            assert!(String::from_utf8_lossy(&res.stdout).contains("a.txt"));
+        }
+
         fs::remove_dir_all(dir).unwrap();
     }
 
