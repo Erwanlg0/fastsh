@@ -948,12 +948,8 @@ mod tests {
 
     #[test]
     fn resolve_path_prefers_existing_local_file_over_spill_handle() {
-        let dir = std::env::temp_dir().join(format!(
-            "fastsh_fence_at1_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        // Canonicalize `root` as production does so 8.3 short paths (e.g. `RUNNER~1` on CI) match.
+        let dir = fence_dir("at1");
         let spill_file = std::env::temp_dir().join(format!(
             "fastsh_fence_spill_{}.txt",
             std::process::id()
