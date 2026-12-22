@@ -356,7 +356,7 @@ fn changed_just_now(mtime_ns: Option<u128>) -> bool {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    mtime_ns.is_some_and(|t| t + 2_000_000_000 > now)
+    mtime_ns.is_some_and(|t| t.saturating_add(2_000_000_000) > now)
 }
 
 fn resolve_candidate_in_dir(candidate: &Path, exts: &[String]) -> Option<PathBuf> {
@@ -5189,5 +5189,12 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn changed_just_now_saturates_near_u128_max() {
+        assert!(changed_just_now(Some(u128::MAX)));
+        assert!(!changed_just_now(Some(0)));
+        assert!(!changed_just_now(None));
     }
 }
