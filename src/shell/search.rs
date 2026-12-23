@@ -5080,6 +5080,72 @@ impl ShellCommand for FindCommand {
     }
 }
 
+/// Tells whether a `find` expression uses `-o` or parentheses, and refuses one that the built-in
+/// would read differently from GNU find.
+///
+/// The built-in is more lenient than GNU find in a few places. That is kept for plain
+/// expressions, but anything that could select other files here belongs to the real `find`, and
+/// so does every `-exec`: the command may be `rm`.
+fn grouped_find(starts: &[String], expr: &[String]) -> Result<bool, String> {
+    let mut grouped = false;
+    // GNU find prints and matches such a start point with its slash.
+    let mut mismatch = starts
+        .iter()
+        .find(|start| start.ends_with(['/', '\\']))
+        .map(|start| format!("unsupported start point '{start}' together with '-o' or parentheses"));
+    let mut i = 0;
+    while i < expr.len() {
+        let test = expr[i].as_str();
+        let value = expr.get(i + 1).map_or("", String::as_str);
+        let same = match test {
+            "(" | ")" | "-o" | "-or" => {
+                grouped = true;
+                i += 1;
+                continue;
+            }
+            "-name" | "-iname" | "-path" => {
+                !["\\", "**", "[^", "[:", "[.", "[="]
+                    .iter()
+                    .any(|syntax| value.contains(syntax))
+                    && glob::Pattern::new(value).is_ok()
+            }
+            // An age such as `2h` or `2 days` means something else to GNU find.
+            "-newermt" => value.starts_with('@') || value.as_bytes().get(4) == Some(&b'-'),
+            "-maxdepth" | "-mindepth" | "-type" | "-size" => true,
+            "-exec" => {
+                let command = &expr[i + 1..];
+                i += command.iter().take_while(|word| *word != ";" && *word != "+").count();
+                false
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if !same && mismatch.is_none() {
+            mismatch = Some(format!(
+                "unsupported '{test} {value}' together with '-o' or parentheses"
+            ));
+        }
+        i += 2;
+    }
+    match mismatch {
+        Some(why) if grouped => Err(why),
+        _ => Ok(grouped),
+    }
+}
+
+/// The name `-name` sees for a start point: the last part of the operand as it was typed, so
+/// `.` stays `.` and does not become the name of the current directory.
+fn start_point_name(raw: &str) -> String {
+    let name = raw
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("");
+    if name.is_empty() { "/" } else { name }.to_string()
+}
+
 /// Pre-scans `find` arguments for unsupported predicates so external fallback can run
 /// before the built-in walks the filesystem.
 ///
@@ -5089,33 +5155,91 @@ impl ShellCommand for FindCommand {
 pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
     let mut i = 0;
     let mut action = false;
+    let mut paren_depth: usize = 0;
+    let mut has_top_level_or = false;
+    let mut prev_is_not = false;
+    let mut prev_is_or = false;
     while i < args.len() {
         let a = &args[i];
-        if a.starts_with('-') || a == "!" {
+        if a.starts_with('-') || matches!(a.as_str(), "!" | "(" | ")") {
             break;
         }
         i += 1;
     }
+    if let Err(why) = grouped_find(&args[..i], &args[i..]) {
+        return Some(format!("find: {why}"));
+    }
     while i < args.len() {
         if action {
-            return Some(format!("find: unsupported flag/expression '{}' after an action", args[i]));
+            return Some(format!(
+                "find: unsupported flag/expression '{}' after an action",
+                args[i]
+            ));
         }
         match args[i].as_str() {
-            "!" | "-not" | "-a" | "-and" => i += 1,
-            "-print" => {
-                action = true;
+            "!" | "-not" => {
+                prev_is_not = true;
+                prev_is_or = false;
                 i += 1;
             }
-            "-print0" if i + 1 == args.len() => i += 1,
+            "-a" | "-and" => {
+                prev_is_not = false;
+                prev_is_or = false;
+                i += 1;
+            }
+            "-o" | "-or" => {
+                if paren_depth == 0 {
+                    has_top_level_or = true;
+                }
+                prev_is_not = false;
+                prev_is_or = true;
+                i += 1;
+            }
+            "(" => {
+                paren_depth += 1;
+                prev_is_not = false;
+                prev_is_or = false;
+                i += 1;
+            }
+            ")" => {
+                paren_depth = paren_depth.saturating_sub(1);
+                prev_is_not = false;
+                prev_is_or = false;
+                i += 1;
+            }
+            "-print" | "-print0" => {
+                if paren_depth > 0 || has_top_level_or || prev_is_or || prev_is_not {
+                    return Some(format!(
+                        "find: unsupported action '{}' inside boolean expression",
+                        args[i]
+                    ));
+                }
+                action = true;
+                prev_is_not = false;
+                prev_is_or = false;
+                i += 1;
+            }
             "-type" if args.get(i + 1).is_some_and(|v| find_types(v).is_none()) => {
-                return Some(format!("find: unsupported flag/expression '-type {}'", args[i + 1]));
+                return Some(format!(
+                    "find: unsupported flag/expression '-type {}'",
+                    args[i + 1]
+                ));
             }
             "-maxdepth" | "-mindepth" | "-type" | "-name" | "-iname" | "-path" | "-size"
             | "-newermt" => {
+                prev_is_not = false;
+                prev_is_or = false;
                 i += 2;
             }
             "-exec" => {
+                if paren_depth > 0 || has_top_level_or || prev_is_or || prev_is_not {
+                    return Some(
+                        "find: unsupported action '-exec' inside boolean expression".to_string(),
+                    );
+                }
                 action = true;
+                prev_is_not = false;
+                prev_is_or = false;
                 i += 1;
                 while i < args.len() && args[i] != ";" && args[i] != "+" {
                     i += 1;
@@ -5126,6 +5250,410 @@ pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+#[derive(Clone)]
+enum FindExpr {
+    True,
+    Type(Vec<char>),
+    Name { ci: bool, pat: glob::Pattern },
+    Path { exact: bool, pat: glob::Pattern },
+    Size(SizeFilter),
+    Newer(SystemTime),
+    Not(Box<FindExpr>),
+    And(Box<FindExpr>, Box<FindExpr>),
+    Or(Box<FindExpr>, Box<FindExpr>),
+}
+
+/// One start point of `find`: where it is, how to print what is below it, and its `-name`.
+struct FindStart {
+    root: PathBuf,
+    prefix: DisplayPrefix,
+    name: String,
+}
+
+struct FindEvalCtx<'a> {
+    entry: &'a ignore::DirEntry,
+    cwd: &'a Path,
+    displays: &'a [FindStart],
+    file_name: &'a str,
+    file_name_lower: Option<String>,
+    rel: Option<String>,
+    meta: Option<Option<std::fs::Metadata>>,
+}
+
+impl<'a> FindEvalCtx<'a> {
+    fn rel(&mut self) -> &str {
+        if self.rel.is_none() {
+            let path = self.entry.path();
+            let display = if self.displays.len() == 1 {
+                self.displays.first()
+            } else {
+                // Depth identifies the starting directory even for overlapping roots.
+                let start = path.ancestors().nth(self.entry.depth());
+                self.displays
+                    .iter()
+                    .find(|s| Some(s.root.as_path()) == start)
+            };
+            let rel = match display {
+                Some(s) => s.prefix.format_walk_entry(&s.root, path, None).into_owned(),
+                None => format_path_display(self.cwd, path),
+            };
+            self.rel = Some(rel);
+        }
+        self.rel.as_deref().unwrap_or("")
+    }
+
+    fn metadata(&mut self) -> Option<&std::fs::Metadata> {
+        if self.meta.is_none() {
+            self.meta = Some(self.entry.metadata().ok());
+        }
+        self.meta.as_ref().and_then(Option::as_ref)
+    }
+
+    fn eval(&mut self, expr: &FindExpr) -> bool {
+        match expr {
+            FindExpr::True => true,
+            FindExpr::Type(kinds) => self.entry.file_type().is_some_and(|f| {
+                kinds.iter().any(|kind| match kind {
+                    'f' => f.is_file(),
+                    'd' => f.is_dir(),
+                    _ => f.is_symlink(),
+                })
+            }),
+            FindExpr::Name { ci: false, pat } => pat.matches(self.file_name),
+            FindExpr::Name { ci: true, pat } => {
+                let lower = self
+                    .file_name_lower
+                    .get_or_insert_with(|| self.file_name.to_ascii_lowercase());
+                pat.matches(lower)
+            }
+            FindExpr::Path { exact, pat } => {
+                let rel = self.rel();
+                // Retain support for matching a plain pattern against a dotted result.
+                pat.matches(rel)
+                    || (!exact
+                        && rel
+                            .strip_prefix("./")
+                            .is_some_and(|plain| pat.matches(plain)))
+            }
+            FindExpr::Size(size) => self.metadata().is_some_and(|m| {
+                // Git's `find` sees 0 bytes for a folder; Windows reports the size of its index.
+                let empty = cfg!(windows) && m.is_dir();
+                size.matches(if empty { 0 } else { m.len() })
+            }),
+            FindExpr::Newer(cutoff) => {
+                // `-newermt` is strict: modified *after* the given instant.
+                self.metadata()
+                    .and_then(|m| m.modified().ok())
+                    .is_some_and(|mtime| mtime > *cutoff)
+            }
+            FindExpr::Not(inner) => !self.eval(inner),
+            FindExpr::And(lhs, rhs) => self.eval(lhs) && self.eval(rhs),
+            FindExpr::Or(lhs, rhs) => self.eval(lhs) || self.eval(rhs),
+        }
+    }
+}
+
+struct FindParser<'a> {
+    args: &'a [String],
+    pos: usize,
+    max_depth: Option<usize>,
+    min_depth: usize,
+    null_sep: bool,
+    printed: bool,
+    exec_cmd: Option<(String, Vec<String>, bool)>,
+    depth: usize,
+    nesting: usize,
+    grouped: bool,
+    has_top_level_or: bool,
+}
+
+impl<'a> FindParser<'a> {
+    fn new(args: &'a [String], pos: usize) -> Self {
+        Self {
+            args,
+            pos,
+            max_depth: None,
+            min_depth: 0,
+            null_sep: false,
+            printed: false,
+            exec_cmd: None,
+            depth: 0,
+            nesting: 0,
+            grouped: false,
+            has_top_level_or: false,
+        }
+    }
+
+    fn peek(&self) -> Option<&'a str> {
+        self.args.get(self.pos).map(String::as_str)
+    }
+
+    fn has_action(&self) -> bool {
+        self.printed || self.null_sep || self.exec_cmd.is_some()
+    }
+
+    fn starts_term(&self) -> bool {
+        matches!(
+            self.peek(),
+            Some(
+                "!" | "-not"
+                    | "("
+                    | "-maxdepth"
+                    | "-mindepth"
+                    | "-type"
+                    | "-name"
+                    | "-iname"
+                    | "-path"
+                    | "-size"
+                    | "-newermt"
+                    | "-print"
+                    | "-print0"
+                    | "-exec"
+            )
+        )
+    }
+
+    fn parse_all(&mut self) -> Result<FindExpr, String> {
+        if self.pos >= self.args.len() {
+            return Ok(FindExpr::True);
+        }
+        let (starts, expr) = self.args.split_at(self.pos);
+        self.grouped = grouped_find(starts, expr)?;
+        let expr = self.parse_or()?;
+        if let Some(extra) = self.peek() {
+            if self.has_action() {
+                return Err(format!("unsupported expression '{extra}' after an action"));
+            }
+            if extra == ")" {
+                return Err("unexpected ')'".to_string());
+            }
+            return Err(format!("unsupported expression '{extra}'"));
+        }
+        Ok(expr)
+    }
+
+    fn parse_or(&mut self) -> Result<FindExpr, String> {
+        let mut lhs = self.parse_and()?;
+        while let Some(op @ ("-o" | "-or")) = self.peek() {
+            if self.has_action() {
+                return Err(format!("unsupported expression '{op}' after an action"));
+            }
+            if self.depth == 0 {
+                self.has_top_level_or = true;
+            }
+            self.pos += 1;
+            let rhs = self.parse_and()?;
+            lhs = FindExpr::Or(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> Result<FindExpr, String> {
+        let mut lhs = self.parse_not()?;
+        loop {
+            if let Some(op @ ("-a" | "-and")) = self.peek() {
+                if self.has_action() {
+                    return Err(format!("unsupported expression '{op}' after an action"));
+                }
+                self.pos += 1;
+                let rhs = self.parse_not()?;
+                lhs = FindExpr::And(Box::new(lhs), Box::new(rhs));
+            } else if self.starts_term() {
+                if self.has_action() {
+                    let next = self.peek().unwrap_or("");
+                    return Err(format!("unsupported expression '{next}' after an action"));
+                }
+                let rhs = self.parse_not()?;
+                lhs = FindExpr::And(Box::new(lhs), Box::new(rhs));
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_not(&mut self) -> Result<FindExpr, String> {
+        const MAX_NESTING: usize = 100;
+        if self.nesting == MAX_NESTING {
+            return Err("expression is nested too deeply".to_string());
+        }
+        self.nesting += 1;
+        let expr = self.parse_negation();
+        self.nesting -= 1;
+        expr
+    }
+
+    fn parse_negation(&mut self) -> Result<FindExpr, String> {
+        if matches!(self.peek(), Some("!" | "-not")) {
+            self.pos += 1;
+            if let Some(act @ ("-print" | "-print0" | "-exec")) = self.peek() {
+                return Err(format!(
+                    "unsupported action '{act}' inside boolean expression"
+                ));
+            }
+            let inner = self.parse_not()?;
+            Ok(FindExpr::Not(Box::new(inner)))
+        } else {
+            self.parse_primary()
+        }
+    }
+
+    fn parse_primary(&mut self) -> Result<FindExpr, String> {
+        let Some(tok) = self.peek() else {
+            return Err("expected expression".to_string());
+        };
+        if self.has_action() {
+            return Err(format!("unsupported expression '{tok}' after an action"));
+        }
+        match tok {
+            "(" => {
+                self.pos += 1;
+                if self.peek() == Some(")") {
+                    return Err("empty '()' expression".to_string());
+                }
+                self.depth += 1;
+                let inner = self.parse_or()?;
+                self.depth -= 1;
+                if self.peek() != Some(")") {
+                    return Err("unmatched '('".to_string());
+                }
+                self.pos += 1;
+                Ok(inner)
+            }
+            ")" => Err("unexpected ')'".to_string()),
+            "-maxdepth" => {
+                self.pos += 1;
+                let v = self
+                    .args
+                    .get(self.pos)
+                    .ok_or("-maxdepth requires a value")?;
+                self.max_depth = Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid -maxdepth '{v}'"))?,
+                );
+                self.pos += 1;
+                Ok(FindExpr::True)
+            }
+            "-mindepth" => {
+                self.pos += 1;
+                let v = self
+                    .args
+                    .get(self.pos)
+                    .ok_or("-mindepth requires a value")?;
+                self.min_depth = v
+                    .parse()
+                    .map_err(|_| format!("invalid -mindepth '{v}'"))?;
+                self.pos += 1;
+                Ok(FindExpr::True)
+            }
+            "-type" => {
+                self.pos += 1;
+                let v = self.args.get(self.pos).ok_or("-type requires a value")?;
+                let kinds = find_types(v).ok_or_else(|| format!("unsupported -type '{v}'"))?;
+                self.pos += 1;
+                Ok(FindExpr::Type(kinds))
+            }
+            "-name" => {
+                self.pos += 1;
+                let v = self.args.get(self.pos).ok_or("-name requires a pattern")?;
+                let pat =
+                    glob::Pattern::new(v).map_err(|e| format!("invalid -name '{v}': {e}"))?;
+                self.pos += 1;
+                Ok(FindExpr::Name { ci: false, pat })
+            }
+            "-iname" => {
+                self.pos += 1;
+                let v = self.args.get(self.pos).ok_or("-iname requires a pattern")?;
+                let pat = glob::Pattern::new(&v.to_ascii_lowercase())
+                    .map_err(|e| format!("invalid -iname '{v}': {e}"))?;
+                self.pos += 1;
+                Ok(FindExpr::Name { ci: true, pat })
+            }
+            "-path" => {
+                self.pos += 1;
+                let v = self.args.get(self.pos).ok_or("-path requires a pattern")?;
+                let pat =
+                    glob::Pattern::new(v).map_err(|e| format!("invalid -path '{v}': {e}"))?;
+                self.pos += 1;
+                Ok(FindExpr::Path {
+                    exact: self.grouped,
+                    pat,
+                })
+            }
+            "-size" => {
+                self.pos += 1;
+                let v = self.args.get(self.pos).ok_or("-size requires a value")?;
+                let sf = SizeFilter::parse(v)?;
+                self.pos += 1;
+                Ok(FindExpr::Size(sf))
+            }
+            "-newermt" => {
+                self.pos += 1;
+                let v = self
+                    .args
+                    .get(self.pos)
+                    .ok_or("-newermt requires a date or an age")?;
+                let cutoff = parse_time_spec(v, SystemTime::now())
+                    .map_err(|why| format!("invalid -newermt: {why}"))?;
+                self.pos += 1;
+                Ok(FindExpr::Newer(cutoff))
+            }
+            "-exec" => {
+                if self.depth > 0 || self.has_top_level_or {
+                    return Err(
+                        "unsupported action '-exec' inside boolean expression".to_string(),
+                    );
+                }
+                self.pos += 1;
+                let mut cmd_parts = Vec::new();
+                let mut batch_plus = false;
+                while self.pos < self.args.len() {
+                    if self.args[self.pos] == ";" {
+                        break;
+                    }
+                    if self.args[self.pos] == "+" {
+                        batch_plus = true;
+                        break;
+                    }
+                    cmd_parts.push(self.args[self.pos].clone());
+                    self.pos += 1;
+                }
+                if self.pos >= self.args.len() {
+                    return Err("-exec missing ';' or '+' terminator".to_string());
+                }
+                if cmd_parts.is_empty() {
+                    return Err("-exec missing command".to_string());
+                }
+                let prog = cmd_parts.remove(0);
+                self.exec_cmd = Some((prog, cmd_parts, batch_plus));
+                self.pos += 1;
+                Ok(FindExpr::True)
+            }
+            "-print0" => {
+                if self.depth > 0 || self.has_top_level_or {
+                    return Err(
+                        "unsupported action '-print0' inside boolean expression".to_string(),
+                    );
+                }
+                self.null_sep = true;
+                self.pos += 1;
+                Ok(FindExpr::True)
+            }
+            "-print" => {
+                if self.depth > 0 || self.has_top_level_or {
+                    return Err(
+                        "unsupported action '-print' inside boolean expression".to_string(),
+                    );
+                }
+                self.printed = true;
+                self.pos += 1;
+                Ok(FindExpr::True)
+            }
+            other => Err(format!("unsupported expression '{other}'")),
+        }
+    }
 }
 
 /// The kinds in `find -type f` or `-type f,d`, when the built-in can tell all of them apart.
@@ -5243,7 +5771,8 @@ pub(super) fn run_find_raw_sync(
 ) -> Result<FindOutput, String> {
     let stats = &ctx.stats;
     let mut i = 0;
-    while i < args.len() && !(args[i].starts_with('-') || args[i] == "!") {
+    while i < args.len() && !(args[i].starts_with('-') || matches!(args[i].as_str(), "!" | "(" | ")"))
+    {
         i += 1;
     }
     let start_points: Vec<&str> = if i == 0 {
@@ -5253,7 +5782,7 @@ pub(super) fn run_find_raw_sync(
     };
     let mut err_out = String::new();
     let mut roots: Vec<PathBuf> = Vec::new();
-    let mut prefixes = Vec::new();
+    let mut displays = Vec::new();
     for raw in &start_points {
         // A `--root` violation stays fatal; a start point that simply does not exist is not.
         let resolved = ctx.resolve_path(cwd, raw, PathAccess::Read)?;
@@ -5269,144 +5798,25 @@ pub(super) fn run_find_raw_sync(
         // Keep the operand spelling separate from the canonical path used for I/O.
         let prefix =
             operand_prefix(raw, true).unwrap_or_else(|| DisplayPrefix::resolve(cwd, &root));
-        prefixes.push(prefix);
+        displays.push(FindStart {
+            root: root.clone(),
+            prefix,
+            name: start_point_name(raw),
+        });
         roots.push(root);
     }
 
-    let mut max_depth: Option<usize> = None;
-    let mut min_depth: usize = 0;
-    let mut type_filters: Vec<(bool, Vec<char>)> = Vec::new();
-    let mut name_filters: Vec<(bool, bool, glob::Pattern)> = Vec::new();
-    let mut path_filters: Vec<(bool, glob::Pattern)> = Vec::new();
-    let mut size_filters: Vec<(bool, SizeFilter)> = Vec::new();
-    let mut newer_filters: Vec<(bool, SystemTime)> = Vec::new();
-    let mut exec_cmd: Option<(String, Vec<String>, bool)> = None;
-
-    let mut null_sep = false;
-    let mut printed = false;
-    let mut next_negated = false;
-    while i < args.len() {
-        let a = &args[i];
-        if printed || exec_cmd.is_some() {
-            return Err(format!("unsupported expression '{a}' after an action"));
-        }
-        match a.as_str() {
-            "!" | "-not" => {
-                next_negated = !next_negated;
-                i += 1;
-            }
-            "-maxdepth" => {
-                i += 1;
-                let v = args.get(i).ok_or("-maxdepth requires a value")?;
-                max_depth = Some(v.parse().map_err(|_| format!("invalid -maxdepth '{v}'"))?);
-                next_negated = false;
-                i += 1;
-            }
-            "-mindepth" => {
-                i += 1;
-                let v = args.get(i).ok_or("-mindepth requires a value")?;
-                min_depth = v.parse().map_err(|_| format!("invalid -mindepth '{v}'"))?;
-                next_negated = false;
-                i += 1;
-            }
-            "-type" => {
-                i += 1;
-                let v = args.get(i).ok_or("-type requires a value")?;
-                let kinds = find_types(v).ok_or_else(|| format!("unsupported -type '{v}'"))?;
-                type_filters.push((next_negated, kinds));
-                next_negated = false;
-                i += 1;
-            }
-            "-name" => {
-                i += 1;
-                let v = args.get(i).ok_or("-name requires a pattern")?;
-                let pat =
-                    glob::Pattern::new(v).map_err(|e| format!("invalid -name '{v}': {e}"))?;
-                name_filters.push((next_negated, false, pat));
-                next_negated = false;
-                i += 1;
-            }
-            "-iname" => {
-                i += 1;
-                let v = args.get(i).ok_or("-iname requires a pattern")?;
-                let pat = glob::Pattern::new(&v.to_ascii_lowercase())
-                    .map_err(|e| format!("invalid -iname '{v}': {e}"))?;
-                name_filters.push((next_negated, true, pat));
-                next_negated = false;
-                i += 1;
-            }
-            "-path" => {
-                i += 1;
-                let v = args.get(i).ok_or("-path requires a pattern")?;
-                let pat = glob::Pattern::new(v).map_err(|e| format!("invalid -path '{v}': {e}"))?;
-                path_filters.push((next_negated, pat));
-                next_negated = false;
-                i += 1;
-            }
-            "-size" => {
-                i += 1;
-                let v = args.get(i).ok_or("-size requires a value")?;
-                size_filters.push((next_negated, SizeFilter::parse(v)?));
-                next_negated = false;
-                i += 1;
-            }
-            "-newermt" => {
-                i += 1;
-                let v = args.get(i).ok_or("-newermt requires a date or an age")?;
-                let cutoff = parse_time_spec(v, SystemTime::now())
-                    .map_err(|why| format!("invalid -newermt: {why}"))?;
-                newer_filters.push((next_negated, cutoff));
-                next_negated = false;
-                i += 1;
-            }
-            "-exec" => {
-                i += 1;
-                let mut cmd_parts = Vec::new();
-                let mut batch_plus = false;
-                while i < args.len() {
-                    if args[i] == ";" {
-                        break;
-                    }
-                    if args[i] == "+" {
-                        batch_plus = true;
-                        break;
-                    }
-                    cmd_parts.push(args[i].clone());
-                    i += 1;
-                }
-                if i >= args.len() {
-                    return Err("-exec missing ';' or '+' terminator".to_string());
-                }
-                if cmd_parts.is_empty() {
-                    return Err("-exec missing command".to_string());
-                }
-                let prog = cmd_parts.remove(0);
-                exec_cmd = Some((prog, cmd_parts, batch_plus));
-                next_negated = false;
-                i += 1;
-            }
-            "-print0" if i + 1 == args.len() => {
-                null_sep = true;
-                i += 1;
-            }
-            "-print" | "-a" | "-and" => {
-                printed |= a == "-print";
-                next_negated = false;
-                i += 1;
-            }
-            other => return Err(format!("unsupported expression '{other}'")),
-        }
-    }
+    let mut parser = FindParser::new(args, i);
+    let expr = Arc::new(parser.parse_all()?);
+    let max_depth = parser.max_depth;
+    let min_depth = parser.min_depth;
+    let exec_cmd = parser.exec_cmd;
+    let null_sep = parser.null_sep;
 
     let out_paths = Arc::new(Mutex::new(Vec::<String>::new()));
     let walk_errors = Arc::new(Mutex::new(Vec::<String>::new()));
-    let type_filters = Arc::new(type_filters);
-    let name_filters = Arc::new(name_filters);
-    let path_filters = Arc::new(path_filters);
-    let size_filters = Arc::new(size_filters);
-    let newer_filters = Arc::new(newer_filters);
     let cwd_owned = cwd.to_path_buf();
-    let displays = Arc::new(roots.iter().cloned().zip(prefixes).collect::<Vec<_>>());
+    let displays = Arc::new(displays);
 
     struct FlushFind {
         local: Vec<String>,
@@ -5445,11 +5855,7 @@ pub(super) fn run_find_raw_sync(
         wb.build_parallel().run(|| {
             let out_paths = out_paths.clone();
             let walk_errors = walk_errors.clone();
-            let type_filters = type_filters.clone();
-            let name_filters = name_filters.clone();
-            let path_filters = path_filters.clone();
-            let size_filters = size_filters.clone();
-            let newer_filters = newer_filters.clone();
+            let expr = expr.clone();
             let cwd_owned = cwd_owned.clone();
             let displays = displays.clone();
             let ctx_worker = ctx.clone();
@@ -5483,80 +5889,26 @@ pub(super) fn run_find_raw_sync(
                 {
                     return WalkState::Continue;
                 }
-                let path = e.path();
-                let ft = e.file_type();
-
-                for (neg, kinds) in type_filters.iter() {
-                    let m = ft.is_some_and(|f| {
-                        kinds.iter().any(|kind| match kind {
-                            'f' => f.is_file(),
-                            'd' => f.is_dir(),
-                            _ => f.is_symlink(),
-                        })
-                    });
-                    if m == *neg {
-                        return WalkState::Continue;
-                    }
-                }
-
-                let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                let file_name_lower = file_name.to_ascii_lowercase();
-                for (neg, ci, pat) in name_filters.iter() {
-                    let m = if *ci {
-                        pat.matches(&file_name_lower)
-                    } else {
-                        pat.matches(file_name)
-                    };
-                    if m == *neg {
-                        return WalkState::Continue;
-                    }
-                }
-
-                let display = if displays.len() == 1 {
-                    displays.first()
-                } else {
-                    // Depth identifies the starting directory even for overlapping roots.
-                    let start = path.ancestors().nth(e.depth());
-                    displays
-                        .iter()
-                        .find(|(root, _)| Some(root.as_path()) == start)
+                let start = (e.depth() == 0)
+                    .then(|| displays.iter().find(|s| s.root == e.path()))
+                    .flatten();
+                let file_name = match start {
+                    Some(s) => s.name.as_str(),
+                    None => e.path().file_name().and_then(|n| n.to_str()).unwrap_or(""),
                 };
-                let rel = match display {
-                    Some((root, prefix)) => prefix.format_walk_entry(root, path, None).into_owned(),
-                    None => format_path_display(&cwd_owned, path),
+                let mut eval_ctx = FindEvalCtx {
+                    entry: &e,
+                    cwd: &cwd_owned,
+                    displays: &displays,
+                    file_name,
+                    file_name_lower: None,
+                    rel: None,
+                    meta: None,
                 };
-                for (neg, pat) in path_filters.iter() {
-                    // Retain support for matching a plain pattern against a dotted result.
-                    let hit = pat.matches(&rel)
-                        || rel
-                            .strip_prefix("./")
-                            .is_some_and(|plain| pat.matches(plain));
-                    if hit == *neg {
-                        return WalkState::Continue;
-                    }
+                if !eval_ctx.eval(&expr) {
+                    return WalkState::Continue;
                 }
-
-                // Size and time are checked last: they are the only tests that read metadata.
-                if !size_filters.is_empty() || !newer_filters.is_empty() {
-                    let meta = e.metadata().ok();
-                    for (neg, size) in size_filters.iter() {
-                        let hit = meta.as_ref().is_some_and(|m| size.matches(m.len()));
-                        if hit == *neg {
-                            return WalkState::Continue;
-                        }
-                    }
-                    for (neg, cutoff) in newer_filters.iter() {
-                        // `-newermt` is strict: modified *after* the given instant.
-                        let hit = meta
-                            .as_ref()
-                            .and_then(|m| m.modified().ok())
-                            .is_some_and(|mtime| mtime > *cutoff);
-                        if hit == *neg {
-                            return WalkState::Continue;
-                        }
-                    }
-                }
-
+                let rel = eval_ctx.rel().to_string();
                 flush.local.push(rel);
                 WalkState::Continue
             })
@@ -6722,6 +7074,182 @@ mod tests {
             assert_eq!(r.stdout, want, "{cmd}");
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn find_supports_or_and_grouping_parentheses() {
+        let dir = temp_dir("find_or_group");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.jsonl"), "{\"id\":1}\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "hello\n").unwrap();
+        std::fs::write(dir.join("c.log"), "skip\n").unwrap();
+        std::fs::write(dir.join("sub").join("deep.txt"), "deep\n").unwrap();
+        std::fs::write(dir.join("sub").join("my.mcp.json"), "{}\n").unwrap();
+        std::fs::write(dir.join("sub").join("fastsh.rs"), "fn main(){}\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        // Issue #245 example 1: -maxdepth 1 with -o
+        let r1 = run_command(
+            "find . -maxdepth 1 -name '*.jsonl' -o -name '*.txt'",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1.exit_code, 0, "stderr: {}", r1.stderr);
+        assert_eq!(sorted_lines(&r1.stdout), vec!["a.jsonl", "b.txt"]);
+
+        // Issue #245 example 2: grouped \( ... -o ... \)
+        let r2 = run_command(
+            r#"find . -maxdepth 2 -type f \( -name '*.mcp*' -o -name '*fastsh*' \)"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2.exit_code, 0, "stderr: {}", r2.stderr);
+        assert_eq!(
+            sorted_lines(&r2.stdout),
+            vec!["sub/fastsh.rs", "sub/my.mcp.json"]
+        );
+
+        // Precedence: AND binds tighter than OR, plus `-or` alias and implicit `.` before `(`
+        let r3 = run_command(
+            r#"find \( -type f -name '*.jsonl' -or -type d -name 'sub' \)"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r3.exit_code, 0, "stderr: {}", r3.stderr);
+        assert_eq!(sorted_lines(&r3.stdout), vec!["a.jsonl", "sub"]);
+
+        // Negated group: ! \( ... -o ... \)
+        let r4 = run_command(
+            r#"find . -maxdepth 1 -type f ! \( -name '*.log' -o -name '*.txt' \)"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r4.exit_code, 0, "stderr: {}", r4.stderr);
+        assert_eq!(sorted_lines(&r4.stdout), vec!["a.jsonl"]);
+
+        // Grouped -o combined with trailing top-level action (-exec)
+        let r5 = run_command(
+            r#"find . -maxdepth 1 \( -name '*.jsonl' -o -name '*.txt' \) -exec echo hit:{} \;"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r5.exit_code, 0, "stderr: {}", r5.stderr);
+        assert_eq!(
+            sorted_lines(&r5.stdout),
+            vec!["hit:./a.jsonl", "hit:./b.txt"]
+        );
+
+        // Unmatched parentheses fail cleanly.
+        let r_bad = run_command(r#"find . \( -name '*.txt'"#, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_ne!(r_bad.exit_code, 0, "expected error for unmatched '('");
+
+        // Actions combined with ungrouped top-level `-o` or inside `(...)` defer to external find.
+        let argv = |s: &[&str]| s.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        assert!(
+            check_find_unsupported_expr(&argv(&[".", "-name", "*.a", "-o", "-name", "*.b"]))
+                .is_none()
+        );
+        assert!(
+            check_find_unsupported_expr(&argv(&[
+                ".", "(", "-name", "*.a", "-o", "-name", "*.b", ")", "-print0"
+            ]))
+            .is_none()
+        );
+        assert!(
+            check_find_unsupported_expr(&argv(&[
+                ".", "-name", "*.a", "-o", "-name", "*.b", "-print"
+            ]))
+            .is_some()
+        );
+        assert!(
+            check_find_unsupported_expr(&argv(&[".", "(", "-name", "*.a", "-print", ")"]))
+                .is_some()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_with_or_or_parentheses_selects_what_gnu_find_selects() {
+        let dir = temp_dir("find_like_gnu").join("fastsh");
+        for file in ["a.txt", "b.txt", "c.log", "sub/x.md", "big/x.tmp"] {
+            write_file(&dir, file, "");
+        }
+        // Enough entries for Windows to report a size for the folder itself.
+        for i in 0..60 {
+            write_file(&dir, &format!("big/f{i}.md"), "");
+        }
+        let run = |expr: &str| {
+            let args = argv(&expr.split(' ').collect::<Vec<_>>());
+            assert_eq!(check_find_unsupported_expr(&args), None, "{expr}");
+            let (code, out, _) = run_find_sync(&args, &dir, &HashMap::new(), &test_ctx()).unwrap();
+            (code, out.lines().collect::<Vec<_>>().join(" "))
+        };
+        for (expr, expected) in [
+            ("big ( -size +1k -o -name *.tmp )", "big/x.tmp"),
+            ("big -maxdepth 0 -size 0", "big"),
+            (". ( -path sub/* -o -name *.log )", "./c.log"),
+            (". ( -path ./sub/* -o -name *.log )", "./c.log ./sub/x.md"),
+            (". -maxdepth 2 ( -name *.mcp* -o -name *fastsh* )", ""),
+            // The start point keeps its typed name in plain expressions too.
+            (". -name *fastsh*", ""),
+            (". -maxdepth 0 -name .", "."),
+            ("sub/ -maxdepth 0 -name sub", "sub"),
+        ] {
+            assert_eq!(run(expr), (0, expected.to_string()), "{expr}");
+        }
+        // What the built-in reads differently goes to the real `find`, and never runs here.
+        for test in [
+            "-name [^a]*.txt",
+            r"-name \[id\]*",
+            "-name [[:digit:]]*",
+            "-iname **.txt",
+            "-path ./[a",
+            "-newermt yesterday",
+            "-newermt 2h",
+        ] {
+            let grouped = argv(&format!(". ( {test} -o -name *.log )").split(' ').collect::<Vec<_>>());
+            assert!(check_find_unsupported_expr(&grouped).is_some(), "{test}");
+            assert!(run_find_sync(&grouped, &dir, &HashMap::new(), &test_ctx()).is_err());
+        }
+        for expr in [
+            ". ( -name a.txt ) -exec echo {} ;",
+            ". ( -name a.txt ) -exec echo {} +",
+            "sub/ ( -name a.txt )",
+        ] {
+            let args = argv(&expr.split(' ').collect::<Vec<_>>());
+            assert!(check_find_unsupported_expr(&args).is_some(), "{expr}");
+            assert!(run_find_sync(&args, &dir, &HashMap::new(), &test_ctx()).is_err());
+        }
+        // Parentheses and `-o` that belong to a command or a value do not count.
+        for expr in [
+            ". -name [^a]* -exec grep -o ( {} ;",
+            ". -name ( -newermt 2h",
+        ] {
+            let args = argv(&expr.split(' ').collect::<Vec<_>>());
+            assert_eq!(check_find_unsupported_expr(&args), None, "{expr}");
+        }
+
+        // Deep nesting is an error, not a stack overflow.
+        for (open, close) in [("( ", " )"), ("! ", "")] {
+            let expr = format!(". {}-type f{}", open.repeat(5000), close.repeat(5000));
+            let args = argv(&expr.split(' ').collect::<Vec<_>>());
+            let err = run_find_sync(&args, &dir, &HashMap::new(), &test_ctx()).unwrap_err();
+            assert!(err.contains("nested too deeply"), "{err}");
+        }
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[tokio::test]
