@@ -1970,6 +1970,10 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::str("encoding", Some('E'), Some("encoding")),
     FlagSpec::flag("no_messages", None, Some("no-messages")),
     FlagSpec::flag("line_regexp", Some('x'), Some("line-regexp")),
+    FlagSpec::flag("multiline", Some('U'), Some("multiline")),
+    FlagSpec::flag("no_multiline", None, Some("no-multiline")),
+    FlagSpec::flag("multiline_dotall", None, Some("multiline-dotall")),
+    FlagSpec::flag("no_multiline_dotall", None, Some("no-multiline-dotall")),
     FlagSpec::str("type_add", None, Some("type-add")),
     FlagSpec::usize_range("max_columns", Some('M'), Some("max-columns"), 0, usize::MAX),
     // `-r VALUE` is recognised by the parser when the value names a group.
@@ -2157,6 +2161,34 @@ fn split_sunk_line(raw: &[u8], keep_eol: bool) -> (&[u8], &'static str) {
 }
 
 impl SearchSink<'_> {
+    /// Prints a `-U` match, which can span lines, one line at a time.
+    fn print_block(&mut self, mat: &SinkMatch<'_>) {
+        let block = mat.bytes();
+        let mut lines: Vec<(usize, &[u8])> = Vec::new();
+        if self.only_matching {
+            let _ = self.matcher.find_iter(block, |m| {
+                let before = block[..m.start()].iter().filter(|b| **b == b'\n').count();
+                let parts = block[m].split(|b| *b == b'\n').enumerate();
+                // Like ripgrep, a matched newline alone prints nothing.
+                lines.extend(parts.filter(|(_, part)| !part.is_empty()).map(|(i, part)| (before + i, part)));
+                true
+            });
+        } else {
+            lines.extend(mat.lines().enumerate());
+        }
+        let first = mat.line_number().unwrap_or(0);
+        for (i, line) in lines {
+            let text = String::from_utf8_lossy(trim_crlf_bytes(line));
+            let number = first + i as u64;
+            let _ = match (self.prefix_name, self.line_nums) {
+                (Some(p), true) => writeln!(self.out, "{p}:{number}:{text}"),
+                (Some(p), false) => writeln!(self.out, "{p}:{text}"),
+                (None, true) => writeln!(self.out, "{number}:{text}"),
+                (None, false) => writeln!(self.out, "{text}"),
+            };
+        }
+    }
+
     fn hits(&self, line: &[u8]) -> u64 {
         let mut hits = 0;
         let _ = self.matcher.find_iter(line, |_| {
@@ -2172,7 +2204,7 @@ impl Sink for SearchSink<'_> {
 
     fn matched(
         &mut self,
-        _searcher: &grep_searcher::Searcher,
+        searcher: &grep_searcher::Searcher,
         mat: &SinkMatch<'_>,
     ) -> Result<bool, Self::Error> {
         if self.abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
@@ -2184,6 +2216,10 @@ impl Sink for SearchSink<'_> {
         }
         if self.quiet || self.files_with_matches {
             return Ok(false);
+        }
+        if searcher.multi_line_with_matcher(self.matcher) {
+            self.print_block(mat);
+            return Ok(true);
         }
         let match_line = || {
             if self.matcher.line_terminator() == Some(grep_matcher::LineTerminator::byte(b'\n')) {
@@ -2422,6 +2458,7 @@ fn end_of_nth_match(
         None,
         None,
         false,
+        false,
     )
     .search_slice(matcher, &buf[bom..], &mut found)
     .ok()?;
@@ -2438,6 +2475,7 @@ fn build_searcher(
     max_count: Option<u64>,
     grep_encoding: Option<grep_searcher::Encoding>,
     bom_sniffing: bool,
+    multiline: bool,
 ) -> grep_searcher::Searcher {
     let mut b = SearcherBuilder::new();
     b.binary_detection(bin_det)
@@ -2447,6 +2485,7 @@ fn build_searcher(
                 .unwrap_or_else(grep_matcher::LineTerminator::crlf),
         )
         .line_number(true)
+        .multi_line(multiline)
         .invert_match(invert_match)
         .before_context(before_ctx)
         .after_context(after_ctx)
@@ -2737,6 +2776,29 @@ fn search_one_file(
     Ok(None)
 }
 
+/// Whether `rg` runs with `-U`, and an error for options that ripgrep applies to whole matches
+/// instead of lines then. The real `rg` runs those.
+pub(super) fn rg_multiline(parsed: &crate::args::ParsedArgs) -> Result<bool, String> {
+    if parsed.last_of(&["multiline", "no_multiline"]) != Some("multiline") {
+        return Ok(false);
+    }
+    for (id, flag) in [
+        ("after_context", "-A"),
+        ("before_context", "-B"),
+        ("context", "-C"),
+        ("count", "-c"),
+        ("invert_match", "-v"),
+        ("max_columns", "-M"),
+        ("max_count", "-m"),
+        ("replace", "--replace"),
+    ] {
+        if parsed.has(id) {
+            return Err(format!("rg: unsupported flag combination -U and {flag}"));
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn run_search_sync(
     is_rg: bool,
     args: &[String],
@@ -2762,6 +2824,12 @@ pub(super) fn run_search_sync(
     // and `rg` keep extended / literal syntax untouched.
     let basic_regexp = !is_rg && !fixed_strings && !parsed.has("extended_regexp");
     let word_regexp = parsed.has("word_regexp");
+    let multiline = is_rg && rg_multiline(&parsed).map_err(|e| (2, e))?;
+    let multiline_dotall = multiline
+        && matches!(
+            parsed.last_of(&["multiline_dotall", "no_multiline_dotall"]),
+            Some("multiline_dotall")
+        );
     let invert_match = parsed.has("invert_match");
     let show_line_numbers = match parsed.last_of(&["line_number", "no_line_number"]) {
         Some("line_number") => Some(true),
@@ -2976,12 +3044,18 @@ pub(super) fn run_search_sync(
 
     let mut builder = RegexMatcherBuilder::new();
     builder.fixed_strings(fixed_strings);
-    // CRLF mode removes CR from character classes without reporting an
-    // error, so select LF up front for patterns such as [ \r].
-    if matcher_patterns
+    if multiline {
+        // Multiline mode (`-U`/`--multiline`): leave `line_terminator` unset and
+        // skip `crlf(true)` so `matcher.line_terminator()` stays `None` (required
+        // by `grep-searcher` to activate multiline search) and `\s`/`[\s\S]` can
+        // match across `\n` and `\r\n`.
+        builder.dot_matches_new_line(multiline_dotall);
+    } else if matcher_patterns
         .iter()
         .any(|p| pattern_mentions_cr(p, fixed_strings))
     {
+        // CRLF mode removes CR from character classes without reporting an
+        // error, so select LF up front for patterns such as [ \r].
         builder.line_terminator(Some(b'\n'));
     } else {
         builder.crlf(true);
@@ -3037,7 +3111,8 @@ pub(super) fn run_search_sync(
                     .map(|start| (file.try_clone(), start));
             }
             // `-m`, `-q` and `-l` need no more input once they have their matches.
-            let one_is_enough = quiet || files_with_matches;
+            // A `-U` match can need lines that have not arrived yet, so that reads everything.
+            let one_is_enough = !multiline && (quiet || files_with_matches);
             let wanted = match max_count {
                 Some(max) if !one_is_enough || max == 0 => Some(max),
                 _ => one_is_enough.then_some(1),
@@ -3088,6 +3163,7 @@ pub(super) fn run_search_sync(
             max_count,
             searcher_enc,
             if use_fb { false } else { bom_sniffing },
+            multiline,
         );
         let label = if is_rg { "<stdin>" } else { "(standard input)" };
         let show_label = force_heading.unwrap_or(!path_args.is_empty());
@@ -3233,6 +3309,7 @@ pub(super) fn run_search_sync(
                 max_count,
                 explicit_grep_enc.clone(),
                 bom_sniffing,
+                multiline,
             );
             let explicit_searcher = if !text_mode && !explicit_files.is_empty() {
                 Some(build_searcher(
@@ -3244,6 +3321,7 @@ pub(super) fn run_search_sync(
                     max_count,
                     explicit_grep_enc.clone(),
                     bom_sniffing,
+                    multiline,
                 ))
             } else {
                 None
@@ -3259,6 +3337,7 @@ pub(super) fn run_search_sync(
                         max_count,
                         Some(ge),
                         false,
+                        multiline,
                     )
                 })
             } else {
@@ -3463,6 +3542,7 @@ pub(super) fn search_cached_tree(
                     max_count,
                     explicit_grep_enc_worker,
                     bom_sniffing,
+                    false,
                 );
                 let mut fallback_searcher = if encoding_mode == EncodingMode::Auto {
                     fallback_enc.and_then(to_grep_encoding).map(|ge| {
@@ -3474,6 +3554,7 @@ pub(super) fn search_cached_tree(
                             after_ctx,
                             max_count,
                             Some(ge),
+                            false,
                             false,
                         )
                     })
@@ -7534,6 +7615,138 @@ mod tests {
         }
         let (code, out, err) = search(true, &["-l", foo, "-t", "nosuchtype", "needle"], &dir);
         assert_eq!((code, out.as_str(), err.as_str()), (1, "", ""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rg_multiline_and_dotall_work_across_files_and_stdin() {
+        let dir = temp_dir("rg_multiline");
+        let jsx = "<div>\n  <Button id=\"save\">\n    <Icon name=\"check\" />\n  </Button>\n</div>\n";
+        std::fs::write(dir.join("app.tsx"), jsx).unwrap();
+        std::fs::write(dir.join("crlf.tsx"), jsx.replace('\n', "\r\n")).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        // Cross-line regex with -U / --multiline on LF and CRLF files.
+        let r = run_command(
+            r#"rg -n -U '<Button[^>]*>[\s\S]{0,120}<Icon\b' app.tsx"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert_eq!(
+            r.stdout,
+            "2:  <Button id=\"save\">\n3:    <Icon name=\"check\" />\n"
+        );
+
+        let r_crlf = run_command(
+            r#"rg -n --multiline '<Button[^>]*>[\s\S]{0,120}<Icon\b' crlf.tsx"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_crlf.exit_code, 0, "stderr: {}", r_crlf.stderr);
+        assert_eq!(
+            r_crlf.stdout,
+            "2:  <Button id=\"save\">\n3:    <Icon name=\"check\" />\n"
+        );
+
+        // Directory walk finds both files with per-line filename + line-number prefixes.
+        let r_dir = run_command(
+            r#"rg -n -U '<Button[^>]*>[\s\S]{0,120}<Icon\b' ."#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_dir.exit_code, 0, "stderr: {}", r_dir.stderr);
+        assert!(r_dir.stdout.contains("app.tsx:2:  <Button id=\"save\">\n"));
+        assert!(r_dir.stdout.contains("app.tsx:3:    <Icon name=\"check\" />\n"));
+        assert!(r_dir.stdout.contains("crlf.tsx:2:  <Button id=\"save\">\n"));
+        assert!(r_dir.stdout.contains("crlf.tsx:3:    <Icon name=\"check\" />\n"));
+
+        // Without --multiline-dotall, `.` does not match `\n`.
+        let r_no_dotall = run_command("rg -U 'Button.*Icon' app.tsx", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_no_dotall.exit_code, 1, "stdout: {}", r_no_dotall.stdout);
+
+        // With --multiline-dotall, `.` matches across `\n`.
+        let r_dotall = run_command(
+            "rg -n -U --multiline-dotall 'Button.*Icon' app.tsx",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_dotall.exit_code, 0, "stderr: {}", r_dotall.stderr);
+        assert_eq!(
+            r_dotall.stdout,
+            "2:  <Button id=\"save\">\n3:    <Icon name=\"check\" />\n"
+        );
+
+        // --no-multiline and --no-multiline-dotall override earlier flags.
+        let r_override = run_command(
+            "rg -U --multiline-dotall --no-multiline-dotall 'Button.*Icon' app.tsx",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_override.exit_code, 1);
+
+        let r_off = run_command(
+            r#"rg -U --no-multiline 'Button[^>]*>\n' app.tsx"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_off.exit_code, 2);
+
+        std::fs::write(dir.join("pairs.txt"), "a\nb\na\nb\n").unwrap();
+        // A match that ends in the line's newline is still printed by -o.
+        let r_eol = run_command(r"rg -U -n -o 'b\n' pairs.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_eol.stdout, "2:b\n4:b\n", "stderr: {}", r_eol.stderr);
+
+        // ripgrep applies these to whole matches, so the real one runs them.
+        for flag in ["-A1", "-B1", "-C1", "-c", "-v", "-M9", "-m1", "--replace=X"] {
+            let args = argv(&["-U", flag, "a", "pairs.txt"]);
+            let why = super::super::exec::check_unsupported_flag_for_fallback("rg", &args);
+            assert!(why.is_some_and(|why| why.contains("-U and")), "{flag}");
+            assert!(run_search_sync(true, &args, &dir, false, None, None, &test_ctx()).is_err());
+            let without = argv(&["-U", "--no-multiline", flag, "a", "pairs.txt"]);
+            assert_eq!(super::super::exec::check_unsupported_flag_for_fallback("rg", &without), None);
+        }
+
+        let r_only = run_command(
+            r#"rg -U -n -o 'Button[^>]*>\n    <Icon' app.tsx"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_only.exit_code, 0, "stderr: {}", r_only.stderr);
+        assert_eq!(r_only.stdout, "2:Button id=\"save\">\n3:    <Icon\n");
+
+        // Stdin pipeline with -U.
+        let r_stdin = run_command(
+            r#"cat app.tsx | rg -n -U '<Button[^>]*>[\s\S]{0,120}<Icon\b'"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_stdin.exit_code, 0, "stderr: {}", r_stdin.stderr);
+        assert_eq!(
+            r_stdin.stdout,
+            "2:  <Button id=\"save\">\n3:    <Icon name=\"check\" />\n"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 

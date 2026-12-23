@@ -1276,6 +1276,7 @@ pub(super) fn check_unsupported_flag_for_fallback(name: &str, args: &[String]) -
         {
             Some("rg: unsupported flag combination -M, -v and --replace".to_string())
         }
+        Ok(parsed) if name == "rg" => super::search::rg_multiline(&parsed).err(),
         Ok(parsed) if name == "stat" => crate::builtins_text::stat_unsupported_format(&parsed),
         Ok(_) if name == "jq" => crate::builtins_code::jq_unsupported_filter_reason(args),
         Ok(parsed) if name == "touch" => crate::builtins_text::touch_unknown_date(&parsed),
