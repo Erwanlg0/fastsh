@@ -14,7 +14,7 @@
 
 - `fastsh run <cmd> [--cwd <dir>] [--timeout-ms <ms>] [--stdin | --no-stdin]`: Run a single command in-process or externally (auto-forwards piped/file stdin; supports heredocs `<<`/`<<-` and herestrings `<<<`)
 - `fastsh batch [cmds...] [--cwd <dir>] [--max-concurrency <n>] [--timeout-ms <ms>] [--stdin]`: Run parallel commands
-- `fastsh doctor`: Benchmark built-ins, PS 5.1 baseline, `rg` cache, filesystem, and search config
+- `fastsh doctor [--json]`: Benchmark built-ins, PS 5.1 baseline, `rg` cache, filesystem, and search config
 - `fastsh install [--dry-run] [--root <dir>] [--with-rules] [--no-hooks] [--only <id,...>] [--no-copy | --binary <path>]`: Install binary (or register an in-place / Scoop / winget binary) + Start Menu `fastsh.lnk`, patch MCP configs (`.fastsh.bak`), and optionally add `always_on` rules, `SKILL.md`, and `PreToolUse` hooks
 - `fastsh uninstall [--dry-run]`: Remove MCP entries, rules, `fastsh` hooks, and `fastsh.lnk`
 - `fastsh update [--check]`: Explicitly check for and apply SHA-256-verified GitHub release updates (never runs automatically)

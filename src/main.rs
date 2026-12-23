@@ -86,7 +86,11 @@ enum Commands {
         stdin: bool,
     },
     /// Run 1-second latency profiler and Windows 11 Dev Drive check
-    Doctor,
+    Doctor {
+        /// Output structured JSON instead of human-readable text (omits personal paths)
+        #[arg(long)]
+        json: bool,
+    },
     /// Auto-configure fastsh for installed AI coding agents
     Install {
         /// Preview detected agents and target config paths without modifying files
@@ -1496,8 +1500,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 std::process::exit(exit_code);
             }
         }
-        Commands::Doctor => {
-            println!("{}", session::run_doctor().await);
+        Commands::Doctor { json } => {
+            println!("{}", session::run_doctor(json).await);
         }
         Commands::Install {
             dry_run,
