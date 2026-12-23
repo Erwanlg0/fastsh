@@ -852,6 +852,8 @@ mod git_bash {
             };
             let tick = fs::metadata(&bin).unwrap().modified().unwrap();
             let own = bin.join("base64.cmd");
+            // The warm entry is checked by the directory's modified time, which moves in ticks.
+            std::thread::sleep(std::time::Duration::from_millis(20));
             fs::write(&own, []).unwrap();
             set_time(tick);
             assert_eq!(find("base64").unwrap(), own);

@@ -7466,7 +7466,8 @@ mod tests {
                 r.stderr
             );
         }
-        fs::remove_dir_all(dir).unwrap();
+        // A program killed at the deadline can still hold `dir` as its working directory.
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

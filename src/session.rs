@@ -5350,12 +5350,12 @@ mod tests {
         }
 
         // R2-P1-3: Stderr inside `diff <(...)` and `"$(...)"` streams live in session mode
-        // well before an 800 ms trailing sleep completes.
+        // well before a 3 s trailing sleep completes.
         let mgr = SessionManager::new();
         let t_ps = Instant::now();
         let s_ps = mgr
             .start_with_root_opts(
-                "diff <(python -c \"import sys,time; sys.stderr.write('123'); sys.stderr.flush(); time.sleep(0.8)\") <(echo ok)",
+                "diff <(python -c \"import sys,time; sys.stderr.write('123'); sys.stderr.flush(); time.sleep(3)\") <(echo ok)",
                 Some(&cwd),
                 Some(&base),
                 Some("123"),
@@ -5367,14 +5367,14 @@ mod tests {
         assert!(s_ps.contains("123"), "diff proc-sub stderr missing: {s_ps:?}");
         let _ = mgr.kill(&ps_id);
         assert!(
-            ps_ms < 550,
-            "diff proc-sub stderr waited for 800ms sleep instead of streaming live ({ps_ms}ms)"
+            ps_ms < 2_000,
+            "diff proc-sub stderr waited for the 3s sleep instead of streaming live ({ps_ms}ms)"
         );
 
         let t_cs = Instant::now();
         let s_cs = mgr
             .start_with_root_opts(
-                "for i in 1; do echo \"$(python -c 'import sys,time; sys.stderr.write(\"123\"); sys.stderr.flush(); time.sleep(0.8)')\"; done",
+                "for i in 1; do echo \"$(python -c 'import sys,time; sys.stderr.write(\"123\"); sys.stderr.flush(); time.sleep(3)')\"; done",
                 Some(&cwd),
                 Some(&base),
                 Some("123"),
@@ -5386,8 +5386,8 @@ mod tests {
         assert!(s_cs.contains("123"), "cmd-subst stderr missing: {s_cs:?}");
         let _ = mgr.kill(&cs_id);
         assert!(
-            cs_ms < 550,
-            "cmd-subst stderr waited for 800ms sleep instead of streaming live ({cs_ms}ms)"
+            cs_ms < 2_000,
+            "cmd-subst stderr waited for the 3s sleep instead of streaming live ({cs_ms}ms)"
         );
 
         let _ = std::fs::remove_dir_all(&base);

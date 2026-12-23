@@ -353,6 +353,18 @@ mod tests {
         (file, cmd)
     }
 
+    /// Waits for the first write. On a busy machine the program can take seconds to start, and
+    /// ending it before then would leave nothing to tell "ended" from "never ran".
+    async fn started(file: &std::path::Path) {
+        for _ in 0..500 {
+            if std::fs::metadata(file).is_ok_and(|m| m.len() > 0) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the command never ran");
+    }
+
     async fn assert_ended(file: &std::path::Path) {
         tokio::time::sleep(Duration::from_millis(400)).await;
         let size = || std::fs::metadata(file).map_or(0, |m| m.len());
@@ -371,6 +383,7 @@ mod tests {
             .await
             .unwrap();
         let (id, s) = (session_of(&out).unwrap().to_string(), sessions.clone());
+        started(&file).await;
         tokio::task::spawn_blocking(move || s.kill(&id).unwrap())
             .await
             .unwrap();
@@ -380,7 +393,7 @@ mod tests {
         let request = CancelHandle::new();
         let (r, h) = (request.clone(), host(&sessions, 5_000));
         let running = tokio::spawn(async move { run(job(&cmd, None), Some(&r), &h).await });
-        tokio::time::sleep(Duration::from_millis(900)).await;
+        started(&file).await;
         request.cancel();
         let out = running.await.unwrap().unwrap();
         assert!(session_of(&out).is_none() && !out.timed_out && out.exit_code == 124);
@@ -388,8 +401,10 @@ mod tests {
 
         let (file, cmd) = beating("drop");
         let h = host(&sessions, 5_000);
-        let _ =
-            tokio::time::timeout(Duration::from_millis(900), run(job(&cmd, None), None, &h)).await;
+        tokio::select! {
+            _ = run(job(&cmd, None), None, &h) => {}
+            () = started(&file) => {}
+        }
         assert_ended(&file).await;
         assert!(sessions.list().unwrap().contains("no active sessions"));
     }
