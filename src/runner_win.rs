@@ -2487,19 +2487,19 @@ mod cmd_lookup {
         fn cmd_finds_programs_on_path_first_and_project_scripts_still_run() {
             let f = fixture("run");
             for (args, want) in [
-                (vec!["/c", "tool"], "TOOL-PATH"),
-                (vec!["/c", "tool & echo x"], "TOOL-PATH\r\nx"),
+                (vec!["/d", "/c", "tool"], "TOOL-PATH"),
+                (vec!["/d", "/c", "tool & echo x"], "TOOL-PATH\r\nx"),
                 (vec!["/d", "/s", "/c", "echo x & call tool"], "x \r\nTOOL-PATH"),
-                (vec!["/c", "shim"], "TOOL-PATH"),
-                (vec!["/c", "build.bat", "1"], "BUILD 1"),
-                (vec!["/c", "build", "1"], "BUILD 1"),
-                (vec!["/c", r".\build.bat 1"], "BUILD 1"),
-                (vec!["/c", "echo x& call build.bat 1"], "x\r\nBUILD 1"),
-                (vec!["/c", "cmd", "/c", "build.bat", "1"], "BUILD 1"),
-                (vec!["/c", "cmd", "/c", "tool"], "TOOL-PATH"),
-                (vec!["/c", "tool & build.bat"], "TOOL-PATH\r\n'build.bat' is not recognized as an internal or external command,\r\noperable program or batch file."),
-                (vec!["/c", "if exist build.bat build 1"], "BUILD 1"),
-                (vec!["/c", "cd sub dir&& inner"], "INNER"),
+                (vec!["/d", "/c", "shim"], "TOOL-PATH"),
+                (vec!["/d", "/c", "build.bat", "1"], "BUILD 1"),
+                (vec!["/d", "/c", "build", "1"], "BUILD 1"),
+                (vec!["/d", "/c", r".\build.bat 1"], "BUILD 1"),
+                (vec!["/d", "/c", "echo x& call build.bat 1"], "x\r\nBUILD 1"),
+                (vec!["/d", "/c", "cmd", "/d", "/c", "build.bat", "1"], "BUILD 1"),
+                (vec!["/d", "/c", "cmd", "/d", "/c", "tool"], "TOOL-PATH"),
+                (vec!["/d", "/c", "tool & build.bat"], "TOOL-PATH\r\n'build.bat' is not recognized as an internal or external command,\r\noperable program or batch file."),
+                (vec!["/d", "/c", "if exist build.bat build 1"], "BUILD 1"),
+                (vec!["/d", "/c", "cd sub dir&& inner"], "INNER"),
             ] {
                 assert_eq!(f.run(Path::new(CMD), &args), want, "{args:?}");
             }
@@ -2537,7 +2537,7 @@ mod cmd_lookup {
             let mut f = fixture("caller");
             f.env
                 .insert("nodefaultcurrentdirectoryinexepath".into(), "0".into());
-            let vars = f.run(Path::new(CMD), &["/c", "set NoDefaultCurrent"]);
+            let vars = f.run(Path::new(CMD), &["/d", "/c", "set NoDefaultCurrent"]);
             assert_eq!(vars, "nodefaultcurrentdirectoryinexepath=0");
             std::fs::remove_dir_all(&f.base).unwrap();
         }
