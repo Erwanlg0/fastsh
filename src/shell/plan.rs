@@ -8008,29 +8008,46 @@ fn translate_regex(pat: &[(char, bool)]) -> String {
     out
 }
 
+const COND_REGEX_CACHE_CAP: usize = 64;
+
 fn match_regex(text: &str, pat: &[(char, bool)], frame: &mut PlanFrame) -> Result<bool, String> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<String, grep_regex::RegexMatcher>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
     let source = translate_regex(pat);
-    let matcher = grep_regex::RegexMatcherBuilder::new()
-        .dot_matches_new_line(true)
-        .build(&source)
-        .map_err(|_| {
-            let shown: String = pat.iter().map(|p| p.0).collect();
-            format!("invalid regular expression `{shown}`")
-        })?;
-    let mut caps = matcher
-        .new_captures()
-        .map_err(|e| format!("regular expression: {e}"))?;
-    let hit = matcher
-        .captures(text.as_bytes(), &mut caps)
-        .map_err(|e| format!("regular expression: {e}"))?;
-    let groups = if hit { caps.len() } else { 0 };
-    let elems = (0..groups)
-        .map(|g| {
-            caps.get(g)
-                .map_or("", |m| &text[m.start()..m.end()])
-                .to_string()
-        })
-        .collect();
+    let (hit, elems) = CACHE.with(|cache| -> Result<(bool, Vec<String>), String> {
+        let mut map = cache.borrow_mut();
+        if !map.contains_key(&source) {
+            let compiled = grep_regex::RegexMatcherBuilder::new()
+                .dot_matches_new_line(true)
+                .build(&source)
+                .map_err(|_| {
+                    let shown: String = pat.iter().map(|p| p.0).collect();
+                    format!("invalid regular expression `{shown}`")
+                })?;
+            if map.len() >= COND_REGEX_CACHE_CAP {
+                map.clear();
+            }
+            map.insert(source.clone(), compiled);
+        }
+        let matcher = map.get(&source).expect("regex just inserted");
+        let mut caps = matcher
+            .new_captures()
+            .map_err(|e| format!("regular expression: {e}"))?;
+        let hit = matcher
+            .captures(text.as_bytes(), &mut caps)
+            .map_err(|e| format!("regular expression: {e}"))?;
+        let groups = if hit { caps.len() } else { 0 };
+        let elems = (0..groups)
+            .map(|g| {
+                caps.get(g)
+                    .map_or("", |m| &text[m.start()..m.end()])
+                    .to_string()
+            })
+            .collect();
+        Ok((hit, elems))
+    })?;
     frame.set_array("BASH_REMATCH", elems);
     Ok(hit)
 }
