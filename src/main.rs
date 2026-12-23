@@ -134,9 +134,9 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Evaluate a PreToolUse hook payload from stdin for antigravity, claude-code, zcode, or atomcode
+    /// Evaluate a PreToolUse hook payload from stdin for antigravity, claude-code, zcode, atomcode, or opencode
     Hook {
-        /// Target agent host: antigravity, claude-code, zcode, or atomcode
+        /// Target agent host: antigravity, claude-code, zcode, atomcode, or opencode
         host: String,
     },
     /// Start MCP stdio server

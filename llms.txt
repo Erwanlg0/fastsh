@@ -18,7 +18,7 @@
 - `fastsh install [--dry-run] [--root <dir>] [--with-rules] [--no-hooks] [--only <id,...>] [--no-copy | --binary <path>]`: Install binary (or register an in-place / Scoop / winget binary) + Start Menu `fastsh.lnk`, patch MCP configs (`.fastsh.bak`), and optionally add `always_on` rules, `SKILL.md`, and `PreToolUse` hooks
 - `fastsh uninstall [--dry-run]`: Remove MCP entries, rules, `fastsh` hooks, and `fastsh.lnk`
 - `fastsh update [--check]`: Explicitly check for and apply SHA-256-verified GitHub release updates (never runs automatically)
-- `fastsh hook <antigravity|claude-code|zcode|atomcode>`: Evaluate `PreToolUse` JSON stdin (`# allow-shell` or `FASTSH_DISABLE_HOOK=1` bypasses)
+- `fastsh hook <antigravity|claude-code|zcode|atomcode|opencode>`: Evaluate `PreToolUse` JSON stdin (`# allow-shell` or `FASTSH_DISABLE_HOOK=1` bypasses; OpenCode v2 intercepts `shell`/`bash` via `opencode/plugins/fastsh-guard.js` and fails open)
 - `fastsh stats [--window 24h|7d|all] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--json]`: Print summary from `%LOCALAPPDATA%\fastsh\metrics.jsonl`
 - `fastsh ui [--port <n>] [--no-open] [--browser] [--from YYYY-MM-DD] [--to YYYY-MM-DD]`: Serve `127.0.0.1` dashboard (also launched on 0-arg double-click)
 - `fastsh mcp [--root <dir>]`: Start stdio MCP server

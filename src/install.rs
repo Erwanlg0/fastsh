@@ -1120,12 +1120,77 @@ const NATIVE_SHELL_ALLOW_TOKENS: &[&str] = &[
     "fastsh uninstall",
 ];
 
+fn render_opencode_guard_js(exe_path: &str) -> String {
+    let exe_literal = serde_json::to_string(exe_path).unwrap_or_else(|_| "\"fastsh\"".to_string());
+    format!(
+        r#"// Managed by fastsh (`fastsh install --with-rules`). Remove with `fastsh uninstall`.
+import {{ spawnSync }} from "node:child_process";
+
+const FASTSH_EXE = {exe_literal};
+
+function envFlagEnabled(name) {{
+  const v = (process.env[name] ?? "").trim().toLowerCase();
+  return Boolean(v && v !== "0" && v !== "false" && v !== "no" && v !== "off");
+}}
+
+export default {{
+  id: "fastsh-guard",
+  async setup(ctx) {{
+    await ctx.tool.hook("execute.before", async (event) => {{
+      if (envFlagEnabled("FASTSH_DISABLE_HOOK")) return;
+      const tool = typeof event?.tool === "string" ? event.tool : "";
+      const toolLow = tool.toLowerCase();
+      if (toolLow !== "shell" && toolLow !== "bash") return;
+      const input = event?.input && typeof event.input === "object" ? event.input : {{}};
+      const cmd = String(input.command ?? input.cmd ?? input.CommandLine ?? "");
+      if (!cmd.trim()) return;
+      const background = Boolean(input.background ?? input.run_in_background ?? input.runInBackground);
+      const cwd = String(input.workdir ?? input.cwd ?? ctx?.location?.directory ?? "");
+      const payload = {{
+        tool,
+        input: {{
+          command: cmd,
+          ...(background ? {{ background: true }} : {{}}),
+          ...(cwd ? {{ cwd }} : {{}}),
+        }},
+        ...(cwd ? {{ cwd }} : {{}}),
+      }};
+      let res;
+      try {{
+        res = spawnSync(FASTSH_EXE, ["hook", "opencode"], {{
+          input: JSON.stringify(payload),
+          encoding: "utf8",
+          windowsHide: true,
+          timeout: 5000,
+          shell: false,
+        }});
+      }} catch {{
+        return;
+      }}
+      if (!res || res.error || res.status !== 0 || !res.stdout) return;
+      let parsed;
+      try {{
+        parsed = JSON.parse(res.stdout);
+      }} catch {{
+        return;
+      }}
+      if (parsed?.decision === "deny" && typeof parsed?.reason === "string" && parsed.reason) {{
+        throw new Error(parsed.reason);
+      }}
+    }});
+  }},
+}};
+"#
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookHost {
     Antigravity,
     ClaudeCode,
     Zcode,
     AtomCode,
+    OpenCode,
 }
 
 impl HookHost {
@@ -1135,8 +1200,9 @@ impl HookHost {
             "claude-code" | "claude" => Ok(Self::ClaudeCode),
             "zcode" | "zcode-cli" => Ok(Self::Zcode),
             "atomcode" | "atom-code" => Ok(Self::AtomCode),
+            "opencode" => Ok(Self::OpenCode),
             other => Err(format!(
-                "unsupported hook host '{other}' (expected antigravity, claude-code, zcode, or atomcode)"
+                "unsupported hook host '{other}' (expected antigravity, claude-code, zcode, atomcode, or opencode)"
             )),
         }
     }
@@ -1147,6 +1213,7 @@ fn allow_json(host: HookHost) -> String {
         HookHost::Antigravity => r#"{"decision":"ask"}"#.to_string(),
         HookHost::ClaudeCode | HookHost::Zcode => "{}".to_string(),
         HookHost::AtomCode => r#"{"action":"allow"}"#.to_string(),
+        HookHost::OpenCode => r#"{"decision":"allow"}"#.to_string(),
     }
 }
 
@@ -1185,6 +1252,7 @@ fn deny_json(host: HookHost, call: &BlockedCall) -> String {
             }
         }),
         HookHost::AtomCode => json!({ "action": "block", "reason": reason }),
+        HookHost::OpenCode => json!({ "decision": "deny", "reason": reason }),
     }
     .to_string()
 }
@@ -1199,7 +1267,7 @@ fn deny_reason(host: HookHost, call: &BlockedCall) -> String {
             "`call_mcp_tool` with ServerName \"fastsh\", ToolName \"run\", Arguments {next}"
         ),
         HookHost::ClaudeCode | HookHost::AtomCode => format!("`mcp__fastsh__run` with {next}"),
-        HookHost::Zcode => format!("the fastsh `run` tool with {next}"),
+        HookHost::Zcode | HookHost::OpenCode => format!("the fastsh `run` tool with {next}"),
     };
     format!(
         "Blocked by fastsh hook. Call {route}.\nIf that tool is missing, or fastsh reports `shell parse error`, or the command needs a live terminal or desktop window, send it again here with `# allow-shell` on its own last line."
@@ -1459,6 +1527,7 @@ fn hook_host_reach(host: HookHost, homes: &HomePaths, cwd: Option<&str>) -> Reac
         HookHost::ClaudeCode => "claude-code",
         HookHost::Zcode => "zcode",
         HookHost::AtomCode => "atomcode",
+        HookHost::OpenCode => "opencode",
     };
     let targets: Vec<AgentTarget> = detect_targets(homes)
         .into_iter()
@@ -1888,7 +1957,7 @@ fn evaluate_pre_tool_use_hook_with_homes(
                 let is_shell_tool = match host {
                     HookHost::ClaudeCode => matches!(n, "Bash" | "PowerShell"),
                     HookHost::Zcode => n == "Bash",
-                    HookHost::Antigravity | HookHost::AtomCode => unreachable!(),
+                    HookHost::Antigravity | HookHost::AtomCode | HookHost::OpenCode => unreachable!(),
                 };
                 if !is_shell_tool {
                     return allow_json(host);
@@ -1942,6 +2011,36 @@ fn evaluate_pre_tool_use_hook_with_homes(
                 .unwrap_or(false);
             (name, cmd, daemon)
         }
+        HookHost::OpenCode => {
+            let name = val
+                .get("tool")
+                .or_else(|| val.get("tool_name"))
+                .or_else(|| val.get("toolName"))
+                .and_then(|v| v.as_str());
+            if let Some(n) = name {
+                if !n.eq_ignore_ascii_case("shell") && !n.eq_ignore_ascii_case("bash") {
+                    return allow_json(host);
+                }
+            }
+            let args = val.get("args").or_else(|| val.get("input"));
+            let cmd = args
+                .and_then(|a| {
+                    a.get("command")
+                        .or_else(|| a.get("cmd"))
+                        .or_else(|| a.get("CommandLine"))
+                })
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let daemon = args
+                .and_then(|a| {
+                    a.get("background")
+                        .or_else(|| a.get("run_in_background"))
+                        .or_else(|| a.get("runInBackground"))
+                })
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            (name, cmd, daemon)
+        }
     };
 
     if tool_name.is_none() && cmd.is_empty() {
@@ -1958,6 +2057,11 @@ fn evaluate_pre_tool_use_hook_with_homes(
     }
     let own_cwd = match host {
         HookHost::Antigravity => text(json_get_path(&val, &["toolCall", "args"]).and_then(|a| a.get("Cwd"))),
+        HookHost::OpenCode => text(
+            val.get("args")
+                .or_else(|| val.get("input"))
+                .and_then(|a| a.get("workdir").or_else(|| a.get("cwd"))),
+        ),
         _ => None,
     };
     let call = BlockedCall {
@@ -1981,6 +2085,7 @@ pub fn hook_fallback_json(host_raw: &str) -> String {
     match HookHost::parse(host_raw) {
         Ok(HookHost::Antigravity) => allow_json(HookHost::Antigravity),
         Ok(HookHost::AtomCode) => allow_json(HookHost::AtomCode),
+        Ok(HookHost::OpenCode) => allow_json(HookHost::OpenCode),
         _ => "{}".to_string(),
     }
 }
@@ -2193,7 +2298,7 @@ enum HookTarget {
         agent: &'static str,
         path: PathBuf,
         marker: Option<&'static str>,
-        content: &'static str,
+        content: Cow<'static, str>,
         cordis_patch: Option<PathBuf>,
         detected: bool,
     },
@@ -2207,7 +2312,12 @@ impl HookTarget {
     }
 }
 
-fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool) -> Vec<HookTarget> {
+fn detect_hook_targets(
+    homes: &HomePaths,
+    targets: &[AgentTarget],
+    dry_run: bool,
+    exe_path: Option<&Path>,
+) -> Vec<HookTarget> {
     let mut hooks = Vec::new();
     for spec in AGENTS {
         let Some(hook) = spec.hook else {
@@ -2240,7 +2350,7 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool
                         agent: spec.id,
                         path: dsh_guard_path(&cordis_path),
                         marker: Some(MANAGED_JS_MARKER),
-                        content: DSH_GUARD_JS,
+                        content: Cow::Borrowed(DSH_GUARD_JS),
                         cordis_patch: Some(cordis_path),
                         detected,
                     });
@@ -2256,7 +2366,20 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool
                     agent: spec.id,
                     path: homes.join_rel(hook.base, hook.rel_path),
                     marker: Some(MANAGED_JS_MARKER),
-                    content,
+                    content: Cow::Borrowed(content),
+                    cordis_patch: None,
+                    detected: is_mcp_ready(targets, spec.id, dry_run),
+                });
+            }
+            AgentHookKind::OpenCodeGuardJs => {
+                let exe = exe_path
+                    .map(|p| p.to_string_lossy())
+                    .unwrap_or(Cow::Borrowed("fastsh"));
+                hooks.push(HookTarget::Standalone {
+                    agent: spec.id,
+                    path: homes.join_rel(hook.base, hook.rel_path),
+                    marker: Some(MANAGED_JS_MARKER),
+                    content: Cow::Owned(render_opencode_guard_js(&exe)),
                     cordis_patch: None,
                     detected: is_mcp_ready(targets, spec.id, dry_run),
                 });
@@ -2904,7 +3027,7 @@ pub fn run_install_request(
 
         // A hook may only block the shell where it can see that fastsh is registered, so with
         // `--no-mcp` agents that reach fastsh through a hub get rules but no hook.
-        let mut hook_targets = detect_hook_targets(homes, &targets, dry_run && !no_mcp);
+        let mut hook_targets = detect_hook_targets(homes, &targets, dry_run && !no_mcp, Some(&config_exe));
         hook_targets.retain(|h| allowed(h.agent()));
         if !no_hooks
             && hook_targets.iter().any(|h| match h {
@@ -3380,7 +3503,7 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         }
     }
 
-    let all_hooks = detect_hook_targets(homes, &targets, true);
+    let all_hooks = detect_hook_targets(homes, &targets, true, None);
     for h in &all_hooks {
         if let HookTarget::Json { path, .. } = h {
             if let Some(e) = unreadable_json_mentioning_fastsh(path) {
@@ -8241,6 +8364,11 @@ model:
         assert!(!oc_fastsh.contains_key("args"));
         assert!(!oc_fastsh.contains_key("enabled"));
         assert!(fs::read_to_string(&oc_rules).unwrap().contains(RULE_BLOCK_START));
+        let oc_guard = oc_dir.join("plugins").join("fastsh-guard.js");
+        assert!(oc_guard.is_file(), "expected OpenCode guard plugin at {}", oc_guard.display());
+        let oc_guard_src = fs::read_to_string(&oc_guard).unwrap();
+        assert!(oc_guard_src.contains(MANAGED_JS_MARKER));
+        assert!(oc_guard_src.contains(r#"ctx.tool.hook("execute.before""#));
 
         // OpenCode `disabled: true` is treated as unconfigured, and reinstall clears it while preserving comments
         let fastsh_pos = oc_raw.rfind("\"fastsh\"").unwrap();
@@ -8258,6 +8386,10 @@ model:
             &fs::read_to_string(&oc_jsonc).unwrap(),
             &["mcp", "servers"],
             JsonServerShape::LocalArgv
+        ));
+        assert!(matches!(
+            hook_host_reach(HookHost::OpenCode, &homes, None),
+            Reach::No(_)
         ));
         run_install_with_opts(&homes, &exe, false, None, false, false).unwrap();
         let re_enabled_raw = fs::read_to_string(&oc_jsonc).unwrap();
@@ -8286,6 +8418,7 @@ model:
         assert!(oc_after["mcp"]["servers"].get("fastsh").is_none());
         assert_eq!(oc_after["mcp"]["servers"]["github"]["type"], "local");
         assert_eq!(fs::read_to_string(&oc_rules).unwrap(), orig_oc_rules);
+        assert!(!oc_guard.exists(), "managed OpenCode guard plugin should be removed on uninstall");
 
         let muse_v2 = r#"{"schema_version":2,"mcpServers":{"other":{"type":"stdio","command":"o.exe","args":[]}}}"#;
         fs::write(&muse_cfg, muse_v2).unwrap();
@@ -11451,7 +11584,13 @@ console.log("GUARD_TRUTH_TABLE_OK");
         for marker in ["# allow-shell", "#allow-shell", "#  Allow-Shell", "# allow_shell", "# allow shell"] {
             for cmd in ["git status", "rg x", "python -c 'a'", "Set-Location C:\\x; Get-Content y", "rm z"] {
                 for text in [format!("{cmd} {marker}"), format!("{marker}\n{cmd}"), format!("{cmd}\r\n{marker}\r\n")] {
-                    for host in [HookHost::Antigravity, HookHost::ClaudeCode, HookHost::Zcode, HookHost::AtomCode] {
+                    for host in [
+            HookHost::Antigravity,
+            HookHost::ClaudeCode,
+            HookHost::Zcode,
+            HookHost::AtomCode,
+            HookHost::OpenCode,
+        ] {
                         assert!(should_allow_native_shell_for_host(host, &text, false), "{host:?} {text:?}");
                     }
                 }
@@ -11506,7 +11645,13 @@ console.log("GUARD_TRUTH_TABLE_OK");
         // At most two lines, valid for each host, with the way out always included.
         let long = format!("echo {}", "x".repeat(5000));
         for cmd in ["ls", long.as_str(), "$a\n$b"] {
-            for host in [HookHost::Antigravity, HookHost::ClaudeCode, HookHost::Zcode, HookHost::AtomCode] {
+            for host in [
+            HookHost::Antigravity,
+            HookHost::ClaudeCode,
+            HookHost::Zcode,
+            HookHost::AtomCode,
+            HookHost::OpenCode,
+        ] {
                 let reason = deny_reason(host, &BlockedCall { cmd, cwd: None, powershell: true });
                 assert!(reason.lines().count() <= 2 && reason.len() < 1000, "{reason}");
                 assert!(reason.contains("`# allow-shell`"), "{reason}");
@@ -11521,6 +11666,76 @@ console.log("GUARD_TRUTH_TABLE_OK");
         );
         let v: Value = serde_json::from_str(&out).unwrap();
         assert!(v["reason"].as_str().unwrap().contains(r#"{"cmd": "git status", "cwd": "D:\\p"}"#), "{out}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn opencode_hook_and_user_owned_guard_safety() {
+        assert_eq!(HookHost::parse("opencode"), Ok(HookHost::OpenCode));
+        assert_eq!(hook_fallback_json("opencode"), r#"{"decision":"allow"}"#);
+
+        let (base, homes) = temp_homes("opencode_hook_safety");
+        let exe = std::env::current_exe().unwrap();
+        let oc_dir = homes.xdg_config.join("opencode");
+        let plugins_dir = oc_dir.join("plugins");
+        fs::create_dir_all(&plugins_dir).unwrap();
+        fs::write(oc_dir.join("opencode.json"), "{}").unwrap();
+
+        // User-owned guard file (no MANAGED_JS_MARKER) must survive install and uninstall.
+        let guard_path = plugins_dir.join("fastsh-guard.js");
+        let user_content = "// custom user plugin\nexport default { id: 'custom' };\n";
+        fs::write(&guard_path, user_content).unwrap();
+
+        run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+        assert_eq!(fs::read_to_string(&guard_path).unwrap(), user_content);
+
+        // `shell` and `bash` (case-insensitive) are denied when fastsh is configured.
+        for payload in [
+            r#"{"tool":"shell","input":{"command":"git status","workdir":"C:\\repo"}}"#,
+            r#"{"tool":"BASH","args":{"cmd":"ls -la","cwd":"C:\\repo"}}"#,
+            r#"{"tool":"Shell","input":{"CommandLine":"rg foo src"}}"#,
+        ] {
+            let out = evaluate_pre_tool_use_hook_with_homes(HookHost::OpenCode, payload, Some(&homes));
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["decision"], "deny", "{payload} -> {out}");
+            assert!(
+                v["reason"].as_str().unwrap().contains("the fastsh `run` tool"),
+                "{payload} -> {out}"
+            );
+        }
+
+        // Allowed cases: non-shell tool, escape marker, background, empty stdin, invalid JSON.
+        for payload in [
+            r#"{"tool":"read","input":{"path":"src/main.rs"}}"#,
+            r#"{"tool":"shell","input":{"command":"git status\n# allow-shell"}}"#,
+            r#"{"tool":"bash","input":{"command":"npm run dev","background":true}}"#,
+            r#"{"tool":"shell","args":{"command":"sleep 10","run_in_background":true}}"#,
+            r#"{"tool":"bash","input":{"command":"watch ls","runInBackground":true}}"#,
+            "",
+            "{not valid json",
+        ] {
+            let out = evaluate_pre_tool_use_hook_with_homes(HookHost::OpenCode, payload, Some(&homes));
+            assert_eq!(out, r#"{"decision":"allow"}"#, "{payload} -> {out}");
+        }
+
+        // User-owned guard survives uninstall too.
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert_eq!(fs::read_to_string(&guard_path).unwrap(), user_content);
+
+        // Syntax-check generated JS guard with Node if available.
+        let rendered = render_opencode_guard_js(r"C:\Program Files\fastsh\fastsh.exe");
+        assert!(rendered.starts_with(MANAGED_JS_MARKER));
+        assert!(rendered.contains(r#""C:\\Program Files\\fastsh\\fastsh.exe""#));
+        let rendered_path = base.join("fastsh-guard.mjs");
+        fs::write(&rendered_path, &rendered).unwrap();
+        if let Ok(status) = std::process::Command::new("node")
+            .arg("--check")
+            .arg(&rendered_path)
+            .status()
+        {
+            assert!(status.success(), "node --check failed for generated OpenCode guard");
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 
