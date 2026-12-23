@@ -136,6 +136,8 @@ pub(crate) struct ExecMeta {
     pub hint: Option<String>,
     pub source_ref: Option<SourceRef>,
     pub fallback_pref: Option<crate::encoding::FallbackPreference>,
+    /// The first pipeline step whose failure the last step's success hid.
+    pub hidden_failure: Option<String>,
     pub raw_stdout_bytes: Option<Vec<u8>>,
 }
 

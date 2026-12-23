@@ -8541,6 +8541,12 @@ fn eval_stmt(
             } else {
                 statuses.last().copied().unwrap_or(0)
             };
+            if code == 0 && !*negated {
+                let hidden = stages.iter().zip(&statuses);
+                if let Some(note) = hidden.filter_map(|(s, &st)| hidden_failure(s, st)).next() {
+                    frame.stats.meta.lock().hidden_failure.get_or_insert(note);
+                }
+            }
             if *negated {
                 code = i32::from(code == 0);
                 frame.state.failure_exempt = true;
@@ -10280,6 +10286,71 @@ fn eval_simple_expanded(
     Ok(Flow::Next)
 }
 
+/// Programs whose exit code 1 means that a build, a test or a script failed. For most others,
+/// such as `git grep`, `which` or `comm`, it can be a normal answer.
+const FAILS_WITH_1: &[&str] = &[
+    "ansible-playbook", "biome", "black", "bun", "bunx", "bundle", "cargo", "clang", "clang++", "cmake",
+    "composer", "ctest", "deno", "docker", "dotnet", "eslint", "flake8", "g++", "gcc", "go", "gradle",
+    "gradlew", "java", "javac", "jest", "make", "msbuild", "mvn", "mvnw", "mypy", "ninja", "node", "npm",
+    "npx", "php", "pip", "playwright", "pnpm", "poetry", "prettier", "py", "pylint", "pyright", "pytest",
+    "python", "python3", "rake", "rspec", "ruby", "ruff", "rustc", "swift", "terraform", "tox", "tsc",
+    "tsx", "uv", "uvx", "vite", "vitest", "webpack", "yarn", "zig",
+];
+
+/// The footer note for a pipeline step that failed although the pipeline succeeded. Status 141 is
+/// a reader that stopped early (`| head`). A step whose errors go to `/dev/null` is meant to be
+/// quiet, and `robocopy` reports a successful copy as 1 to 7.
+fn hidden_failure(stage: &Stmt, status: i32) -> Option<String> {
+    let name = stage_program(stage);
+    let expected = match (name.as_deref(), status) {
+        (_, 0 | 141) => true,
+        (Some(n), 1) => !FAILS_WITH_1.contains(&n),
+        // `xargs` turns the 1 of a search without a match into 123.
+        (None, 1) | (Some("xargs"), 123) | (Some("robocopy"), 2..8) => true,
+        _ => false,
+    };
+    if expected || errors_discarded(stage) {
+        return None;
+    }
+    let who = name.map_or_else(|| "a step".to_string(), |n| format!("`{n}`"));
+    Some(format!("{who} before the pipe failed: exit {status}"))
+}
+
+/// Whether a pipeline step sends its error output to the null device.
+fn errors_discarded(stage: &Stmt) -> bool {
+    let Stmt::Simple(cmd) = stage else {
+        return false;
+    };
+    cmd.redirects.iter().any(|redirect| match redirect {
+        PlanRedir::ErrFile { target, .. } | PlanRedir::BothFile { target, .. } => {
+            is_null_device(target)
+        }
+        _ => false,
+    })
+}
+
+/// The program a pipeline step runs, in lower case and without its extension, when its text
+/// names it.
+fn stage_program(stage: &Stmt) -> Option<String> {
+    match stage {
+        Stmt::Redirected { stmt, .. } => stage_program(stmt),
+        Stmt::Simple(cmd) => {
+            let word = cmd.items.iter().find_map(|item| match item {
+                SimpleItem::Word(w) if !w.contains('=') => Some(w.trim_matches(['"', '\''])),
+                _ => None, // `NAME=value` before the program
+            })?;
+            let base = word.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+            let name = [".exe", ".cmd", ".bat"]
+                .iter()
+                .find_map(|ext| base.strip_suffix(ext))
+                .unwrap_or(&base);
+            let plain = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '[' | '+');
+            (!name.is_empty() && name.chars().all(plain)).then(|| name.to_string())
+        }
+        _ => None,
+    }
+}
+
 /// Adds what a concurrently running part of a script recorded in its own stats (it needs its
 /// own abort flag) to the script's stats, so footers and metrics match a sequential run.
 fn absorb_child_stats(parent: &ExecStats, child: &ExecStats) {
@@ -10299,15 +10370,17 @@ fn absorb_child_stats(parent: &ExecStats, child: &ExecStats) {
     ] {
         total.fetch_add(part.load(Ordering::Relaxed), Ordering::Relaxed);
     }
-    let (web_tag, hint, source_ref) = {
+    let (web_tag, hint, source_ref, hidden_failure) = {
         let mut meta = child.meta.lock();
         (
             meta.web_tag.take(),
             meta.hint.take(),
             meta.source_ref.take(),
+            meta.hidden_failure.take(),
         )
     };
     let mut meta = parent.meta.lock();
+    meta.hidden_failure = meta.hidden_failure.take().or(hidden_failure);
     meta.web_tag = meta.web_tag.take().or(web_tag);
     meta.source_ref = meta.source_ref.take().or(source_ref);
     meta.hint = match (meta.hint.take(), hint) {
@@ -12744,9 +12817,11 @@ pub(crate) fn run_compound_plan_sync(
     );
     let (web_tag, hint, source_ref) = {
         let meta = stats.meta.lock();
+        let hidden = meta.hidden_failure.clone().filter(|_| exit_code == 0);
+        let notes: Vec<String> = meta.hint.iter().cloned().chain(hidden).collect();
         (
             meta.web_tag.clone(),
-            meta.hint.clone(),
+            (!notes.is_empty()).then(|| notes.join(" · ")),
             meta.source_ref.clone(),
         )
     };
@@ -13742,6 +13817,58 @@ mod tests {
         assert_eq!(plan_budget("unknown", ToolKind::Batch, true, None, None), 8_800);
         assert_eq!(plan_budget("claude-code", ToolKind::Run, true, Some(0), None), 0);
         assert_eq!(plan_budget("claude-code", ToolKind::Run, true, None, Some(5_000)), 5_000);
+    }
+
+    #[tokio::test]
+    async fn footer_names_a_failure_that_the_end_of_a_pipeline_hides_issue226() {
+        let dir = std::env::temp_dir().join(format!("fastsh_hidden_fail_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        for (cmd, note) in [
+            ("ls nope 2>&1 | cat", Some("`ls` before the pipe failed: exit 2")),
+            ("cmd /c exit 3 | wc -l", Some("`cmd` before the pipe failed: exit 3")),
+            ("X=1 cmd.exe /c exit 3 | cat | cat", Some("`cmd` before the pipe failed: exit 3")),
+            ("cat a.txt && ls nope | tail -n 1", Some("`ls` before the pipe failed: exit 2")),
+            ("n=$(ls nope | wc -l); echo $n", Some("`ls` before the pipe failed: exit 2")),
+            ("(cd . && cmd /c exit 4) | cat", Some("a step before the pipe failed: exit 4")),
+            ("cat a.txt | wc -l", None),
+            ("rg nothing a.txt | head -n 1", None),
+            // 1 is a normal answer of most programs, but not of a build or test tool.
+            ("cmd /c exit 1 | cat", None),
+            ("which nothing-here | cat", None),
+            ("echo a.txt | xargs rg nothing | cat", None),
+            ("ls nope 2>/dev/null | wc -l", None),
+            ("cmd /c exit 3 >/dev/null 2>&1 | cat", Some("`cmd` before the pipe failed: exit 3")),
+            ("seq 1 200000 | head -n 1", None),
+            ("! ls nope | false", None),
+        ] {
+            let r = run_command(cmd, Some(&cwd), Some(10_000)).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.hint.as_deref(), note, "{cmd}");
+        }
+        let step = |script: &str| super::parse_script(script).unwrap().remove(0);
+        for (script, status, noted) in [
+            ("cargo test", 1, true),
+            (r"C:\\tools\\NPM.cmd test", 1, true),
+            ("git grep x", 1, false),
+            ("git grep x", 128, true),
+            ("xargs rg x", 123, false),
+            ("xargs nope", 127, true),
+            ("robocopy a b", 3, false),
+            ("robocopy a b", 8, true),
+            ("pytest 2>/dev/null", 1, false),
+        ] {
+            let note = super::hidden_failure(&step(script), status);
+            assert_eq!(note.is_some(), noted, "{script}: {status}");
+        }
+        // The exit code already tells these two.
+        for cmd in ["set -o pipefail; ls nope | cat", "ls nope | cat; false"] {
+            let r = run_command(cmd, Some(&cwd), Some(10_000)).await.unwrap();
+            assert_ne!(r.exit_code, 0, "{cmd}");
+            assert_eq!(r.hint, None, "{cmd}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
