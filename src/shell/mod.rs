@@ -193,6 +193,19 @@ pub struct RunOutput {
 }
 
 impl RunOutput {
+    /// The result for `--json`. Bytes that are not text appear as U+FFFD.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "stdout": self.stdout,
+            "stderr": self.stderr,
+            "exit_code": self.exit_code,
+            "timed_out": self.timed_out,
+            "elapsed_ms": self.elapsed_ms,
+            "closed_helpers": self.reaped_helpers,
+            "hint": self.hint.as_deref().filter(|h| !h.is_empty()),
+        })
+    }
+
     pub fn timing_footer(&self) -> String {
         let time_str = if self.web_tag.is_some() && self.elapsed_us < 1000 {
             format!("{:.1}ms", self.elapsed_us as f64 / 1000.0)
@@ -266,6 +279,22 @@ pub struct BatchOutput {
 }
 
 impl BatchOutput {
+    /// The results for `--json`, in the order of `jobs`.
+    pub fn to_json(&self, jobs: &[BatchJob]) -> serde_json::Value {
+        let jobs = jobs.iter().zip(&self.results).map(|(job, result)| {
+            let mut item = match result {
+                Ok(out) => out.to_json(),
+                Err(e) => serde_json::json!({ "error": e, "exit_code": 1 }),
+            };
+            item["cmd"] = job.cmd.as_str().into();
+            item
+        });
+        serde_json::json!({
+            "jobs": jobs.collect::<Vec<_>>(),
+            "elapsed_ms": self.total_elapsed_ms,
+        })
+    }
+
     pub fn format_output(&self, cmds: &[BatchJob]) -> String {
         let mut out = String::new();
         let mut builtin_count = 0usize;
@@ -340,6 +369,32 @@ mod tests {
 
     use crate::encoding::EncodingMode;
     use crate::workspace_cache::{self, CachedFileEntry};
+
+    #[tokio::test]
+    async fn json_output_holds_the_whole_result() {
+        let run = run_command("printf 'a \\\"b\\\"\\n'; ls no-such-file; exit 3", None, None);
+        let one = run.await.unwrap().to_json();
+        assert_eq!(one["stdout"], "a \"b\"\n");
+        assert_eq!((&one["exit_code"], &one["timed_out"]), (&3.into(), &false.into()));
+        assert!(one["stderr"].as_str().unwrap().contains("no-such-file"), "{one}");
+
+        let job = |cmd: &str| BatchJob {
+            cmd: cmd.into(),
+            cwd: None,
+            id: None,
+            timeout_ms: None,
+            after: vec![],
+            after_any: vec![],
+            reserve_output_bytes: None,
+        };
+        let jobs = [job("echo one"), job("exit 4"), job("never started")];
+        let mut all = run_batch_with_root(jobs[..2].to_vec(), None, None).await;
+        all.results.push(Err("no such folder".into()));
+        let all = all.to_json(&jobs);
+        assert_eq!((&all["jobs"][0]["cmd"], &all["jobs"][0]["stdout"]), (&"echo one".into(), &"one\n".into()));
+        assert_eq!((&all["jobs"][1]["cmd"], &all["jobs"][1]["exit_code"]), (&"exit 4".into(), &4.into()));
+        assert_eq!((&all["jobs"][2]["error"], &all["jobs"][2]["exit_code"]), (&"no such folder".into(), &1.into()));
+    }
 
     #[test]
     fn preprocess_double_quoted_spaces_and_special_dirs() {

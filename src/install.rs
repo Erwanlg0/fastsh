@@ -11359,6 +11359,7 @@ console.log("GUARD_TRUTH_TABLE_OK");
         fs::copy(system.join("cmd.exe"), &dst).unwrap();
         let mut child = Command::new(&dst)
             .args(["/q", "/d", "/k", "prompt $s"])
+            .env("FASTSH_SWAP_TEST_MARKER", "alive")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -11374,12 +11375,14 @@ console.log("GUARD_TRUTH_TABLE_OK");
         assert!(kept.is_file());
 
         let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(b"echo still-%OS%\r\nexit\r\n").unwrap();
+        stdin
+            .write_all(b"echo still-%FASTSH_SWAP_TEST_MARKER%\r\nexit\r\n")
+            .unwrap();
         drop(stdin);
         let mut said = String::new();
         child.stdout.take().unwrap().read_to_string(&mut said).unwrap();
         child.wait().unwrap();
-        assert!(said.contains("still-Windows_NT"), "{said}");
+        assert!(said.contains("still-alive"), "{said}");
 
         // The new file cannot be moved into place: the old one must come back.
         let tmp = dst.with_extension("exe.tmp.1");

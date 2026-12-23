@@ -3578,6 +3578,12 @@ pub(crate) struct ManagedChild {
 /// How often a session whose main process has exited re-reads the job's process count. Windows
 /// does not guarantee delivery of job completion messages, so the count is the authority.
 const JOB_COUNT_POLL: Duration = Duration::from_millis(200);
+/// How long output pipes may stay open once every process of a command has ended. A program that
+/// Windows started outside the job (a Store alias does that) can hold them open for as long as it
+/// lives.
+const LEFT_OPEN_GRACE: Duration = Duration::from_millis(150);
+/// The same limit when that program never stops writing.
+const LEFT_OPEN_LIMIT: Duration = Duration::from_secs(2);
 /// How long a stopped command waits for its terminated processes to be gone.
 const STOPPED_SESSION_REAP: Duration = Duration::from_secs(2);
 const STOPPED_COMMAND_REAP: Duration = Duration::from_millis(250);
@@ -3786,6 +3792,8 @@ impl ManagedChild {
         let mut timed_out = false;
         let mut reap_deadline: Option<Instant> = None;
         let mut zero_fallback_deadline: Option<Instant> = None;
+        let mut job_zero_at: Option<Instant> = None;
+        let mut left_open = false;
         // Session mode: handles of every helper seen, so completion can wait for the processes
         // themselves (a job reports zero shortly before the last process object is signalled).
         let mut helper_handles: Vec<OwnedHandle> = Vec::new();
@@ -3866,6 +3874,18 @@ impl ManagedChild {
                 None if _abort_guard.is_some() => INFINITE,
                 None => 50,
             };
+            // Nobody the command started is left to write. What the pipes already hold is still
+            // read, so this ends only when a wait finds nothing.
+            let grace_ends = (job_zero && (mode == ChildMode::OneShot || self.ends_helpers))
+                .then(|| *job_zero_at.get_or_insert_with(Instant::now) + LEFT_OPEN_GRACE);
+            let wait_ms = match grace_ends {
+                Some(at) => wait_ms.min(compute_wait_ms(Some(at), Instant::now())),
+                None => wait_ms,
+            };
+            if job_zero_at.is_some_and(|at| at.elapsed() >= LEFT_OPEN_LIMIT) {
+                left_open = true;
+                break;
+            }
 
             let mut bytes_transferred: u32 = 0;
             let mut completion_key: usize = 0;
@@ -3883,6 +3903,10 @@ impl ManagedChild {
             if ok == 0 && lp_overlapped.is_null() {
                 let err = unsafe { GetLastError() };
                 if err == WAIT_TIMEOUT_WIN32 {
+                    if grace_ends.is_some_and(|at| Instant::now() >= at) {
+                        left_open = true;
+                        break;
+                    }
                     continue;
                 }
                 break;
@@ -3955,6 +3979,8 @@ impl ManagedChild {
                 TerminateJobObject(self.job.raw(), 124);
                 TerminateProcess(self.process.raw(), 124);
             }
+        }
+        if timed_out || left_open {
             stdout_slot.cancel_io();
             stderr_slot.cancel_io();
 
@@ -5137,6 +5163,81 @@ mod tests {
             res.reaped_helpers
         );
         assert!(t0.elapsed() < Duration::from_secs(2), "orphan reap took {:?}", t0.elapsed());
+    }
+
+    /// Copies the pipe ends `child` writes to, as a program outside its job would hold them.
+    fn copy_pipes(child: &ManagedChild) -> Vec<OwnedHandle> {
+        use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
+        use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        (1..=16_384usize)
+            .filter_map(|n| {
+                let mut copy = null_mut();
+                let ok = unsafe {
+                    DuplicateHandle(
+                        child.process.raw(),
+                        (n * 4) as HANDLE,
+                        GetCurrentProcess(),
+                        &mut copy,
+                        0,
+                        0,
+                        DUPLICATE_SAME_ACCESS,
+                    )
+                };
+                let copy = (ok != 0).then(|| OwnedHandle(copy))?;
+                (unsafe { GetFileType(copy.raw()) } == FILE_TYPE_PIPE).then_some(copy)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_program_outside_the_job_cannot_keep_a_command_waiting() {
+        use windows_sys::Win32::Storage::FileSystem::WriteFile;
+        let env = cached_process_env();
+        for chatty in [false, true] {
+            let args = ["/d", "/c", "echo first& ping -n 2 127.0.0.1 >nul& echo last& exit 3"]
+                .map(OsString::from);
+            let mut child = ManagedChild::spawn(
+                &resolve_comspec(&env),
+                &args,
+                &std::env::temp_dir(),
+                &env,
+                ChildMode::OneShot,
+            )
+            .unwrap();
+            let held = copy_pipes(&child);
+            assert!(!held.is_empty(), "no pipe found");
+            let done = Arc::new(AtomicBool::new(false));
+            let ended = done.clone();
+            let writer = thread::spawn(move || {
+                while !ended.load(Ordering::Acquire) {
+                    if chatty {
+                        for pipe in &held {
+                            let mut n = 0;
+                            unsafe { WriteFile(pipe.raw(), b"~".as_ptr(), 1, &mut n, null_mut()) };
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(if chatty { 0 } else { 5 }));
+                }
+            });
+            let (mut out, mut err) = (PipeSink::capped(1 << 28), PipeSink::capped(1 << 28));
+            let start = Instant::now();
+            let outcome = child.drive(
+                ChildMode::OneShot,
+                &mut out,
+                &mut err,
+                Some(start + Duration::from_secs(60)),
+                (&AtomicBool::new(false), None),
+                ChildHooks::default(),
+            );
+            let took = start.elapsed();
+            done.store(true, Ordering::Release);
+            writer.join().unwrap();
+            assert_eq!((outcome.exit_code, outcome.timed_out), (3, false));
+            let text = String::from_utf8(out.take_bytes()).unwrap().replace('~', "");
+            assert_eq!(text, "first\r\nlast\r\n");
+            assert!(took < Duration::from_secs(30), "{chatty}: {took:?}");
+        }
     }
 
     #[test]

@@ -4614,7 +4614,17 @@ mod tests {
             Some(SearchProvider::Keenable(Some("kk".into())))
         );
 
-        let mut env = HashMap::new();
+        // Explicit blanks mask inherited settings without changing other tests' environment.
+        let mut env: HashMap<OsString, OsString> = [
+            "BRAVE_API_KEY",
+            "TAVILY_API_KEY",
+            "EXA_API_KEY",
+            "SEARXNG_URL",
+            "KEENABLE_API_KEY",
+        ]
+        .into_iter()
+        .map(|key| (key.into(), OsString::new()))
+        .collect();
         env.insert(OsString::from("keenable_keyless"), OsString::from("1"));
         assert_eq!(
             detect_search_provider_with_env(&env),
