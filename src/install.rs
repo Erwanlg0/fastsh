@@ -93,6 +93,8 @@ pub struct HomePaths {
     pub strata_home: PathBuf,
     /// AtomCode home directory: `ATOMCODE_HOME` (with `~` expansion), else `%USERPROFILE%\.atomcode`.
     pub atomcode_home: PathBuf,
+    /// Crush config directory: `CRUSH_GLOBAL_CONFIG` (used verbatim, like Crush), else `<xdg_config>\crush`.
+    pub crush_home: PathBuf,
     /// T3 Code home directory: `T3CODE_HOME` (with `~` expansion), else `%USERPROFILE%\.t3`.
     pub t3code_home: PathBuf,
     /// Optional explicit DSH profile name (`DSH_PROFILE` or `--profile <name>`).
@@ -445,6 +447,10 @@ impl HomePaths {
             std::env::var("ATOMCODE_HOME").ok().as_deref(),
             ".atomcode",
         );
+        let crush_home = std::env::var_os("CRUSH_GLOBAL_CONFIG")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| xdg_config.join("crush"));
         let t3code_home = resolve_env_home(
             &user_profile,
             std::env::var("T3CODE_HOME").ok().as_deref(),
@@ -474,6 +480,7 @@ impl HomePaths {
             qoder_home,
             strata_home,
             atomcode_home,
+            crush_home,
             t3code_home,
             dsh_profile,
         })
@@ -499,6 +506,7 @@ impl HomePaths {
             HomeBase::QoderHome => &self.qoder_home,
             HomeBase::StrataHome => &self.strata_home,
             HomeBase::AtomCodeHome => &self.atomcode_home,
+            HomeBase::CrushHome => &self.crush_home,
         }
     }
 
@@ -669,7 +677,10 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
                     canonical_name: spec.display_name,
                     name: Cow::Borrowed(cfg.label),
                     default_preset: spec.default_preset,
-                    detected: cfg_path.is_file() || detect_dir.is_dir(),
+                    // Crush creates only its state directory until the user writes a config.
+                    detected: cfg_path.is_file()
+                        || detect_dir.is_dir()
+                        || (spec.id == "crush" && homes.local_appdata.join("crush").is_dir()),
                     config_path: cfg_path,
                     kind: TargetConfigKind::Spec(cfg.kind),
                 });
@@ -2051,6 +2062,7 @@ fn is_target_configured(t: &AgentTarget) -> bool {
         TargetConfigKind::Spec(ConfigKindSpec::YamlMapServers { section }) => {
             has_yaml_map_entry(&raw, section, "fastsh")
         }
+        TargetConfigKind::Spec(ConfigKindSpec::CrushRc) => crushrc_registers_fastsh(&raw),
         TargetConfigKind::T3Stdio { path } => json_t3_stdio_has_fastsh(&raw, path),
     }
 }
@@ -3057,6 +3069,7 @@ fn registered_args(t: &AgentTarget) -> Result<Option<Vec<String>>, String> {
                 .and_then(|e| e.args)
                 .map(|(_, args)| args))
         }
+        TargetConfigKind::Spec(ConfigKindSpec::CrushRc) => crushrc_args(&raw),
     }
 }
 
@@ -3105,6 +3118,9 @@ fn register_target(t: &AgentTarget, exe: &Path, args: &[String]) -> Result<bool,
         }
         TargetConfigKind::Spec(ConfigKindSpec::YamlMapServers { section }) => {
             upsert_yaml_map_entry(&t.config_path, section, "fastsh", exe, args)
+        }
+        TargetConfigKind::Spec(ConfigKindSpec::CrushRc) => {
+            upsert_crushrc(&t.config_path, exe, args)
         }
     }
 }
@@ -3206,7 +3222,7 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         if dry_run {
             if matches!(
                 t.kind,
-                TargetConfigKind::Spec(ConfigKindSpec::DshCordisYaml)
+                TargetConfigKind::Spec(ConfigKindSpec::DshCordisYaml | ConfigKindSpec::CrushRc)
             ) {
                 match check_marked_block(&t.config_path, DSH_MCP_START, DSH_MCP_END) {
                     Ok(true) => out.push_str(&format!(
@@ -3260,6 +3276,7 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
             TargetConfigKind::Spec(ConfigKindSpec::YamlMapServers { section }) => {
                 remove_yaml_map_entry(&t.config_path, section, "fastsh")
             }
+            TargetConfigKind::Spec(ConfigKindSpec::CrushRc) => remove_crushrc(&t.config_path),
         };
         match res {
             Ok(true) => out.push_str(&format!(
@@ -5611,6 +5628,141 @@ fn remove_dsh_cordis_yaml(path: &Path) -> Result<bool, String> {
     remove_marked_block(path, DSH_MCP_START, DSH_MCP_END, EmptyFilePolicy::YamlEmptyArray)
 }
 
+/// Byte range of the block fastsh owns in a `crushrc`, both marker lines included.
+fn crushrc_block(raw: &str) -> Result<Option<std::ops::Range<usize>>, String> {
+    strip_marked_lines(raw, DSH_MCP_START, DSH_MCP_END)?; // reports a missing end marker
+    let mut pos = raw.len() - strip_bom(raw).len();
+    let mut start = None;
+    for line in strip_bom(raw).split_inclusive('\n') {
+        let next = pos + line.len();
+        match (start, line.trim()) {
+            (None, DSH_MCP_START) => start = Some(pos),
+            (Some(from), DSH_MCP_END) => return Ok(Some(from..next)),
+            _ => {}
+        }
+        pos = next;
+    }
+    Ok(None)
+}
+
+/// The `mcp add fastsh` commands in a `crushrc`, with continued lines joined.
+fn crushrc_fastsh_adds(raw: &str) -> Vec<String> {
+    let joined = strip_bom(raw).replace("\r\n", "\n").replace("\\\n", " ");
+    let is_add = |line: &&str| {
+        let mut words = line.split_whitespace().map(|w| w.trim_matches(['\'', '"']));
+        words.by_ref().take(3).eq(["mcp", "add", "fastsh"])
+    };
+    joined.lines().filter(is_add).map(|line| line.trim().to_string()).collect()
+}
+
+/// Whether a `mcp add fastsh` names the program or its arguments. One that only sets options,
+/// such as `--timeout`, adjusts the entry that fastsh wrote.
+fn crushrc_registers_fastsh(raw: &str) -> bool {
+    crushrc_fastsh_adds(raw)
+        .iter()
+        .any(|add| add.contains("--command") || add.contains("--args"))
+}
+
+/// Splits one Bash command into words; `None` if a value is only known once Bash runs it.
+fn literal_bash_words(line: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => words.extend(word.take()),
+            '\'' | '"' => {
+                let word = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        end if end == c => break,
+                        '$' | '`' | '\\' if c == '"' => return None,
+                        other => word.push(other),
+                    }
+                }
+            }
+            '\\' => word.get_or_insert_with(String::new).push(chars.next()?),
+            _ if "$`;&|<>()*?[{~#".contains(c) => return None,
+            _ => word.get_or_insert_with(String::new).push(c),
+        }
+    }
+    words.extend(word);
+    Some(words)
+}
+
+/// The arguments in the block fastsh owns; `None` without one.
+fn crushrc_args(raw: &str) -> Result<Option<Vec<String>>, String> {
+    let Some(block) = crushrc_block(raw)? else {
+        return Ok(None);
+    };
+    let Some(add) = crushrc_fastsh_adds(&raw[block]).into_iter().next() else {
+        return Ok(None);
+    };
+    let words = literal_bash_words(&add)
+        .ok_or_else(|| unreadable_entry("`mcp add fastsh` is not plain quoted text"))?;
+    Ok(Some(
+        words.windows(2).filter(|w| w[0] == "--args").map(|w| w[1].clone()).collect(),
+    ))
+}
+
+/// Writes the fastsh block, in place when there is one. Every other byte stays as it was.
+fn upsert_crushrc(path: &Path, command: &Path, args: &[String]) -> Result<bool, String> {
+    let raw = if path.is_file() {
+        fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?
+    } else {
+        String::new()
+    };
+    let (before, after) = match crushrc_block(&raw)? {
+        Some(block) => (&raw[..block.start], &raw[block.end..]),
+        None => (raw.as_str(), ""),
+    };
+    // Crush joins the arguments of repeated entries, so a second one would start `fastsh mcp mcp`.
+    if crushrc_registers_fastsh(before) || crushrc_registers_fastsh(after) {
+        return Err("it already has its own `mcp add fastsh` line; the file was left untouched. Remove that line, then install again".into());
+    }
+    let json = path.with_file_name("crush.json");
+    if read_json_object_or_empty(&json)
+        .is_ok_and(|root| json_get_path(&root, &["mcp", "fastsh"]).is_some())
+    {
+        return Err(format!(
+            "{} already has an `mcp.fastsh` entry, which Crush would mix with this one; nothing was changed. Remove that entry, then install again",
+            json.display()
+        ));
+    }
+    let mut add = format!("mcp add fastsh --command {}", posix_quote(&command.to_string_lossy()));
+    for arg in args {
+        add.push_str(&format!(" --args {}", posix_quote(arg)));
+    }
+    let gap = if before.is_empty() || before.ends_with('\n') { "" } else { "\n" };
+    let updated = format!(
+        "{before}{gap}{DSH_MCP_START}\n# Rewritten by `fastsh install`. Put your own options below, such as: mcp add fastsh --timeout 60\n{add}\n{DSH_MCP_END}\n{after}"
+    );
+    if updated == raw {
+        return Ok(false);
+    }
+    let backed_up = ensure_backup(path)?;
+    atomic_write_text(path, &updated)?;
+    Ok(backed_up)
+}
+
+fn remove_crushrc(path: &Path) -> Result<bool, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
+    let mut kept = raw.clone();
+    while let Some(block) = crushrc_block(&kept)? {
+        kept.replace_range(block, "");
+    }
+    if kept == raw {
+        return Ok(false);
+    }
+    if strip_bom(&kept).is_empty() {
+        fs::remove_file(path).map_err(|e| format!("failed to remove {}: {e}", path.display()))?;
+        return Ok(true);
+    }
+    ensure_backup(path)?;
+    atomic_write_text(path, &kept)?;
+    Ok(true)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct StandaloneFileSpec {
     marker: Option<&'static str>,
@@ -7259,6 +7411,7 @@ mod tests {
                 qoder_home: up.join(".qoder"),
                 strata_home: up.join(".strata"),
                 atomcode_home: up.join(".atomcode"),
+                crush_home: up.join(".config").join("crush"),
                 t3code_home: up.join(".t3"),
                 dsh_profile: None,
             },
@@ -9858,6 +10011,133 @@ model:
         assert!(rules_after.contains("# User Strata notes"));
         assert!(!rules_after.contains(RULE_BLOCK_START));
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn install_crush(homes: &HomePaths, exe: &Path, dry_run: bool, root: Option<&str>) -> String {
+        let only = ["crush".to_string()];
+        run_install_request(
+            homes,
+            exe,
+            &InstallRequest {
+                dry_run,
+                root,
+                with_rules: true,
+                no_hooks: false,
+                only: Some(&only),
+                binary_mode: InstallBinaryMode::Explicit(exe.to_path_buf()),
+                no_mcp: false,
+            },
+        )
+        .unwrap_or_else(|e| e)
+    }
+
+    #[test]
+    fn install_and_uninstall_crush_keeps_every_other_byte_issue114() {
+        let (base, homes) = temp_homes("crush_roundtrip");
+        let crushrc = homes.crush_home.join("crushrc");
+        let rules = homes.crush_home.join("CRUSH.md");
+        // A path that Bash would split or expand if it were not quoted.
+        let exe = base.join("it's a $HOME dir").join("fastsh.exe");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+
+        let out = install_crush(&homes, &exe, false, None);
+        assert!(out.contains("not detected"), "{out}");
+        assert!(!homes.crush_home.exists());
+
+        // Mixed line endings, trailing blank lines and an unrelated server all have to survive.
+        let user = "# mine\r\nexport A=1\n\nmcp add other --command 'x y' --args mcp\n\n\n";
+        fs::create_dir_all(&homes.crush_home).unwrap();
+        fs::write(&crushrc, user).unwrap();
+
+        let out = install_crush(&homes, &exe, true, None);
+        assert!(out.contains("would update") && out.contains("CRUSH.md"), "{out}");
+        assert_eq!(fs::read_to_string(&crushrc).unwrap(), user);
+        assert!(!rules.exists());
+        assert!(!homes.crush_home.join("crushrc.fastsh.bak").exists());
+
+        install_crush(&homes, &exe, false, Some(r"C:\my repo"));
+        let first = fs::read_to_string(&crushrc).unwrap();
+        assert!(first.starts_with(user), "{first}");
+        let quoted = exe.to_string_lossy().replace('\'', r"'\''");
+        let add = format!(
+            r"mcp add fastsh --command '{quoted}' --args 'mcp' --args '--root' --args 'C:\my repo'"
+        );
+        assert!(first.lines().any(|l| l == add), "{first}");
+        let words = literal_bash_words(&add).unwrap();
+        assert_eq!(words[4], exe.to_string_lossy());
+        assert_eq!(
+            fs::read_to_string(homes.crush_home.join("crushrc.fastsh.bak")).unwrap(),
+            user
+        );
+        assert!(fs::read_to_string(&rules).unwrap().contains("mcp__fastsh__run_batch"));
+
+        // A plain reinstall keeps `--root`, stays in place and leaves the options below it alone.
+        let options = "mcp add fastsh --timeout 60";
+        fs::write(&crushrc, format!("{first}{options}")).unwrap();
+        let out = install_crush(&homes, &exe, false, None);
+        assert!(out.contains("Kept your MCP arguments"), "{out}");
+        assert_eq!(fs::read_to_string(&crushrc).unwrap(), format!("{first}{options}"));
+
+        let out = run_uninstall_with_paths(&homes, true).unwrap();
+        assert!(out.contains("would remove fastsh from"), "{out}");
+        assert_eq!(fs::read_to_string(&crushrc).unwrap(), format!("{first}{options}"));
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert_eq!(fs::read_to_string(&crushrc).unwrap(), format!("{user}{options}"));
+        assert!(!rules.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn crush_state_directory_is_enough_and_a_file_of_our_own_is_removed_issue114() {
+        let (base, homes) = temp_homes("crush_state");
+        let crushrc = homes.crush_home.join("crushrc");
+        let state = homes.local_appdata.join("crush");
+        fs::create_dir_all(&state).unwrap();
+        let exe = std::env::current_exe().unwrap();
+
+        install_crush(&homes, &exe, false, None);
+        let targets = detect_targets(&homes);
+        let crush = targets.iter().find(|t| t.id == "crush").unwrap();
+        assert!(is_target_configured(crush));
+        assert_eq!(registered_args(crush).unwrap(), Some(vec!["mcp".to_string()]));
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(!crushrc.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn crush_install_leaves_entries_it_cannot_own_alone_issue114() {
+        let (base, homes) = temp_homes("crush_conflict");
+        let crushrc = homes.crush_home.join("crushrc");
+        let json = homes.crush_home.join("crush.json");
+        fs::create_dir_all(&homes.crush_home).unwrap();
+        let exe = std::env::current_exe().unwrap();
+
+        for (content, why) in [
+            ("mcp add fastsh \\\n  --command fastsh --args mcp\n", "its own `mcp add fastsh`"),
+            ("# fastsh:start\nmcp add fastsh --command x\n", "unclosed marker block"),
+            (
+                "# fastsh:start\nmcp add fastsh --command x --args \"$ARGS\"\n# fastsh:end\n",
+                "cannot safely rewrite",
+            ),
+        ] {
+            fs::write(&crushrc, content).unwrap();
+            for dry_run in [true, false] {
+                let out = install_crush(&homes, &exe, dry_run, None);
+                assert!(out.contains(why), "{out}");
+                assert_eq!(fs::read_to_string(&crushrc).unwrap(), content);
+            }
+        }
+
+        fs::remove_file(&crushrc).unwrap();
+        fs::write(&json, r#"{"mcp":{"fastsh":{"command":"fastsh","args":["mcp"]}}}"#).unwrap();
+        let out = install_crush(&homes, &exe, false, None);
+        assert!(out.contains("already has an `mcp.fastsh` entry"), "{out}");
+        assert!(!crushrc.exists());
         let _ = fs::remove_dir_all(&base);
     }
 

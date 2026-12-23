@@ -44,6 +44,8 @@ pub enum HomeBase {
     StrataHome,
     /// AtomCode home directory: `ATOMCODE_HOME` if set, else `%USERPROFILE%\.atomcode`.
     AtomCodeHome,
+    /// Crush config directory: `CRUSH_GLOBAL_CONFIG` if set, else `<XDG config>\crush`.
+    CrushHome,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +73,8 @@ pub enum ConfigKindSpec {
     YamlMapServers {
         section: &'static str,
     },
+    /// Crush's `crushrc`: Bash that Crush runs, holding a marked block with `mcp add fastsh`.
+    CrushRc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,7 +211,7 @@ const DEVIN_BASE: HomeBase = if cfg!(windows) {
     HomeBase::XdgConfig
 };
 
-/// Canonical registry of all 23 supported coding agents.
+/// Canonical registry of all 24 supported coding agents.
 /// Ordering matters: `claude-code` MUST precede `claude-desktop`, `devin` MUST precede `windsurf`,
 /// and `oh-my-pi` MUST precede `pi`.
 pub const AGENTS: &[AgentSpec] = &[
@@ -1044,6 +1048,37 @@ pub const AGENTS: &[AgentSpec] = &[
             rel_path: &["hooks.json"],
         }),
     },
+    // 24. Crush (github.com/charmbracelet/crush)
+    AgentSpec {
+        id: "crush",
+        display_name: "Crush",
+        default_preset: None,
+        client_matchers: &[ClientMatcher::Exact("crush")],
+        runtime_env_rules: &[RuntimeEnvRule::ExactVal {
+            key: "CRUSH",
+            val: "1",
+        }],
+        config: AgentConfigSpec {
+            label: "Crush",
+            base: HomeBase::CrushHome,
+            rel_dir: &[],
+            detect_rel_dir: None,
+            file_name: "crushrc",
+            preferred_alt_file_name: None,
+            legacy_file_name: None,
+            detect_mode: DetectMode::FileOrDir,
+            kind: ConfigKindSpec::CrushRc,
+        },
+        rules: &[AgentRuleSpec {
+            base: HomeBase::CrushHome,
+            rel_path: &["CRUSH.md"],
+            format: RuleFormat::MarkedBlock {
+                naming: RuleNaming::DoubleUnderscore,
+            },
+            requires_dir: None,
+        }],
+        hook: None,
+    },
 ];
 
 pub fn find_agent(id: &str) -> Option<&'static AgentSpec> {
@@ -1409,8 +1444,8 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn registry_has_23_unique_agents_in_canonical_order() {
-        assert_eq!(AGENTS.len(), 23);
+    fn registry_has_24_unique_agents_in_canonical_order() {
+        assert_eq!(AGENTS.len(), 24);
         let ids: Vec<&str> = AGENTS.iter().map(|a| a.id).collect();
         assert_eq!(
             ids,
@@ -1438,14 +1473,15 @@ mod tests {
                 "qoder-cli",
                 "strata",
                 "atomcode",
+                "crush",
             ]
         );
 
         let unique_ids: HashSet<&str> = ids.iter().copied().collect();
-        assert_eq!(unique_ids.len(), 23);
+        assert_eq!(unique_ids.len(), 24);
 
         let unique_names: HashSet<&str> = AGENTS.iter().map(|a| a.display_name).collect();
-        assert_eq!(unique_names.len(), 23);
+        assert_eq!(unique_names.len(), 24);
     }
 
     #[test]
@@ -1633,6 +1669,8 @@ mod tests {
         assert_eq!(normalize_client("atomcode"), "atomcode");
         assert_eq!(normalize_client("AtomCode"), "atomcode");
         assert_eq!(normalize_client("atomcode-cli"), "atomcode");
+        assert_eq!(normalize_client("crush"), "crush");
+        assert_eq!(normalize_client("candy-crush"), "candy-crush");
         assert_eq!(normalize_client("unknown-host"), "unknown-host");
         // Privacy guard: path/email-like clientInfo strings must collapse to "other".
         assert_eq!(normalize_client(r"C:\Users\Demo\agent"), "other");
