@@ -2708,7 +2708,21 @@ fn decide_route(
         Some(_) => None,
     };
     match (parsed, reason, bash) {
-        (_, Some(_), Some(bash)) => Route::GitBash(bash),
+        (_, Some(_), Some(bash)) => {
+            if git_bash_tools(&bash).is_dir() {
+                if let Some(name) = check.proc_sub_consumers.iter().find(|name| {
+                    !is_shell_builtin(name)
+                        && !ships_with_git_bash(&bash, name)
+                        && runner_win::resolve_executable(OsStr::new(name.as_str()), cwd, env)
+                            .is_ok_and(|path| is_windows_program(&path))
+                }) {
+                    return Route::Refuse(format!(
+                        "not supported by fastsh: `<(...)` with native Windows executable `{name}` (Git Bash passes MSYS2 `/proc/.../fd/N` paths that native Windows programs cannot open; use a pipe or a temporary file; nothing was run)"
+                    ));
+                }
+            }
+            Route::GitBash(bash)
+        }
         (_, Some(reason), None) => {
             let why = blocker.unwrap_or_else(|| "Git Bash was not found".to_string());
             Route::Refuse(format!("{reason} ({why}; nothing was run)"))
@@ -2827,6 +2841,14 @@ fn git_bash_tools(bash: &Path) -> PathBuf {
     dir.with_file_name("usr").join("bin")
 }
 
+/// Whether Windows runs this file itself. A script without such an extension runs in Git Bash,
+/// where `<(...)` works.
+fn is_windows_program(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ["exe", "com", "cmd", "bat"].iter().any(|known| ext.eq_ignore_ascii_case(known))
+    })
+}
+
 fn ships_with_git_bash(bash: &Path, name: &str) -> bool {
     let tools = git_bash_tools(bash);
     tools.join(format!("{name}.exe")).is_file() || tools.join(name).is_file()
@@ -2925,6 +2947,8 @@ struct Preflight<'a> {
     only_here: Option<String>,
     /// Built-ins that Git Bash runs only when a program of that name is on PATH.
     not_in_bash: BTreeSet<String>,
+    /// Commands receiving positional `<(...)` arguments other than `diff`.
+    proc_sub_consumers: BTreeSet<String>,
     depth: usize,
 }
 
@@ -3215,6 +3239,7 @@ impl<'a> Preflight<'a> {
             gaps: Vec::new(),
             only_here: None,
             not_in_bash: BTreeSet::new(),
+            proc_sub_consumers: BTreeSet::new(),
             depth: 0,
         }
     }
@@ -3706,6 +3731,11 @@ impl<'a> Preflight<'a> {
             .map(|w| unquote_static_literal(w).unwrap_or_else(|| format!("{w}{RUN_TIME_ARG}")))
             .collect();
         if has_proc_sub && args.first().is_none_or(|name| name != "diff") {
+            if let Some(name) = args.first() {
+                if !name.contains(RUN_TIME_ARG) && !self.functions.contains(name.as_str()) {
+                    self.proc_sub_consumers.insert(name.clone());
+                }
+            }
             self.report(
                 "`<(...)` with a command other than `diff`; use a pipe or a temporary file",
             );
@@ -13724,6 +13754,105 @@ mod tests {
         assert_eq!(out.stderr.trim_end().lines().count(), 1, "{}", out.stderr);
         assert!(!dir.join("made.txt").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_proc_sub_native_windows_consumer_refused() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_proc_sub_native_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let bash_bin = base.join("bin");
+        let usr_bin = base.join("usr").join("bin");
+        let native_bin = base.join("native");
+        std::fs::create_dir_all(&bash_bin).unwrap();
+        std::fs::create_dir_all(&usr_bin).unwrap();
+        std::fs::create_dir_all(&native_bin).unwrap();
+
+        let bash_exe = bash_bin.join("bash.exe");
+        std::fs::write(&bash_exe, b"").unwrap();
+        std::fs::write(usr_bin.join("comm.exe"), b"").unwrap();
+        std::fs::write(native_bin.join("native_tool.exe"), b"").unwrap();
+
+        let mut env = crate::runner_win::cached_process_env();
+        env.retain(|k, _| !k.to_string_lossy().eq_ignore_ascii_case("PATH"));
+        env.insert(
+            std::ffi::OsString::from("PATH"),
+            native_bin.as_os_str().to_os_string(),
+        );
+
+        let route_kind = |r: &super::Route| match r {
+            super::Route::Native(_) => "Native",
+            super::Route::GitBash(_) => "GitBash",
+            super::Route::Windows(_) => "Windows",
+            super::Route::Refuse(_) => "Refuse",
+        };
+
+        let r_native = super::decide_route(
+            r#"native_tool --check <(echo "const x = 1;")"#,
+            &env,
+            &base,
+            None,
+            false,
+            || Some(bash_exe.clone()),
+        );
+        match r_native {
+            super::Route::Refuse(msg) => {
+                assert!(msg.contains("native_tool"), "msg={msg}");
+                assert!(msg.contains("/proc/.../fd/N"), "msg={msg}");
+            }
+            ref other => panic!(
+                "expected Refuse for native executable, got {}",
+                route_kind(other)
+            ),
+        }
+
+        let r_msys = super::decide_route(
+            "comm <(echo a) <(echo b)",
+            &env,
+            &base,
+            None,
+            false,
+            || Some(bash_exe.clone()),
+        );
+        assert!(
+            matches!(r_msys, super::Route::GitBash(_)),
+            "expected GitBash for MSYS tool comm, got {}",
+            route_kind(&r_msys)
+        );
+
+        // A shell script without an extension runs in Git Bash, which gives it a working path.
+        std::fs::write(base.join("script"), b"#!/bin/sh\ncat \"$1\"\n").unwrap();
+        let r_script = super::decide_route(
+            "./script <(echo a)",
+            &env,
+            &base,
+            None,
+            false,
+            || Some(bash_exe.clone()),
+        );
+        assert!(
+            matches!(r_script, super::Route::GitBash(_)),
+            "expected GitBash for a shell script, got {}",
+            route_kind(&r_script)
+        );
+
+        let r_diff = super::decide_route(
+            "diff -u <(echo a) <(echo b)",
+            &env,
+            &base,
+            None,
+            false,
+            || Some(bash_exe.clone()),
+        );
+        assert!(
+            matches!(r_diff, super::Route::Native(_)),
+            "expected Native for diff <(...), got {}",
+            route_kind(&r_diff)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
