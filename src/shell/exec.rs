@@ -1389,7 +1389,9 @@ fn resolve_safe_external_fallback(
         return Err("external fallback unavailable for this command");
     }
     let exe = runner_win::resolve_executable(OsStr::new(name), cwd, env)
-        .map_err(|_| "no host executable found on PATH")?;
+        .ok()
+        .filter(|exe| !runner_win::only_in_cwd(exe, cwd, env))
+        .ok_or("no host executable found on PATH")?;
     if is_windows_inbox_trap(&exe) {
         return Err("external fallback blocked for a Windows system executable");
     }
@@ -5009,7 +5011,7 @@ pub(super) fn pipe_has_input_or_eof(reader: &ShellPipeReader) -> bool {
 
 /// Refuses a program that was named by a path leading outside `--root`. Programs found on
 /// `PATH` are the user's tools and stay available.
-pub(super) fn refuse_program_outside_root(
+pub(crate) fn refuse_program_outside_root(
     name: &str,
     exe: &Path,
     root: Option<&Path>,

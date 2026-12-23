@@ -958,6 +958,29 @@ mod git_bash {
     }
 }
 
+/// Whether `exe`, found for a name without a path, is a file of the current directory that PATH
+/// does not offer.
+pub(crate) fn only_in_cwd(exe: &Path, cwd: &Path, env: &HashMap<OsString, OsString>) -> bool {
+    let path_var = env
+        .iter()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.as_os_str());
+    exe.parent() == Some(cwd) && !path_search_dirs(path_var, cwd).iter().any(|dir| dir == cwd)
+}
+
+/// A name with a `:` that is not the one of `C:\`: `C:tool` means a folder nobody sees, and
+/// `file:stream` hides a program behind an ordinary file.
+fn has_stray_colon(native: &str) -> bool {
+    let path = native
+        .strip_prefix(r"\\?\")
+        .or_else(|| native.strip_prefix(r"\\.\"))
+        .unwrap_or(native);
+    match path.as_bytes() {
+        [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic() => path[2..].contains(':'),
+        _ => path.contains(':'),
+    }
+}
+
 fn native_name(raw: &str) -> String {
     let mut native = raw.replace('/', "\\");
     if matches!(raw.as_bytes(), [b'/', drive, b'/', ..] if drive.is_ascii_alphabetic()) {
@@ -987,7 +1010,11 @@ fn named_file(
     env: &HashMap<OsString, OsString>,
     exts: &[String],
 ) -> Option<PathBuf> {
-    let hit = resolve_candidate_in_dir(&cwd.join(native_name(raw)), exts);
+    let native = native_name(raw);
+    if has_stray_colon(&native) {
+        return None;
+    }
+    let hit = resolve_candidate_in_dir(&cwd.join(native), exts);
     hit.or_else(|| {
         let (folder, name) = raw.rsplit_once('/')?;
         if !matches!(folder, "/bin" | "/usr/bin" | "/mingw64/bin") {
@@ -2183,6 +2210,7 @@ fn resolve_comspec(env: &HashMap<OsString, OsString>) -> PathBuf {
     env.iter()
         .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("COMSPEC"))
         .map(|(_, v)| PathBuf::from(v))
+        .filter(|path| path.is_absolute())
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"))
 }
 
@@ -5238,6 +5266,24 @@ mod tests {
             assert_eq!(text, "first\r\nlast\r\n");
             assert!(took < Duration::from_secs(30), "{chatty}: {took:?}");
         }
+    }
+
+    #[test]
+    fn odd_colons_name_no_program_and_comspec_is_a_full_path() {
+        for (name, stray) in [
+            (r"C:\Windows\System32\cmd.exe", false),
+            (r"\\?\C:\Windows\System32\cmd.exe", false),
+            (r"\\server\share\tool.exe", false),
+            (r"..\tool.exe", false),
+            ("C:tool.exe", true),
+            ("a.txt:tool.exe", true),
+            (r"C:\dir\a.txt:tool.exe", true),
+        ] {
+            assert_eq!(has_stray_colon(name), stray, "{name}");
+        }
+        let env = |v: &str| HashMap::from([(OsString::from("ComSpec"), OsString::from(v))]);
+        assert_eq!(resolve_comspec(&env(r"D:\x\cmd.exe")), Path::new(r"D:\x\cmd.exe"));
+        assert_eq!(resolve_comspec(&env("evil.exe")), Path::new(r"C:\Windows\System32\cmd.exe"));
     }
 
     #[test]

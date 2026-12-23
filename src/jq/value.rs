@@ -386,6 +386,16 @@ impl Value {
         Value::Obj(Rc::new(o))
     }
 
+    /// The bytes a copy of this value takes; what its items point to is shared, not copied.
+    pub(crate) fn shallow_size(&self) -> usize {
+        match self {
+            Value::Str(s) => s.len(),
+            Value::Arr(a) => size_of_val(a.0.as_slice()),
+            Value::Obj(o) => size_of_val(o.entries.as_slice()),
+            _ => 0,
+        }
+    }
+
     pub(crate) fn int(i: i64) -> Value {
         Value::Num(Num::Int(i))
     }

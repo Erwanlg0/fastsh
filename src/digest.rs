@@ -1549,6 +1549,7 @@ fn format_jump_line(
     match hint {
         JumpHint::None => String::new(),
         JumpHint::Web { url, compact_only } => {
+            let url = crate::web::hide_logins(url);
             if *compact_only || budget_bytes < 1_500 {
                 if is_json {
                     "[re-run with --query \"...\" | --find \"...\"]".to_string()

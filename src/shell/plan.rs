@@ -47,6 +47,7 @@ use crate::session::Stream;
 
 const MAX_CALL_DEPTH: usize = 32;
 const MAX_PARSE_DEPTH: usize = 32;
+const MAX_WORD_CHARS: usize = 32_000_000;
 const MAX_LOOP_ITERS: usize = 100_000;
 const MAX_PROC_SUB_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ARITH_DEPTH: usize = 64;
@@ -6226,6 +6227,7 @@ fn expand_word_into_fields(
     };
 
     while i < len {
+        check_word_size(current)?;
         let b = bytes[i];
         if outer_dq {
             // Expanding the word operand of `"${var:-word}"` / `"${var:+word}"` inside outer
@@ -6619,6 +6621,14 @@ fn expand_word_into_fields(
             current.push((ch, false));
         }
         i += ch.len_utf8();
+    }
+    check_word_size(current)
+}
+
+/// `s=$s$s` in a loop would otherwise use up the memory of the whole fastsh process.
+fn check_word_size(word: &[(char, bool)]) -> Result<(), String> {
+    if word.len() > MAX_WORD_CHARS {
+        return Err("shell expansion error: a value has more than 32 million characters".into());
     }
     Ok(())
 }

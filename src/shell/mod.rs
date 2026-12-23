@@ -20,8 +20,12 @@ pub use batch::{run_batch, run_batch_with_opts_cancel, run_batch_with_root};
 #[allow(unused_imports)]
 pub use batch::run_batch_with_opts;
 pub(crate) use exec::run_command_with_root_env_and_files_cancel as run_job;
+pub(crate) use route_win::without_comments as cmd_without_comments;
 use crate::session::Stream;
-pub(crate) use exec::{dispatch_subcommand_raw, lookup_env_ci, write_pipes_async, SubcommandOutput};
+pub(crate) use exec::{
+    dispatch_subcommand_raw, lookup_env_ci, refuse_program_outside_root, write_pipes_async,
+    SubcommandOutput,
+};
 #[allow(unused_imports)]
 pub use exec::run_command_with_root;
 #[cfg(test)]

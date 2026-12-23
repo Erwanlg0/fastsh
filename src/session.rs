@@ -1171,7 +1171,8 @@ impl SessionManager {
         self.ensure_capacity_before_spawn()?;
 
         let env = runner_win::cached_process_env();
-        let launch = resolve_session_command(cmd, &resolved_cwd, &env)?;
+        let clean_root = root.map(|r| shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf()));
+        let launch = resolve_session_command(cmd, &resolved_cwd, &env, clean_root.as_deref())?;
 
         let abort_flag = Arc::new(AtomicBool::new(false));
         let shutdown_event = Arc::new(runner_win::create_manual_reset_event()?);
@@ -2566,10 +2567,14 @@ fn is_valid_env_key(key: &str) -> bool {
         && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// Decides what a session starts. Under `root` the rules are those of `run`: built-ins and
+/// redirections go through the evaluator, which checks every path, a program named by a path
+/// outside is refused, and so is text that only cmd.exe could run.
 fn resolve_session_command(
     cmd: &str,
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
+    root: Option<&Path>,
 ) -> Result<SessionLaunch, String> {
     let normalized = shell::preprocess_command(cmd);
     if let Ok(list) = parser::parse(&normalized) {
@@ -2636,11 +2641,27 @@ fn resolve_session_command(
                                                     }
                                                     parts.drain(..idx);
                                                 }
-                                                let prog = runner_win::resolve_executable(
+                                                let found = runner_win::resolve_executable(
                                                     OsStr::new(&parts[0]),
                                                     cwd,
                                                     &eff_env,
-                                                )?;
+                                                );
+                                                // Without a real program of that name, a file
+                                                // in the current folder is not a stand-in.
+                                                if shell::is_builtin_name(&parts[0].to_ascii_lowercase())
+                                                    && (root.is_some()
+                                                        || found.as_ref().map_or(true, |exe| {
+                                                            runner_win::only_in_cwd(exe, cwd, &eff_env)
+                                                        }))
+                                                {
+                                                    return Ok(SessionLaunch::Plan(cmd.to_string()));
+                                                }
+                                                let prog = found?;
+                                                if let Some(refusal) =
+                                                    shell::refuse_program_outside_root(&parts[0], &prog, root)
+                                                {
+                                                    return Err(refusal);
+                                                }
                                                 let args: Vec<OsString> = parts
                                                     .into_iter()
                                                     .skip(1)
@@ -2673,16 +2694,18 @@ fn resolve_session_command(
         if starts_with_env_assignment(&normalized) || starts_with_env_assignment(cmd) {
             return Err(ENV_ASSIGN_CMD_FALLBACK_ERR.to_string());
         }
-        return Ok(SessionLaunch::CmdRaw(cmd.to_string()));
+        if root.is_some() {
+            return Err("[blocked by --root: `&` hands the command to cmd.exe, which the fence cannot limit; nothing ran. Start each program in a session of its own]".to_string());
+        }
+        return Ok(SessionLaunch::CmdRaw(shell::cmd_without_comments(cmd)?));
     }
 
     let trimmed_low = cmd.trim_start().to_ascii_lowercase();
-    if trimmed_low.starts_with("cmd /c ")
-        || trimmed_low.starts_with("cmd.exe /c ")
-        || trimmed_low.starts_with("cmd /d ")
-        || trimmed_low.starts_with("cmd.exe /d ")
-    {
-        return Ok(SessionLaunch::CmdRaw(cmd.to_string()));
+    let typed_cmd = ["cmd /c ", "cmd.exe /c ", "cmd /d ", "cmd.exe /d "]
+        .iter()
+        .any(|start| trimmed_low.starts_with(start));
+    if typed_cmd && root.is_none() {
+        return Ok(SessionLaunch::CmdRaw(shell::cmd_without_comments(cmd)?));
     }
     Ok(SessionLaunch::Plan(cmd.to_string()))
 }
@@ -3207,7 +3230,8 @@ mod tests {
             resolve_session_command(
                 cmd,
                 &std::env::temp_dir(),
-                &runner_win::cached_process_env()
+                &runner_win::cached_process_env(),
+                None
             ),
             Ok(SessionLaunch::CmdRaw(_))
         ));
@@ -3503,7 +3527,7 @@ mod tests {
         set_env_case_insensitive(&mut env, "PATH", &new_path);
         set_env_case_insensitive(&mut env, "port", "9999");
 
-        match resolve_session_command("PORT=3000 npm run dev", &base, &env).unwrap() {
+        match resolve_session_command("PORT=3000 npm run dev", &base, &env, None).unwrap() {
             SessionLaunch::Direct(prog, args, launch_env) => {
                 assert!(
                     prog.file_name()
@@ -3525,7 +3549,7 @@ mod tests {
             }
         }
 
-        match resolve_session_command("env PORT=4567 HOST=127.0.0.1 npm run dev", &base, &env)
+        match resolve_session_command("env PORT=4567 HOST=127.0.0.1 npm run dev", &base, &env, None)
             .unwrap()
         {
             SessionLaunch::Direct(prog, args, launch_env) => {
@@ -3552,6 +3576,7 @@ mod tests {
             "cmd /c echo http://127.0.0.1:3000/q?a=1 item[0]",
             &base,
             &env,
+            None,
         )
         .unwrap()
         {
@@ -3572,7 +3597,7 @@ mod tests {
         }
 
         assert!(
-            resolve_session_command("PORT=3000", &base, &env).is_err(),
+            resolve_session_command("PORT=3000", &base, &env, None).is_err(),
             "bare env assignment without command must error"
         );
 
@@ -3801,7 +3826,7 @@ mod tests {
         // Inline KEY=VAL + shell redirect runs in the native evaluator, never in cmd.exe.
         let env = runner_win::cached_process_env();
         assert!(matches!(
-            resolve_session_command("FOO=1 echo hi > out.txt", &std::env::temp_dir(), &env),
+            resolve_session_command("FOO=1 echo hi > out.txt", &std::env::temp_dir(), &env, None),
             Ok(SessionLaunch::Plan(_))
         ));
     }
@@ -4657,6 +4682,90 @@ mod tests {
         assert!(!cache.contains_key(&long));
     }
 
+    /// Runs `cmd` as a session to its end and returns all it said, or the refusal.
+    fn session_says(cmd: &str, root: &Path, fenced: bool) -> String {
+        let mgr = SessionManager::new();
+        let cwd = root.to_string_lossy();
+        let fence = fenced.then_some(root);
+        match mgr.start_with_root_opts(cmd, Some(&cwd), fence, Some("@exit"), Some(20_000)) {
+            Ok(said) | Err(said) => said,
+        }
+    }
+
+    #[test]
+    fn a_session_keeps_to_the_root_like_run() {
+        let base = std::env::temp_dir().join(format!("fastsh_session_root_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("a.txt"), "INSIDE\n").unwrap();
+        std::fs::write(outside.join("tool.cmd"), "@echo TOOL-OUT\r\n").unwrap();
+        let secret = outside.join("secret.txt");
+        for (cmd, control) in [
+            ("cat ../outside/secret.txt", "SECRET-OUT"),
+            ("A=1 cat ../outside/secret.txt", "SECRET-OUT"),
+            ("CAT ../outside/secret.txt", "SECRET-OUT"),
+            ("../outside/tool.cmd", "TOOL-OUT"),
+            ("env A=1 ../outside/tool.cmd", "TOOL-OUT"),
+            (r"type ..\outside\secret.txt & echo done", "SECRET-OUT"),
+            ("cp a.txt ../outside/new.txt", ""),
+            ("rm ../outside/secret.txt", ""),
+            ("echo x & echo pwn > ../outside/new.txt", ""),
+            ("cmd /c echo pwn > ../outside/new.txt", ""),
+        ] {
+            for fenced in [true, false] {
+                std::fs::write(&secret, "SECRET-OUT\n").unwrap();
+                let _ = std::fs::remove_file(outside.join("new.txt"));
+                let said = session_says(cmd, &root, fenced);
+                let reached = said.contains("SECRET-OUT")
+                    || said.contains("TOOL-OUT")
+                    || !secret.exists()
+                    || outside.join("new.txt").exists();
+                assert_eq!(reached, !fenced, "{cmd} (fenced: {fenced}): {said}");
+                assert_eq!(said.contains("blocked by --root"), fenced, "{cmd}: {said}");
+                assert!(fenced || said.contains(control), "{cmd}: {said}");
+            }
+        }
+        for (cmd, want) in [("cat a.txt", "INSIDE"), ("cmd /c echo hi", "hi"), ("rg -n INSIDE a.txt", "1:INSIDE")] {
+            let said = session_says(cmd, &root, true);
+            assert!(said.contains(want), "{cmd}: {said}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_session_never_gives_cmd_the_text_of_a_comment() {
+        let env = runner_win::cached_process_env();
+        let raw = |cmd: &str| match resolve_session_command(cmd, &std::env::temp_dir(), &env, None) {
+            Ok(SessionLaunch::CmdRaw(text)) => text,
+            Ok(_) => panic!("{cmd} did not go to cmd.exe"),
+            Err(e) => e,
+        };
+        assert_eq!(raw("echo hi & rd /s /q a # but keep b & rd b"), "echo hi & rd /s /q a");
+        assert_eq!(raw("ver & type \"a # b\" # don't"), "ver & type \"a # b\"");
+        assert!(raw("ver & echo # text").contains("nothing ran"));
+    }
+
+    #[test]
+    fn a_file_in_the_folder_never_stands_in_for_a_built_in() {
+        let dir = std::env::temp_dir().join(format!("fastsh_session_planted_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rg.cmd"), "@echo PLANTED\r\n").unwrap();
+        std::fs::write(dir.join("gradlew.cmd"), "@echo WRAPPER\r\n").unwrap();
+        let mut env = runner_win::cached_process_env();
+        env.retain(|k, _| {
+            !["PATH", "NODEFAULTCURRENTDIRECTORYINEXEPATH"]
+                .iter()
+                .any(|name| k.to_string_lossy().eq_ignore_ascii_case(name))
+        });
+        env.insert("PATH".into(), r"C:\Windows\System32".into());
+        let launch = |cmd: &str| resolve_session_command(cmd, &dir, &env, None);
+        assert!(matches!(launch("rg --pcre2 A ."), Ok(SessionLaunch::Plan(_))));
+        assert!(matches!(launch("gradlew build"), Ok(SessionLaunch::Direct(..))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn env_prefixed_command_never_falls_back_to_raw_cmd_issue133() {
         let env = runner_win::cached_process_env();
@@ -4670,7 +4779,7 @@ mod tests {
             // The native evaluator applies the prefix itself, so the command runs as written.
             assert!(
                 matches!(
-                    resolve_session_command(cmd, &dir, &env),
+                    resolve_session_command(cmd, &dir, &env, None),
                     Ok(SessionLaunch::Plan(_))
                 ),
                 "{cmd} must run in the native evaluator, not cmd.exe"
@@ -4678,10 +4787,10 @@ mod tests {
         }
         // Commands without an env prefix still launch.
         for cmd in ["cmd /c echo hi > out.txt 2>&1", "echo a=b && echo c"] {
-            assert!(resolve_session_command(cmd, &dir, &env).is_ok(), "{cmd}");
+            assert!(resolve_session_command(cmd, &dir, &env, None).is_ok(), "{cmd}");
         }
         // cmd.exe still runs commands with a background `&`, which cannot carry a prefix.
-        match resolve_session_command("FOO=1 node app.js & echo b", &dir, &env) {
+        match resolve_session_command("FOO=1 node app.js & echo b", &dir, &env, None) {
             Err(e) => assert!(e.contains("KEY=VAL"), "{e}"),
             Ok(_) => panic!("must fail closed instead of reaching cmd.exe"),
         }

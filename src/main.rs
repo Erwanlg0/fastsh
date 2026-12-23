@@ -11,6 +11,7 @@ mod hash_ops;
 mod install;
 mod jq;
 mod ledger;
+mod memory;
 mod metrics;
 mod output;
 mod printf;

@@ -123,7 +123,12 @@ struct Marks {
     input_redirect: bool,
     null_variable_redirect: bool,
     here_string: bool,
+    block_comment: bool,
     rem: bool,
+    /// Where the `#` comments are.
+    comments: Vec<std::ops::Range<usize>>,
+    /// `echo # text`: a comment in Bash, but cmd.exe prints it.
+    echoed_hash: bool,
 }
 
 enum Scan<'a> {
@@ -223,13 +228,18 @@ fn scan(script: &str, backslash_escapes: bool) -> Scan<'_> {
                 i += 2 + len + 2;
             }
             b'#' if word.is_none() => {
-                i = line_end(s, i);
+                marks.echoed_hash |= matches!(cur.toks.last(), Some(Tok::Word(w))
+                    if w.trim_start_matches('@').eq_ignore_ascii_case("echo"));
+                let end = line_end(s, i);
+                marks.comments.push(i..end);
+                i = end;
                 continue;
             }
             b'<' if word.is_none() && at(i + 1) == b'#' => {
                 let Some(len) = memchr::memmem::find(&s[i..], b"#>") else {
                     return Scan::Unterminated;
                 };
+                marks.block_comment = true;
                 i += len + 1;
             }
             b'\\' if backslash_escapes => match at(i + 1) {
@@ -435,6 +445,9 @@ pub(crate) fn classify(script: &str) -> Option<Dialect> {
     }
     if marks.here_string {
         powershell = Some("here-string");
+    }
+    if marks.block_comment {
+        powershell = Some("<# #>");
     }
 
     for c in commands.iter().filter(|c| !c.data) {
@@ -1120,7 +1133,36 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// cmd.exe has no `#` comments: it would take their words as arguments and run what follows an `&`.
+pub(crate) fn without_comments(script: &str) -> Result<String, String> {
+    // cmd.exe does not know `\"`, so its reading of the quotes comes first.
+    let marks = [false, true].into_iter().find_map(|escapes| match scan(script, escapes) {
+        Scan::Script(_, marks) => Some(marks),
+        Scan::Bash | Scan::Unterminated => None,
+    });
+    let Some(marks) = marks else {
+        let unclear = script.split_whitespace().any(|word| word.starts_with('#'));
+        return if unclear {
+            Err("nothing ran: a quote without its partner makes it unclear whether `#` starts a comment. Close the quote, or remove the comment".to_string())
+        } else {
+            Ok(script.to_string())
+        };
+    };
+    if marks.echoed_hash {
+        return Err("nothing ran: after `echo`, `#` starts a comment in Bash but is text in cmd.exe. Write `^#` to print it, or remove the comment".to_string());
+    }
+    let mut text = String::with_capacity(script.len());
+    let mut from = 0;
+    for comment in marks.comments {
+        text.push_str(script[from..comment.start].trim_end_matches([' ', '\t']));
+        from = comment.end;
+    }
+    text.push_str(&script[from..]);
+    Ok(text)
+}
+
 fn launch_cmd(script: &str) -> Result<Launch, String> {
+    let script = without_comments(script)?;
     let text = script.trim();
     if text.contains('\0') {
         return Err("nothing ran: the script contains a NUL character".to_string());
@@ -1659,6 +1701,39 @@ mod tests {
             );
         }
         assert!(!dir.has("b 1.txt"), "`del` ran");
+    }
+
+    #[tokio::test]
+    async fn cmd_never_sees_the_text_of_a_comment() {
+        let dir = Folder::new("hash");
+        let cases: &[(&str, &str)] = &[
+            ("md q # & echo RAN", ""),
+            ("copy a.txt z.txt # backup > keep.txt", "copied"),
+            ("rd /s /q gone # but not kept", ""),
+            ("rd /s /q \"gone\\\" # but not \"kept\" & echo RAN \"", ""),
+            ("# first & echo RAN\ndel old.txt # not keep.txt\n  # last | echo RAN", ""),
+            ("md r&echo a#b \"# c\" ^# d# e", "a#b \"# c\" # d# e"),
+            ("md s & echo done # & echo RAN", "done"),
+        ];
+        for (script, stdout) in cases {
+            for name in ["gone", "kept"] {
+                std::fs::create_dir_all(dir.0.join(name)).unwrap();
+            }
+            for name in ["old.txt", "keep.txt"] {
+                std::fs::write(dir.0.join(name), "x").unwrap();
+            }
+            let out = go(script, call(&dir.0)).await;
+            assert_eq!(out.exit_code, 0, "{script}: {out:?}");
+            assert!(out.stdout.contains(stdout) && !out.stdout.contains("RAN"), "{script}: {out:?}");
+            assert!(dir.has("kept") && !dir.has("#"), "{script}");
+            assert_eq!(std::fs::read(dir.0.join("keep.txt")).unwrap(), b"x", "{script}");
+            assert_ne!(script.contains("gone"), dir.has("gone"), "{script}");
+            assert_ne!(script.contains("old.txt"), dir.has("old.txt"), "{script}");
+        }
+        assert!(without_comments("ver & rd \"a # b").is_err(), "an open quote leaves it unclear");
+        assert_eq!(without_comments("echo it's & a#b").unwrap(), "echo it's & a#b");
+        let out = go("md t & echo # Title > keep.txt", call(&dir.0)).await;
+        assert!(out.stderr.contains("nothing ran") && !dir.has("t"), "{out:?}");
     }
 
     #[tokio::test]

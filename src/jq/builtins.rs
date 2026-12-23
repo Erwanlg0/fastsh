@@ -1433,6 +1433,7 @@ pub(crate) fn call(it: &Interp, f: Native, args: &[Node], input: Value, env: &En
                             acc = Value::str(std::mem::take(&mut text));
                         }
                         all_text = false;
+                        it.room_for(acc.shallow_size().saturating_add(item.shallow_size()))?;
                         acc = add(acc, item)?;
                     }
                 }

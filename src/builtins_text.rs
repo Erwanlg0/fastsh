@@ -4527,6 +4527,7 @@ const MAX_AWK_REGEX_CACHE: usize = 256;
 /// Upper bound for `$N = v` / `NF = n`: one assignment must not allocate an
 /// unbounded field vector (`$2000000000 = 1` would otherwise OOM).
 const MAX_AWK_FIELD_IDX: usize = 1_000_000;
+const AWK_TOO_MUCH_MEMORY: &str = "awk: this program needs too much memory";
 
 /// Upper bound on simultaneously open `getline < file` readers and on open `print > file`
 /// writers; a program that never calls `close()` fails cleanly instead of exhausting handles.
@@ -4785,6 +4786,7 @@ struct AwkVm {
     exit_code: Option<i32>,
     regex_cache: HashMap<String, Result<Arc<grep_regex::RegexMatcher>, String>>,
     stats: Option<Arc<ExecStats>>,
+    memory: crate::memory::MemoryWatch,
     io: AwkIo,
 }
 
@@ -4812,6 +4814,7 @@ impl Default for AwkVm {
             exit_code: None,
             regex_cache: HashMap::new(),
             stats: None,
+            memory: Default::default(),
             io: AwkIo::default(),
         }
     }
@@ -5403,11 +5406,7 @@ impl AwkVm {
             self.field_count = idx + 1;
         }
         self.fields[idx] = val;
-        let rebuilt = self.fields[1..self.field_count]
-            .iter()
-            .map(|v| v.to_awk_str())
-            .collect::<Vec<_>>()
-            .join(&self.ofs);
+        let rebuilt = self.joined_fields()?;
         if self.field_count == 0 {
             self.fields.push(AwkVal::Str(rebuilt));
             self.field_count = 1;
@@ -5416,6 +5415,26 @@ impl AwkVm {
         }
         self.pinned &= !awk_pin("NF");
         Ok(())
+    }
+
+    /// `$0` as rebuilt from its fields.
+    fn joined_fields(&self) -> Result<String, String> {
+        let fields: Vec<_> = self.fields[1..self.field_count]
+            .iter()
+            .map(|v| v.to_awk_str())
+            .collect();
+        let separators = self.ofs.len().saturating_mul(fields.len().saturating_sub(1));
+        self.room_for(fields.iter().map(|f| f.len()).sum::<usize>().saturating_add(separators))?;
+        Ok(fields.join(&self.ofs))
+    }
+
+    /// Fails when there is no memory left for a new value of `bytes`.
+    fn room_for(&self, bytes: usize) -> Result<(), String> {
+        if self.memory.allows(bytes) {
+            Ok(())
+        } else {
+            Err(AWK_TOO_MUCH_MEMORY.into())
+        }
     }
 
     /// POSIX `NF = n`: truncates or pads (with empty fields) the record and
@@ -5437,11 +5456,7 @@ impl AwkVm {
             }
         }
         self.field_count = new_count;
-        let rebuilt = self.fields[1..new_count]
-            .iter()
-            .map(|v| v.to_awk_str())
-            .collect::<Vec<_>>()
-            .join(&self.ofs);
+        let rebuilt = self.joined_fields()?;
         self.fields[0] = AwkVal::from_input(rebuilt);
         self.pinned &= !awk_pin("NF");
         self.vars.remove("NF");
@@ -5540,6 +5555,9 @@ impl AwkVm {
         idx_opt: Option<usize>,
         val: AwkVal,
     ) -> Result<(), String> {
+        if let AwkVal::Str(s) | AwkVal::NumStr(s, _) = &val {
+            self.room_for(s.len())?;
+        }
         match lv {
             AwkLValue::Var(name) if name == "NF" => self.set_nf(&val)?,
             AwkLValue::Var(name) => self.set_var(name.clone(), val),
@@ -5712,6 +5730,7 @@ impl AwkVm {
             AwkBinOp::Concat => {
                 let l = self.eval_expr(lhs, depth + 1)?.to_awk_str().into_owned();
                 let r = self.eval_expr(rhs, depth + 1)?.to_awk_str().into_owned();
+                self.room_for(l.len() + r.len())?;
                 Ok(AwkVal::Str(format!("{l}{r}")))
             }
             AwkBinOp::Lt | AwkBinOp::Le | AwkBinOp::Eq | AwkBinOp::Ne | AwkBinOp::Ge | AwkBinOp::Gt => {
@@ -6026,14 +6045,21 @@ impl AwkVm {
 
                 let mut count = 0usize;
                 let mut res = String::new();
+                let mut fits = true;
                 if let Ok(rm) = self.get_or_compile_regex(&pat) {
                     let mut last = 0usize;
+                    let whole_matches = repl.matches('&').count();
                     let _ = rm.find_iter(orig.as_bytes(), |m| {
                         let (Some(prefix), Some(matched)) =
                             (orig.get(last..m.start()), orig.get(m.start()..m.end()))
                         else {
                             return false;
                         };
+                        let added = repl.len() + whole_matches.saturating_mul(matched.len());
+                        fits = self.memory.allows(prefix.len().saturating_add(added));
+                        if !fits {
+                            return false;
+                        }
                         res.push_str(prefix);
                         res.push_str(&expand_awk_sub_repl(&repl, matched));
                         last = m.end();
@@ -6043,6 +6069,9 @@ impl AwkVm {
                     res.push_str(orig.get(last..).unwrap_or(""));
                 } else {
                     res = orig;
+                }
+                if !fits {
+                    return Err(AWK_TOO_MUCH_MEMORY.into());
                 }
                 if count == 0 {
                     return Ok(AwkVal::Num(0.0));
@@ -6074,6 +6103,8 @@ impl AwkVm {
             {
                 break;
             }
+            // About what one statement leaves behind, such as a new array element.
+            self.room_for(256)?;
             match stmt {
                 AwkStmt::Noop => {}
                 AwkStmt::Print(exprs, redirect) => {
@@ -9677,6 +9708,42 @@ mod tests {
             r.stderr
         );
         assert!(!r.stdout.contains("end"), "{}", r.stdout);
+    }
+
+    #[tokio::test]
+    async fn awk_ends_with_an_error_when_a_value_grows_too_large() {
+        for program in [
+            r#"BEGIN{OFS=sprintf("%1000000s","")} { $1000000 = 1; print NF }"#,
+            r#"BEGIN{OFS=sprintf("%2000s","")} { NF = 1000000; print NF }"#,
+            r#"{ s = sprintf("%1000000s", ""); while (1) s = s s }"#,
+            r#"{ s = sprintf("%1000000s", ""); while (1) gsub(/ +/, "&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&", s) }"#,
+        ] {
+            let r = crate::shell::run_command(&format!("echo a | awk '{program}'"), None, None)
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 2, "{program}: {}", r.stdout);
+            assert!(r.stderr.contains("too much memory"), "{program}: {}", r.stderr);
+        }
+    }
+
+    #[tokio::test]
+    async fn jq_ends_with_an_error_when_a_value_grows_too_large() {
+        let jq = async |filter: &str| {
+            crate::shell::run_command(&format!("jq -n '{filter}'"), None, None)
+                .await
+                .unwrap()
+        };
+        for filter in [
+            "reduce range(40) as $i ([1]; . + .) | length",
+            "reduce range(40) as $i ([1]; [., .] | add) | length",
+        ] {
+            let r = jq(filter).await;
+            assert_ne!(r.exit_code, 0, "{filter}: {}", r.stdout);
+            assert!(r.stderr.contains("memory limit exceeded"), "{filter}: {}", r.stderr);
+        }
+        // Short-lived copies are not counted against the script.
+        let r = jq("[range(100000)] as $big | [range(100) | $big + [.] | length] | add").await;
+        assert_eq!(r.stdout.trim(), "10000100", "{}", r.stderr);
     }
 
     #[tokio::test]

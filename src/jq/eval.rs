@@ -122,6 +122,7 @@ pub(crate) struct Interp<'a> {
     pub(crate) regexes: RefCell<RegexCache>,
     steps: Cell<u64>,
     built: Cell<usize>,
+    memory: crate::memory::MemoryWatch,
     calls: Cell<usize>,
     pub(crate) max_calls: usize,
     labels: Cell<u64>,
@@ -143,6 +144,7 @@ impl<'a> Interp<'a> {
             regexes: RefCell::new(HashMap::new()),
             steps: Cell::new(0),
             built: Cell::new(0),
+            memory: Default::default(),
             calls: Cell::new(0),
             max_calls: if deep { MAX_CALLS } else { MAX_CALLS_SHALLOW },
             labels: Cell::new(0),
@@ -160,6 +162,8 @@ impl<'a> Interp<'a> {
             if n > MAX_STEPS {
                 return Err(Stop::Fatal("evaluation step limit exceeded".into()));
             }
+            // About what 256 steps can leave behind in small values.
+            self.room_for(16 * 1024)?;
         }
         Ok(())
     }
@@ -172,6 +176,16 @@ impl<'a> Interp<'a> {
             return Err(Stop::Fatal("memory limit exceeded".into()));
         }
         Ok(())
+    }
+
+    /// Whether memory is left for `bytes` more. `charge` counts what was ever built; this looks at
+    /// what is in use, so it also covers copies that are usually short-lived.
+    pub(crate) fn room_for(&self, bytes: usize) -> R {
+        if self.memory.allows(bytes) {
+            Ok(())
+        } else {
+            Err(Stop::Fatal("memory limit exceeded".into()))
+        }
     }
 
     pub(crate) fn fresh_label(&self) -> u64 {
@@ -337,7 +351,10 @@ impl<'a> Interp<'a> {
                         input.clone(),
                         env,
                         &mut |t| match builtins::slice(&t, &a, &b) {
-                            Ok(v) => out(v),
+                            Ok(v) => {
+                                self.room_for(v.shallow_size())?;
+                                out(v)
+                            }
                             Err(Stop::Error(_)) if *opt => Ok(()),
                             Err(e) => Err(e),
                         },
@@ -481,7 +498,10 @@ impl<'a> Interp<'a> {
             Node::Prelude(name, args) => {
                 self.invoke(name, args, env, true, |n, e| self.eval(n, input, e, out))
             }
-            Node::Native(f, args) => builtins::call(self, *f, args, input, env, out),
+            Node::Native(f, args) => builtins::call(self, *f, args, input, env, &mut |v| {
+                self.room_for(v.shallow_size())?;
+                out(v)
+            }),
         }
     }
 
@@ -496,6 +516,9 @@ impl<'a> Interp<'a> {
     }
 
     fn binary(&self, op: Op, l: Value, r: Value) -> Result<Value, Stop> {
+        if matches!(op, Op::Add | Op::Mul) {
+            self.room_for(l.shallow_size().saturating_add(r.shallow_size()))?;
+        }
         let v = builtins::binary(op, l, r)?;
         match &v {
             Value::Str(s) => self.charge(s.len())?,

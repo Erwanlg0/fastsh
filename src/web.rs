@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -156,6 +156,13 @@ impl IpCidr {
         }
     }
 
+    fn is_one_address(&self) -> bool {
+        match *self {
+            Self::V4 { mask, .. } => mask == !0,
+            Self::V6 { mask, .. } => mask == !0,
+        }
+    }
+
     fn contains(&self, ip: IpAddr) -> bool {
         match (*self, ip) {
             (Self::V4 { net, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == net,
@@ -191,6 +198,9 @@ struct ProxyConfig {
     all_proxy: Option<String>,
     no_proxy: Vec<String>,
     allow_cidrs: Vec<IpCidr>,
+    /// The proxies above that the command itself set (`HTTP_PROXY=... fetch ...`) and that are not
+    /// among the user's own settings. Nobody vouched for them, so they are checked like any page.
+    set_by_command: Vec<String>,
 }
 
 // Preserve blank entries until after choosing the source. Clearing a setting
@@ -416,6 +426,15 @@ fn read_wininet_proxy() -> Option<WinInetProxy> {
 type SettingLookup<'a> = dyn Fn(&str) -> Option<String> + 'a;
 
 fn resolve_proxy_config(env: Option<&HashMap<OsString, OsString>>) -> ProxyConfig {
+    let mut cfg = proxy_config_from(env);
+    if env.is_some() {
+        let users = proxy_config_from(None);
+        cfg.set_by_command = cfg.proxies().filter(|p| !users.proxies().any(|u| u == *p)).cloned().collect();
+    }
+    cfg
+}
+
+fn proxy_config_from(env: Option<&HashMap<OsString, OsString>>) -> ProxyConfig {
     let mut cfg = proxy_settings(&|key| explicit_setting(env, &[key]), &registry_setting);
     if cfg.http_proxy.is_none() && cfg.https_proxy.is_none() && cfg.all_proxy.is_none() {
         if let Some(wp) = read_wininet_proxy() {
@@ -466,6 +485,7 @@ fn proxy_settings(explicit: &SettingLookup<'_>, registry: &SettingLookup<'_>) ->
             .ok()
             .map(|s| parse_cidr_list(&s))
             .unwrap_or_default(),
+        set_by_command: Vec::new(),
     }
 }
 
@@ -522,6 +542,10 @@ fn matches_no_proxy_rule(rule: &str, host_lower: &str, host_ip: Option<IpAddr>, 
 }
 
 impl ProxyConfig {
+    fn proxies(&self) -> impl Iterator<Item = &String> {
+        [&self.http_proxy, &self.https_proxy, &self.all_proxy].into_iter().flatten()
+    }
+
     fn proxy_for_url(&self, url: &Url) -> Option<&str> {
         let host = url.host_str()?;
         let clean_host = host
@@ -1163,7 +1187,9 @@ fn write_cache(
         },
     );
 
-    if fs::create_dir_all(&rt.cache_dir).is_err() {
+    // A page behind a login stays in memory: its text and its address do not belong in a file.
+    let behind_login = [url, final_url].iter().any(|u| hide_logins(u) != *u);
+    if behind_login || fs::create_dir_all(&rt.cache_dir).is_err() {
         return body_path;
     }
     if atomic_fs::write_atomic_safe(&body_path, body.as_bytes(), None, false).is_ok() {
@@ -1486,13 +1512,16 @@ pub struct FetchResult {
 }
 
 fn is_ip_allowed_with_allowlist(ip: IpAddr, policy: SsrfPolicy, allow_cidrs: &[IpCidr]) -> bool {
-    if is_ip_allowed(ip, policy) {
-        return true;
-    }
-    if allow_cidrs.iter().any(|c| c.contains(ip)) {
-        return true;
-    }
-    false
+    // These hand out a cloud machine's credentials, so a wide range is not enough to allow them.
+    const CREDENTIALS: [IpAddr; 3] = [
+        IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+        IpAddr::V4(Ipv4Addr::new(169, 254, 170, 2)),
+        IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
+    ];
+    is_ip_allowed(ip, policy)
+        || allow_cidrs
+            .iter()
+            .any(|c| c.contains(ip) && (c.is_one_address() || !CREDENTIALS.contains(&ip)))
 }
 
 fn is_ip_allowed(ip: IpAddr, policy: SsrfPolicy) -> bool {
@@ -1510,6 +1539,7 @@ fn is_ip_allowed(ip: IpAddr, policy: SsrfPolicy) -> bool {
                 || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0) // IETF Protocol Assignments 192.0.0.0/24
                 || (oct[0] == 192 && oct[1] == 0 && oct[2] == 2) // TEST-NET-1
                 || (oct[0] == 192 && oct[1] == 168) // RFC1918 192.168.0.0/16
+                || (oct[0] == 192 && oct[1] == 88 && oct[2] == 99) // Old 6to4 relays 192.88.99.0/24
                 || (oct[0] == 198 && (oct[1] & 0xfe) == 18) // Benchmarking 198.18.0.0/15
                 || (oct[0] == 198 && oct[1] == 51 && oct[2] == 100) // TEST-NET-2
                 || (oct[0] == 203 && oct[1] == 0 && oct[2] == 113) // TEST-NET-3
@@ -1549,7 +1579,9 @@ fn is_ip_allowed(ip: IpAddr, policy: SsrfPolicy) -> bool {
                 || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // 100::/64 discard
                 || (seg[0] == 0x2001 && seg[1] == 0) // Teredo 2001::/32
                 || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0) // Benchmarking 2001:2::/48
+                || (seg[0] == 0x2001 && (0x10..0x30).contains(&seg[1])) // ORCHID 2001:10::/28 & 2001:20::/28
                 || (seg[0] == 0x2001 && seg[1] == 0x0db8) // Documentation 2001:db8::/32
+                || (seg[0] == 0x3fff && seg[1] < 0x1000) // Documentation 3fff::/20
                 || seg[0] == 0x2002 // 6to4 2002::/16
                 || (seg[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
                 || (seg[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
@@ -1656,24 +1688,68 @@ async fn validate_hop_and_route(
     proxy_cfg: &ProxyConfig,
 ) -> Result<(Url, HopRoute), String> {
     let (parsed, route) = validate_hop_sync(url_str, policy, proxy_cfg)?;
+    if let Some(HopRoute::Proxy(proxy)) = &route {
+        if proxy_cfg.set_by_command.contains(proxy) {
+            check_command_proxy(proxy, &parsed, policy, &proxy_cfg.allow_cidrs).await?;
+        }
+    }
     if let Some(route) = route {
         return Ok((parsed, route));
     }
+    check_resolved_host(&parsed, policy, &proxy_cfg.allow_cidrs, false).await?;
+    Ok((parsed, HopRoute::Direct))
+}
+
+/// A proxy that only the command set must itself be a public or loopback address, and it must not
+/// be a way to a private host that a direct request would be refused.
+async fn check_command_proxy(
+    proxy: &str,
+    target: &Url,
+    policy: SsrfPolicy,
+    allow_cidrs: &[IpCidr],
+) -> Result<(), String> {
+    let parsed = Url::parse(proxy).map_err(|e| format!("fetch: invalid proxy URL: {e}"))?;
+    let host = parsed.host_str().unwrap_or_default();
+    let named = !is_disallowed_hostname(host, SsrfPolicy::LoopbackOnly);
+    if !named || check_resolved_host(&parsed, SsrfPolicy::LoopbackOnly, allow_cidrs, false).await.is_err() {
+        return Err(format!(
+            "[blocked by SSRF guard: the command set a proxy on a private address ('{host}'); set HTTP_PROXY/HTTPS_PROXY in Windows or where fastsh is started, or allow the address with FASTSH_SSRF_ALLOW_CIDRS]"
+        ));
+    }
+    check_resolved_host(target, policy, allow_cidrs, true).await
+}
+
+/// Looks the host up and refuses it when any of its addresses is not allowed. `through_proxy`: the
+/// proxy does the real lookup, so a name this PC cannot resolve, or resolves to a stand-in address
+/// of a tunnel program, is fine.
+async fn check_resolved_host(
+    parsed: &Url,
+    policy: SsrfPolicy,
+    allow_cidrs: &[IpCidr],
+    through_proxy: bool,
+) -> Result<(), String> {
     let host_str = parsed.host_str().unwrap_or_default();
     let port = parsed.port_or_known_default().unwrap_or(80);
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host_str, port))
-        .await
-        .map_err(|e| {
-            format!("[blocked by SSRF guard: DNS lookup failed for '{host_str}': {e}]")
-        })?
-        .collect();
-    if addrs.is_empty() {
+    let bare = host_str.trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<std::net::SocketAddr> = match tokio::net::lookup_host((bare, port)).await {
+        Ok(found) => found.collect(),
+        Err(_) if through_proxy => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "[blocked by SSRF guard: DNS lookup failed for '{host_str}': {e}]"
+            ))
+        }
+    };
+    if addrs.is_empty() && !through_proxy {
         return Err(format!(
             "[blocked by SSRF guard: DNS returned no addresses for '{host_str}']"
         ));
     }
     for addr in addrs {
-        if !is_ip_allowed_with_allowlist(addr.ip(), policy, &proxy_cfg.allow_cidrs) {
+        if through_proxy && is_fake_ip_candidate(addr.ip()) {
+            continue;
+        }
+        if !is_ip_allowed_with_allowlist(addr.ip(), policy, allow_cidrs) {
             let hint = if is_fake_ip_candidate(addr.ip()) {
                 " (hint: if using a TUN/fake-IP proxy, set HTTP_PROXY/HTTPS_PROXY or FASTSH_SSRF_ALLOW_CIDRS=198.18.0.0/15)"
             } else {
@@ -1685,7 +1761,7 @@ async fn validate_hop_and_route(
             ));
         }
     }
-    Ok((parsed, HopRoute::Direct))
+    Ok(())
 }
 
 fn client_for_hop(
@@ -1774,7 +1850,34 @@ fn validate_out_target_pre_request(dst: &Path, root: Option<&Path>) -> Result<()
     Ok(())
 }
 
+/// `text` with the name and password of every `scheme://name:password@host` replaced by `***`, so
+/// that messages and hints do not repeat them.
+pub(crate) fn hide_logins(text: &str) -> Cow<'_, str> {
+    let mut shown = String::new();
+    let mut done = 0;
+    for (at, _) in text.match_indices("://") {
+        let login = at + 3;
+        if login < done {
+            continue;
+        }
+        let host_part = text[login..]
+            .find(|c: char| c.is_whitespace() || "/\\?#\"'`<>".contains(c))
+            .map_or(&text[login..], |end| &text[login..login + end]);
+        if let Some(end) = host_part.rfind('@') {
+            shown.push_str(&text[done..login]);
+            shown.push_str("***");
+            done = login + end;
+        }
+    }
+    if done == 0 {
+        return Cow::Borrowed(text);
+    }
+    shown.push_str(&text[done..]);
+    Cow::Owned(shown)
+}
+
 fn fail_fetch(start: Instant, err: String, exit_code: i32, web_tag: &str) -> FetchResult {
+    let err = hide_logins(&err).into_owned();
     FetchResult {
         stdout: String::new(),
         stderr: if err.ends_with('\n') || err.is_empty() { err } else { format!("{err}\n") },
@@ -1928,7 +2031,16 @@ async fn fetch_url_internal(
     // Fast path: in-memory + local TTL disk cache (< 1 ms)
     let mut expired_cached: Option<CachedRecord> = None;
     if !opts.fresh && opts.out_file.is_none() {
-        match read_cache_status(rt, &opts.url, opts.raw) {
+        let mut cached = read_cache_status(rt, &opts.url, opts.raw);
+        // `fetch` may read addresses that a search result may not, and both share this cache.
+        if let (false, CacheLookup::Fresh(rec) | CacheLookup::Expired(rec)) = (allow_local_initial, &cached) {
+            let check = validate_hop_and_route(&rec.final_url, initial_policy, &proxy_cfg);
+            let allowed = tokio::time::timeout(Duration::from_secs(5), check).await;
+            if !matches!(allowed, Ok(Ok(_))) {
+                cached = CacheLookup::Miss;
+            }
+        }
+        match cached {
             CacheLookup::Fresh(rec) => {
                 let kind = display_kind(&rec.kind, opts.raw, rec.body.as_str(), &rec.final_url);
                 let is_md = !opts.raw && kind == "md";
@@ -3458,6 +3570,10 @@ fn rewrite_links_in_md(md: &str, mut rewrite: impl FnMut(&str, &str) -> String) 
 }
 
 fn canonicalize_md_links(md: &str, base_url: &Url) -> String {
+    // A relative link would otherwise carry the login of the page it is on.
+    let mut base_url = base_url.clone();
+    let _ = base_url.set_username("");
+    let _ = base_url.set_password(None);
     rewrite_links_in_md(md, |label, url_only| {
         let clean_label = label.replace(['\r', '\n'], " ");
         if url_only.is_empty()
@@ -4202,11 +4318,14 @@ async fn query_provider(
     env: &HashMap<OsString, OsString>,
 ) -> Result<Vec<SearchHit>, String> {
     let proxy_cfg = resolve_proxy_config(Some(env));
-    let client_for = |endpoint: &str, policy: SsrfPolicy| -> Result<Client, String> {
+    let client_for = async |endpoint: &str, policy: SsrfPolicy| -> Result<Client, String> {
         let parsed = Url::parse(endpoint).map_err(|e| format!("invalid provider URL: {e}"))?;
         if let Some(p_uri) = proxy_cfg.proxy_for_url(&parsed) {
             if p_uri.to_ascii_lowercase().starts_with("socks") {
                 return Err("SOCKS proxy is not supported; use an HTTP/HTTPS proxy".into());
+            }
+            if proxy_cfg.set_by_command.iter().any(|p| p == p_uri) {
+                check_command_proxy(p_uri, &parsed, policy, &proxy_cfg.allow_cidrs).await?;
             }
             return get_or_build_proxy_client(rt, p_uri);
         }
@@ -4216,7 +4335,7 @@ async fn query_provider(
         SearchProvider::Brave(key) => client_for(
             "https://api.search.brave.com/res/v1/web/search",
             SsrfPolicy::Strict,
-        )?
+        ).await?
         .get("https://api.search.brave.com/res/v1/web/search")
         .query(&[("q", query), ("count", &limit.to_string())])
         .header("X-Subscription-Token", key)
@@ -4226,7 +4345,7 @@ async fn query_provider(
         .await
         .map_err(|e| e.without_url().to_string())?,
         SearchProvider::Tavily(key) => {
-            client_for("https://api.tavily.com/search", SsrfPolicy::Strict)?
+            client_for("https://api.tavily.com/search", SsrfPolicy::Strict).await?
                 .post("https://api.tavily.com/search")
                 .json(&serde_json::json!({
                     "api_key": key,
@@ -4239,7 +4358,7 @@ async fn query_provider(
                 .await
                 .map_err(|e| e.without_url().to_string())?
         }
-        SearchProvider::Exa(key) => client_for("https://api.exa.ai/search", SsrfPolicy::Strict)?
+        SearchProvider::Exa(key) => client_for("https://api.exa.ai/search", SsrfPolicy::Strict).await?
             .post("https://api.exa.ai/search")
             .header("x-api-key", key)
             .json(&serde_json::json!({
@@ -4254,7 +4373,13 @@ async fn query_provider(
         SearchProvider::Searxng(base) => {
             let url = format!("{}/search", base.trim_end_matches('/'));
             let parsed = Url::parse(&url).map_err(|e| format!("invalid SearXNG URL: {e}"))?;
-            let client = if let Some(p_uri) = proxy_cfg.proxy_for_url(&parsed) {
+            let users = explicit_setting(None, &["SEARXNG_URL"]).or_else(|| registry_setting("SEARXNG_URL"));
+            let client = if nonblank(users).as_ref() != Some(base) {
+                // Only the command named this server: treat it like any page it could fetch.
+                let policy = SsrfPolicy::LoopbackOnly;
+                let (_, route) = validate_hop_and_route(&url, policy, &proxy_cfg).await?;
+                client_for_hop(rt, policy, &route, &proxy_cfg)?
+            } else if let Some(p_uri) = proxy_cfg.proxy_for_url(&parsed) {
                 if p_uri.to_ascii_lowercase().starts_with("socks") {
                     return Err("SOCKS proxy is not supported; use an HTTP/HTTPS proxy".into());
                 }
@@ -4278,7 +4403,7 @@ async fn query_provider(
             } else {
                 "https://api.keenable.ai/v1/search/public"
             };
-            let client = client_for(endpoint, SsrfPolicy::Strict)?;
+            let client = client_for(endpoint, SsrfPolicy::Strict).await?;
             let req = match key {
                 Some(key) => client.post(endpoint).header("X-API-Key", key),
                 None => client.post(endpoint).header("X-Keenable-Title", "fastsh"),
@@ -5693,7 +5818,7 @@ mod tests {
             https_proxy: Some("http://localhost:7890".into()),
             all_proxy: None,
             no_proxy: vec!["direct.invalid".into()],
-            allow_cidrs: vec![],
+            ..Default::default()
         };
         let (u, route) = validate_hop_and_route(
             "https://proxy-only.invalid/docs",
@@ -6391,5 +6516,101 @@ MIT
         let distilled = distill_html(html).unwrap();
         assert!(distilled.contains("Deprecation notice"), "{distilled}");
         assert!(distilled.contains("Important callout"), "{distilled}");
+    }
+
+    #[test]
+    fn messages_and_files_do_not_repeat_a_login() {
+        for (text, shown) in [
+            ("fetch: HTTP 500 for http://bob:pw@h.test:81/a?b=c@d", "fetch: HTTP 500 for http://***@h.test:81/a?b=c@d"),
+            ("(https://a@b@h.test) http://me@x", "(https://***@h.test) http://***@x"),
+            ("https://h.test/@user and me@h.test", "https://h.test/@user and me@h.test"),
+            ("no address", "no address"),
+        ] {
+            assert_eq!(hide_logins(text), shown);
+        }
+
+        let (rt, dir) = sidecar_test_runtime("login");
+        let page = Url::parse("http://bob:pw@h.test/docs/a").unwrap();
+        let body = Arc::new(canonicalize_md_links("[next](b)", &page));
+        assert_eq!(*body, "[next](http://h.test/docs/b)");
+        for (url, final_url) in [(page.as_str(), "http://h.test/"), ("http://h.test/", page.as_str())] {
+            write_cache(&rt, url, final_url, false, 200, 9, "md", None, None, false, Arc::clone(&body));
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "{url} was written to disk");
+            assert!(matches!(read_cache_status(&rt, url, false), CacheLookup::Fresh(_)));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_command_cannot_point_fastsh_at_a_private_address() {
+        let page = "https://example.com/";
+        let route = async |proxy: &str, by_command: bool| {
+            let cfg = ProxyConfig {
+                https_proxy: Some(proxy.into()),
+                set_by_command: if by_command { vec![proxy.into()] } else { Vec::new() },
+                ..Default::default()
+            };
+            validate_hop_and_route(page, SsrfPolicy::Strict, &cfg).await.map(|_| ())
+        };
+        for private in ["http://10.0.0.1:3128", "http://[fd00::1]:80", "http://169.254.169.254", "http://proxy.internal:80"] {
+            assert!(route(private, true).await.unwrap_err().contains("private address"), "{private}");
+            assert!(route(private, false).await.is_ok(), "the user's own proxy may be anywhere");
+        }
+        assert!(route("http://127.0.0.1:7890", true).await.is_ok());
+
+        let env = HashMap::from([("HTTPS_PROXY".into(), "http://10.0.0.1:3128".into())]);
+        assert_eq!(resolve_proxy_config(Some(&env)).set_by_command, ["http://10.0.0.1:3128"]);
+        assert!(resolve_proxy_config(None).set_by_command.is_empty());
+
+        let rt = web_runtime().unwrap();
+        for server in ["http://10.0.0.1:9", "http://metadata.localhost:9"] {
+            let provider = SearchProvider::Searxng(server.into());
+            let env = HashMap::from([("SEARXNG_URL".into(), server.into())]);
+            let found = query_provider(rt, &provider, "q", 1, Duration::from_secs(2), &env).await;
+            assert!(found.unwrap_err().contains("SSRF guard"), "{server}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_search_result_is_not_served_a_page_only_fetch_may_read() {
+        let rt = web_runtime().unwrap();
+        let url = "http://page-of-a-search.invalid/";
+        insert_mem_cache(
+            rt,
+            cache_key(url, false),
+            MemCacheEntry {
+                ts: now_unix_secs(),
+                last_access: 0,
+                original_bytes: 6,
+                kind: "md".into(),
+                final_url: "http://127.0.0.1:9/".into(),
+                x_markdown_tokens: None,
+                is_link_hub: false,
+                cache_path: PathBuf::new(),
+                body: Arc::new("SECRET".into()),
+                display_body: None,
+                structure: None,
+            },
+        );
+        let direct = fetch_url_internal(sidecar_opts(url), true, true, None, None).await;
+        assert!(direct.from_cache && direct.stdout.contains("SECRET"), "{direct:?}");
+        let search = fetch_url_internal(sidecar_opts(url), false, true, None, None).await;
+        assert!(!search.from_cache && !search.stdout.contains("SECRET"), "{search:?}");
+    }
+
+    #[test]
+    fn special_address_ranges_are_refused() {
+        for ip in ["192.88.99.1", "2001:10::1", "2001:1f::1", "2001:20::1", "2001:2f::1", "3fff::1", "3fff:fff::1"] {
+            assert!(!is_ip_allowed(ip.parse().unwrap(), SsrfPolicy::LoopbackOnly), "{ip}");
+        }
+        for ip in ["192.88.98.1", "2001:30::1", "3fff:1000::1", "2001:4860:4860::8888", "1.1.1.1"] {
+            assert!(is_ip_allowed(ip.parse().unwrap(), SsrfPolicy::Strict), "{ip}");
+        }
+        let allowed = |list: &str, ip: &str| {
+            is_ip_allowed_with_allowlist(ip.parse().unwrap(), SsrfPolicy::Strict, &parse_cidr_list(list))
+        };
+        assert!(allowed("0.0.0.0/0", "10.1.2.3") && allowed("169.254.0.0/16", "169.254.1.1"));
+        assert!(!allowed("0.0.0.0/0", "169.254.169.254") && !allowed("::/0", "fd00:ec2::254"));
+        assert!(allowed("169.254.169.254", "169.254.169.254"));
     }
 }
