@@ -24,6 +24,10 @@ pub(crate) fn is_null_device(raw: &str) -> bool {
         || raw.eq_ignore_ascii_case(r"\\?\nul")
 }
 
+fn local_entry_exists(cwd: &Path, raw: &str) -> bool {
+    resolve_arg_path(cwd, raw).symlink_metadata().is_ok()
+}
+
 /// Resolves an `@N` overflow handle operand. `None` when `raw` is not a handle token;
 /// handles only ever resolve for reads, so every write path shares this refusal.
 pub(crate) fn resolve_spill_operand(
@@ -75,8 +79,10 @@ impl ExecCtx {
         if is_null_device(raw) {
             return Ok(PathBuf::from("NUL"));
         }
-        if let Some(spill) = resolve_spill_operand(raw, access) {
-            return spill;
+        if crate::ledger::classify_spill_token(raw).is_some() && !local_entry_exists(cwd, raw) {
+            if let Some(spill) = resolve_spill_operand(raw, access) {
+                return spill;
+            }
         }
         let candidate = resolve_arg_path(cwd, raw);
         let resolved = match &self.root {
@@ -526,8 +532,12 @@ pub(crate) fn resolve_safe_write_target(
     if is_dev_stderr(raw_path) {
         return Ok(ResolvedWriteTarget::Stderr);
     }
-    if let Some(Err(e)) = resolve_spill_operand(raw_path, PathAccess::Write) {
-        return Err(e);
+    if crate::ledger::classify_spill_token(raw_path).is_some()
+        && !local_entry_exists(cwd, raw_path)
+    {
+        if let Some(Err(e)) = resolve_spill_operand(raw_path, PathAccess::Write) {
+            return Err(e);
+        }
     }
     let implies_dir = raw_implies_dir_target(raw_path);
     // `cp f .` / `cp f dir/..` legitimately name directories; only non-directory spellings
@@ -934,5 +944,60 @@ mod tests {
             );
             assert_eq!(ctx.resolve_path(&root, "NUL", access).unwrap(), PathBuf::from("NUL"));
         }
+    }
+
+    #[test]
+    fn resolve_path_prefers_existing_local_file_over_spill_handle() {
+        // Canonicalize `root` as production does so 8.3 short paths (e.g. `RUNNER~1` on CI) match.
+        let dir = fence_dir("at1");
+        let spill_file = std::env::temp_dir().join(format!(
+            "fastsh_fence_spill_{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&spill_file, b"spill content").unwrap();
+        let spill_id = crate::ledger::register_spill(spill_file.clone())
+            .expect("spill handle registration succeeds");
+        let token = format!("@{spill_id}");
+
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: Some(dir.clone()),
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+
+        // Without a local `@N` file, an unregistered handle fails as unknown, and a live handle
+        // resolves to the spill file for reads while remaining read-only for unlinks/writes.
+        assert!(ctx
+            .resolve_path(&dir, "@999999999", PathAccess::Read)
+            .unwrap_err()
+            .contains("unknown spill handle"));
+        let resolved_spill = ctx.resolve_path(&dir, &token, PathAccess::Read).unwrap();
+        assert_eq!(
+            canonicalize_clean(&resolved_spill).unwrap(),
+            canonicalize_clean(&spill_file).unwrap()
+        );
+        assert!(ctx
+            .resolve_path(&dir, &token, PathAccess::Unlink)
+            .unwrap_err()
+            .contains("read-only"));
+
+        // Once a literal local file named `@N` exists, local resolution beats even a live spill
+        // handle (still constrained by `--root`).
+        let local = dir.join(&token);
+        std::fs::write(&local, b"local content").unwrap();
+        let read_path = ctx.resolve_path(&dir, &token, PathAccess::Read).unwrap();
+        assert_eq!(
+            canonicalize_clean(&read_path).unwrap(),
+            canonicalize_clean(&local).unwrap()
+        );
+        let unlink_path = ctx.resolve_path(&dir, &token, PathAccess::Unlink).unwrap();
+        assert_eq!(
+            canonicalize_clean(&unlink_path).unwrap(),
+            canonicalize_clean(&local).unwrap()
+        );
+
+        let _ = std::fs::remove_file(&spill_file);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4853,8 +4853,9 @@ fn check_redirect_within_root(
         IoFile::Word(w) => {
             if is_input {
                 if let Some(raw) = literal_word_text(w) {
-                    if let Some(spill) = resolve_spill_operand(&raw, PathAccess::Read) {
-                        return spill.map(|_| ());
+                    // Any other `@N` is an ordinary file name: checked below, read at open time.
+                    if let Some(Ok(_)) = resolve_spill_operand(&raw, PathAccess::Read) {
+                        return Ok(());
                     }
                 }
             }

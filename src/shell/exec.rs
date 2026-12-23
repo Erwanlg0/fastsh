@@ -8169,6 +8169,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_file_named_like_a_saved_output_is_read_as_a_file() {
+        let base = wave1_dir("at_files");
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        // No saved output in this test process ever gets a number this high.
+        std::fs::write(root.join("@987654321"), "LOCAL\n").unwrap();
+        let cwd = root.to_string_lossy().into_owned();
+        for fence in [None, Some(root.as_path())] {
+            for cmd in ["cat @987654321", "cat < @987654321", "for i in 1; do cat < @987654321; done"] {
+                let r = run_command_with_root(cmd, Some(&cwd), Some(10_000), fence).await.unwrap();
+                assert_eq!((r.stdout.as_str(), r.exit_code), ("LOCAL\n", 0), "{cmd} {fence:?}");
+            }
+            for cmd in ["cat @987654322", "cat < @987654322"] {
+                let said = match run_command_with_root(cmd, Some(&cwd), Some(10_000), fence).await {
+                    Ok(r) => format!("{}{}", r.stdout, r.stderr),
+                    Err(e) => e.to_string(),
+                };
+                assert!(said.contains("unknown spill handle"), "{cmd} {fence:?}: {said}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn scripts_keep_the_root_fence() {
         let base = wave1_dir("script_root");
         let root = base.join("root");
