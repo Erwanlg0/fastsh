@@ -266,14 +266,18 @@ fn registry_setting(name: &str) -> Option<String> {
             continue;
         }
         if !(2..=65536).contains(&bytes) || bytes % 2 != 0 {
-            return None;
+            continue;
         }
         let mut buf = vec![0u16; bytes as usize / 2];
         if read(buf.as_mut_ptr().cast(), &mut bytes) != 0 {
-            return None;
+            continue;
         }
-        let end = buf.iter().position(|&x| x == 0)?;
-        return String::from_utf16(&buf[..end]).ok();
+        let Some(end) = buf.iter().position(|&x| x == 0) else {
+            continue;
+        };
+        if let Ok(value) = String::from_utf16(&buf[..end]) {
+            return Some(value);
+        }
     }
     None
 }
