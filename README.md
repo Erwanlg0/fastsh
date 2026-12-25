@@ -120,7 +120,7 @@ cargo build --release --locked
 ## Go Deeper
 
 - [`docs/AGENT_SETUP.md`](docs/AGENT_SETUP.md) — Manual MCP configs, drop-in rules, `--root` fences, and all environment variables
-- [`BENCHMARKS.md`](BENCHMARKS.md) — Full benchmark methodology, raw numbers, and caveats
+- [`BENCHMARKS.md`](BENCHMARKS.md) — Benchmark methodology, raw numbers, caveats and the Windows PR check for cached searches
 - [`SECURITY.md`](SECURITY.md) — Threat model, `--root` workspace guardrail, SSRF protection, and cache cleanup
 - [`AGENTS.md`](AGENTS.md) / [`CONTRIBUTING.md`](CONTRIBUTING.md) — Architecture map, full built-in list, and contributor checks
 - [`llms.txt`](llms.txt) — Compact machine-readable repo index

@@ -84,6 +84,20 @@ fastsh run "fetch --fresh https://doc.rust-lang.org/std/string/struct.String.htm
 
 ---
 
+## 4. Cached search regression check
+
+The x64 Windows PR job compares the merge build with its exact base commit on the same runner. To run it locally, build both revisions in separate target directories with `cargo build --release --locked`. From the candidate checkout, run the following with Python 3 on Windows.
+
+```powershell
+python -X utf8 scripts/bench_search.py ..\base\target\release\fastsh.exe target\release\fastsh.exe
+```
+
+Allow about 2.2 GB of temporary space for 10,000 small files and the 24 × 90 MB logs from [#286](https://github.com/QwinkleTee/fastsh/issues/286). Use `--quick --rounds 1 --repeats 1` for a smoke test with 100 small files and 24 × 900 KB logs. The script removes the fixtures when it finishes. It disables metrics for its child processes.
+
+Each case alternates build order over three rounds. Each round measures the first search in a fresh MCP process and two repeats in that process. The Windows file cache may already be warm. The two-root controls add an empty folder to the large-file searches. The parallel case sends both small-tree searches in one `run_batch` call.
+
+The GitHub job summary shows median end-to-end call time excluding startup, median response bytes including JSON-RPC framing, and the highest observed peak working set of the MCP process. A slowdown must exceed both 50% and 25 ms to trigger an advisory warning. A wrong per-file count, external fallback, timeout or protocol error fails the check. For raw data, add `--json samples.json`. Each case and phase contains base and candidate arrays of `[milliseconds, response_bytes, peak_MiB]` samples.
+
 ## Caveats & Reproduction Notes
 
 1. **Upstream `struct.AtomicUsize.html` HTTP 404 (Track 3):** Upstream docs moved `AtomicUsize` to `type.AtomicUsize.html`; `fastsh` reported HTTP 404 instead of guessing while the substring grader still matched `"AtomicUsize"`.

@@ -47,3 +47,22 @@ jobs:
       - name: Verify release binary, PE metadata, doctor & live MCP
         shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -ExePath .\target\release\fastsh.exe -ExpectedArch ${{ matrix.arch }}
+
+      - name: Check out the PR base for search benchmarks
+        if: github.event_name == 'pull_request' && matrix.arch == 'amd64'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: bench-base
+          persist-credentials: false
+
+      - name: Compare cached searches with the PR base
+        if: github.event_name == 'pull_request' && matrix.arch == 'amd64'
+        timeout-minutes: 25
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s scripts -p test_bench_search.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path bench-base/Cargo.toml --target-dir bench-base/target
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -X utf8 scripts/bench_search.py bench-base/target/release/fastsh.exe target/release/fastsh.exe

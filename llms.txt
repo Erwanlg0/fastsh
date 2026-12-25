@@ -6,7 +6,7 @@
 
 - [README.md](README.md): Problem overview, showcase, benchmarks, utilities, and 5-second install
 - [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md): Auto-install scope, drop-in rules, manual client configs, and env vars
-- [BENCHMARKS.md](BENCHMARKS.md): End-to-end agent, web distillation, and microbenchmark results + caveats
+- [BENCHMARKS.md](BENCHMARKS.md): Agent, web and microbenchmark results plus the cached search comparison in `scripts/bench_search.py`
 - [SECURITY.md](SECURITY.md): Threat model, `--root` fence boundaries, SSRF guard, and binary verification
 - [AGENTS.md](AGENTS.md) / [CLAUDE.md](CLAUDE.md) / [CONTRIBUTING.md](CONTRIBUTING.md): Module map, invariants, and PR checks
 
