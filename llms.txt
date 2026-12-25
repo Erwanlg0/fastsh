@@ -25,6 +25,8 @@
 
 ## MCP Tools (`0` `anyOf`/`oneOf`)
 
+Truncated searches show the first and last results when space allows. Use the spill handle to read the omitted middle.
+
 - `run(cmd, cwd?, timeout_ms?, compact?, max_output_bytes?)`: Single command (`16,384 B` default cap; spills to `%TEMP%\fastsh-out-*.txt`)
 - `run_batch(cmds? | jobs?, cwd?, timeout_ms?, max_concurrency?, max_output_bytes?, compact?, fail_fast?)`: Parallel or DAG batch (`8,800 B` proportional cap; optional per-job `reserve_output_bytes`)
 - `session(action: start|read|write|kill|list, id?, cmd?, cwd?, input?, wait_ms?, wait_for?, timeout_ms?)`: Persistent servers/REPLs

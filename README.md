@@ -66,6 +66,8 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for reproducible commands, recorded video r
 
 ## Built-In Utilities That Reduce Context & API Cost
 
+- **Search previews.** When `rg` or `grep` output spills, the preview keeps the first results and complete final lines when space permits. The summary counts the hidden middle. For a single search with only stdout, the suggested `slice` starts at the first missing line.
+
 - **Smart web & output distillation (`< 8.8 KB` inline):** Instead of dumping `150 KB` HTML pages or build logs into context — or spilling past Antigravity's `10 KB` inline cutoff — `fastsh` distills output into a compact line-numbered structural map (`L...`) and caches web pages locally for 1 hour so agents retrieve exact answers via `--query`, `--section`, `--find`, or `--lines A-B` in milliseconds.
 
 | Target | Raw Size | Distilled Output | Compression | Warm Lookup & Recall |

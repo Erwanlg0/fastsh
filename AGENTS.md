@@ -45,6 +45,8 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 
 ## 3. Checks & Engineering Invariants
 
+Keep complete trailing matches in capped search previews when they fit. Count only hidden lines in the summary and resume at the first missing line.
+
 ```powershell
 cargo test --locked
 cargo clippy --all-targets -- -D warnings

@@ -2859,6 +2859,43 @@ fn format_search_remaining_summary(
     out
 }
 
+// Reserve roughly a third of the match bytes for complete trailing lines.
+// A long final match can borrow up to half, without displacing a first
+// match that would otherwise fit. Never show a detached fragment of a path.
+fn search_preview_tail<'a>(
+    text: &'a str,
+    lines: &[(&str, &str)],
+    budget: usize,
+) -> (usize, Cow<'a, str>) {
+    let first_len = lines[0].0.len() + lines[0].1.len();
+    let limit = if first_len <= budget {
+        (budget / 2).min(budget - first_len)
+    } else {
+        budget / 2
+    };
+    let mut start = lines.len();
+    let mut bytes = 0;
+    let mut suffix_len = 0;
+    for (i, &(body, eol)) in lines.iter().enumerate().rev() {
+        let next = bytes + body.len() + eol.len();
+        if next > limit || (suffix_len > 0 && next > budget / 3) {
+            break;
+        }
+        bytes = next;
+        if !body.trim().is_empty() && body != "--" {
+            start = i;
+            suffix_len = bytes;
+        }
+    }
+    if suffix_len > 0 {
+        let tail = close_unclosed_fence_str(&text[text.len() - suffix_len..]);
+        if tail.len() <= limit {
+            return (start, tail);
+        }
+    }
+    (lines.len(), Cow::Borrowed(""))
+}
+
 fn format_search_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
     if budget == 0 || text.len() <= budget {
         return text.to_string();
@@ -2878,10 +2915,17 @@ fn format_search_overflow(text: &str, budget: usize, hint: &JumpHint) -> String 
     } else {
         (usable / 3).max(64)
     };
+    // Both passes must count only the hidden middle. The spill cursor is
+    // still the first missing line, regardless of how much tail is shown.
+    let (tail_start, tail) =
+        search_preview_tail(text, &lines_with_eol, usable.saturating_sub(hist_cap + 3));
+    let lines = &lines[..tail_start];
+    let lines_with_eol = &lines_with_eol[..tail_start];
+    let usable = usable.saturating_sub(tail.len() + usize::from(!tail.is_empty()));
     let initial_prefix_cap = usable.saturating_sub(hist_cap + 2);
-    let (mut kept, mut body) = take_lossless_line_prefix(&lines_with_eol, initial_prefix_cap);
+    let (mut kept, mut body) = take_lossless_line_prefix(lines_with_eol, initial_prefix_cap);
     let mut summary = format_search_remaining_summary(
-        &lines[kept.min(total_lines)..],
+        &lines[kept..],
         kept,
         total_lines,
         file_prefixed,
@@ -2891,12 +2935,12 @@ fn format_search_overflow(text: &str, budget: usize, hint: &JumpHint) -> String 
     // Reclaim unused histogram space when remaining files fit in a short summary.
     let sep_len = usize::from(!body.is_empty() && !body.ends_with('\n') && !summary.is_empty());
     let used = body.len() + sep_len + summary.len();
-    if used + 128 < usable && kept < total_lines {
+    if used + 128 < usable && kept < tail_start {
         let expanded_cap = usable.saturating_sub(summary.len() + 32);
-        let (k2, b2) = take_lossless_line_prefix(&lines_with_eol, expanded_cap);
+        let (k2, b2) = take_lossless_line_prefix(lines_with_eol, expanded_cap);
         if k2 > kept {
             let s2 = format_search_remaining_summary(
-                &lines[k2.min(total_lines)..],
+                &lines[k2..],
                 k2,
                 total_lines,
                 file_prefixed,
@@ -2912,15 +2956,19 @@ fn format_search_overflow(text: &str, budget: usize, hint: &JumpHint) -> String 
         }
     }
 
-    let active_summary = if kept < total_lines {
-        summary.as_str()
-    } else {
-        ""
-    };
+    if !tail.is_empty() {
+        summary.push('\n');
+        summary.push_str(&tail);
+    }
     let spill_footer = spill_footer_for_hint(hint, kept.saturating_add(1));
-    let out = join_body_and_footer(&body, active_summary, &spill_footer);
+    let footer = if summary.ends_with('\n') {
+        spill_footer.trim_start_matches('\n')
+    } else {
+        &spill_footer
+    };
+    let out = join_body_and_footer(&body, &summary, footer);
     if out.len() > budget {
-        let without_spill = join_body_and_footer(&body, active_summary, "");
+        let without_spill = join_body_and_footer(&body, &summary, "");
         if without_spill.len() <= budget {
             without_spill
         } else {
@@ -5602,6 +5650,71 @@ mod tests {
     }
 
     #[test]
+    fn search_tail_counts_only_hidden_matches_and_resumes_after_head() {
+        let text = format!(
+            "first.rs:1:α\r\n{}last.rs:92:終",
+            "middle.rs:2:match\n".repeat(90)
+        );
+        let hint = JumpHint::SpillFile {
+            path: "out.txt".into(),
+            is_batch: false,
+            handle: Some(7),
+            bytes: text.len(),
+            lines: 92,
+        };
+        let out = format_search_overflow(&text, 520, &hint);
+        assert!(out.len() <= 520);
+        assert!(out.starts_with("first.rs:1:α\r\n"));
+        assert!(out.contains("last.rs:92:終\n[spilled"), "{out}");
+        let head = out.lines().take_while(|l| !l.starts_with("...")).count();
+        let hidden = 90 - out.matches("middle.rs:2:match\n").count();
+        assert!(out.contains(&format!("+{hidden} more match(es) across 1 file(s)")), "{out}");
+        assert!(out.contains(&format!("middle.rs ({hidden})")));
+        assert!(out.contains(&format!("next: slice @7:{}-92", head + 1)), "{out}");
+    }
+
+    #[test]
+    fn batch_search_keeps_the_last_match_and_short_sibling() {
+        let jobs = ["grep -n needle file", "echo control"].map(|cmd| BatchJob {
+            id: None,
+            cmd: cmd.into(),
+            cwd: None,
+            timeout_ms: None,
+            after: vec![],
+            after_any: vec![],
+            reserve_output_bytes: None,
+        });
+        let matches: String = (1..=200).map(|i| format!("{i}:needle {i}\r\n")).collect();
+        let batch = BatchOutput {
+            results: vec![Ok(mk_run(&matches)), Ok(mk_run("control output\n"))],
+            total_elapsed_ms: 10,
+        };
+        let out = format_budgeted_batch(&batch, &jobs, 1024, false);
+        cleanup_test_spill(&out);
+        assert!(out.len() <= 1024);
+        assert!(out.contains("1:needle 1\r\n"));
+        assert!(out.contains("200:needle 200"), "{out}");
+        assert!(out.contains("control output"));
+    }
+
+    #[test]
+    fn search_tail_respects_tight_caps_fences_and_oversized_lines() {
+        let text = format!("1:🍎\r\n{}~~~\n99:終\r\n", "2:résultat\n".repeat(97));
+        for cap in 1..=512 {
+            let out = format_search_overflow(&text, cap, &JumpHint::None);
+            assert!(out.len() <= cap, "{cap}: {out}");
+            assert!(scan_unclosed_fence(&out).is_none(), "{cap}: {out}");
+        }
+        let out = format_search_overflow(&text, 360, &JumpHint::None);
+        assert!(out.starts_with("1:🍎\r\n") && out.contains("99:終"));
+        let long = format!("start\n{}\n", "巨".repeat(600));
+        let out = format_search_overflow(&long, 200, &JumpHint::None);
+        assert!(out.starts_with("start\n") && !out.contains('巨'), "{out}");
+        assert_eq!(format_search_overflow(&text, 0, &JumpHint::None), text);
+        assert_eq!(format_search_overflow(&text, text.len(), &JumpHint::None), text);
+    }
+
+    #[test]
     fn rg_with_warning_and_error_lines_and_outline_never_trigger_build_log() {
         let mut rg_out = String::new();
         let files = [
@@ -5631,6 +5744,7 @@ mod tests {
         assert!(!formatted.contains("middle diagnostics"), "rg middle-folded:\n{formatted}");
         assert!(!formatted.contains("middle anchors"), "rg middle-folded:\n{formatted}");
         assert!(formatted.contains("src/alpha.rs:1:"));
+        assert!(formatted.contains("src/delta.rs:40:"));
         assert!(
             formatted.contains("more match(es) across") && formatted.contains("src/beta.rs ("),
             "expected remaining-file histogram:\n{formatted}"
@@ -5650,6 +5764,7 @@ mod tests {
         assert!(single_fmt.len() <= DEFAULT_CONSERVATIVE_MCP_MTU_BYTES);
         assert!(!single_fmt.contains("[build/test log"));
         assert!(single_fmt.contains("1: warning: matched line number 1"));
+        assert!(single_fmt.contains("400: warning: matched line number 400"));
         assert!(single_fmt.contains("truncated at line"), "{single_fmt}");
 
         // `outline` containing `Error` / `Failure` symbols never triggers middle diagnostics
