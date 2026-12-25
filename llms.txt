@@ -22,6 +22,7 @@
 - `fastsh stats [--window 24h|7d|all] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--json]`: Print summary from `%LOCALAPPDATA%\fastsh\metrics.jsonl`
 - `fastsh ui [--port <n>] [--no-open] [--browser] [--from YYYY-MM-DD] [--to YYYY-MM-DD]`: Serve `127.0.0.1` dashboard (also launched on 0-arg double-click)
 - `fastsh mcp [--root <dir>]`: Start stdio MCP server
+- `fastsh stats --waste [--json]`: Estimate repeated reads, bytes and tokens sent on repeats, spill retries and possible batches. Supports the usual window and date filters.
 
 ## MCP Tools (`0` `anyOf`/`oneOf`)
 

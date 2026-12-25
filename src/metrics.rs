@@ -25,6 +25,8 @@ use crate::install::AgentStatus;
 use crate::output::FormattedOutput;
 use crate::shell::{BatchJob, BatchOutput, RunOutput};
 
+pub mod waste;
+
 const SCHEMA_VERSION: u8 = 1;
 const MAX_LEDGER_BYTES: u64 = 8 * 1024 * 1024;
 const ROTATE_KEEP_LINES: usize = 2_000;
@@ -4752,7 +4754,7 @@ pub fn format_stats_cli(snap: &DashboardSnapshot) -> String {
 mod tests {
     use super::*;
 
-    fn mk_run_out(stdout: &str, used_ext: bool, exit_code: i32, web_raw: usize, cached: usize) -> RunOutput {
+    pub(super) fn mk_run_out(stdout: &str, used_ext: bool, exit_code: i32, web_raw: usize, cached: usize) -> RunOutput {
         RunOutput {
             stdout: stdout.to_string(),
             raw_stdout_bytes: None,

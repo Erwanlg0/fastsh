@@ -83,6 +83,16 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for reproducible commands, recorded video r
 
 ---
 
+### Review repeated agent reads
+
+Run `fastsh stats --waste --window 7d` for a standalone report. Add `--json` for counters and suggestions, or use `--from` and `--to` for inclusive local dates. The report reads the existing local metrics ledger. It records no new data and prints no command arguments, signatures, paths or client names.
+
+- A repeat is a successful built-in read with the same command signature, client and project label within five minutes. The raw byte counts must be within four bytes to allow for timing digits. A recorded write, failure, batch or unknown operation in the project breaks the sequence.
+- The report highlights repeated `cat` calls that fit inline and commands rerun after a spill. Both are subsets of repeats. Estimated tokens count the bytes sent on repeats once, at four bytes per token.
+- Adjacent, distinct reads up to ten seconds apart can be candidates for `run_batch`. Check their dependencies first.
+
+These are estimates. Equal sizes can hide edits, project labels can coincide, and the ledger cannot see changes made outside fastsh. The token total describes traffic on repeated calls. Actual savings depend on which results can be reused.
+
 ## 5-Second Install (Previewable & Reversible)
 
 Download `fastsh-windows-x86_64.exe` (Intel/AMD) or `fastsh-windows-arm64.exe` (Snapdragon / Windows on ARM) from [GitHub Releases](../../releases), verify `SHA256SUMS.txt`, and run:

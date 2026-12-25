@@ -159,6 +159,9 @@ enum Commands {
         /// Output machine-readable JSON snapshot
         #[arg(long)]
         json: bool,
+        /// Show possible redundant agent reads and batching opportunities
+        #[arg(long)]
+        waste: bool,
     },
     /// Launch local zero-dependency web dashboard on 127.0.0.1
     Ui {
@@ -1569,10 +1572,25 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             from,
             to,
             json,
+            waste,
         } => {
             let date_range = metrics::DateRange::parse(from.as_deref(), to.as_deref())
                 .map_err(anyhow::Error::msg)?;
             let path = metrics::metrics_path();
+            if waste {
+                let report = metrics::waste::from_ledger(
+                    &path,
+                    metrics::TimeWindow::parse(&window),
+                    date_range,
+                    metrics::now_unix_ms(),
+                );
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print!("{report}");
+                }
+                return Ok(());
+            }
             let alerts_since_ms = metrics::read_alerts_cleared_ms(&path);
             let agents = install::inspect_agent_status();
             let snap = metrics::aggregate_ledger_windowed(

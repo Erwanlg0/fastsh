@@ -40,6 +40,7 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 | `src/agents.rs` | Canonical `AgentSpec` registry for all 24 supported coding agents |
 | `src/install.rs` | `AgentSpec`-driven 24-agent installer/uninstaller (`--only`, MSIX physical-exe resolution, span-preserving JSONC, Codex/Grok TOML, Hermes/DSH/Strata YAML, Crush `crushrc`), Win32 Start Menu `.lnk`, MCP-gated `--with-rules` & `PreToolUse` hooks/guards |
 | `src/metrics.rs`, `src/ui.rs`, `src/ui.html` | Privacy-safe `metrics.jsonl` (`FASTSH_NO_METRICS=1`, known-verb allowlist, wrapper/preamble-aware attribution, one price table `MODEL_PRICES` for the dollar estimate in the window and in `fastsh stats`, structured alert params), loopback `127.0.0.1` server + CSRF/framing guards, behavioral dashboard |
+| `src/metrics/waste.rs` | `fastsh stats --waste` estimates repeat traffic using existing ledger signatures. Keep identifiers out of the report. |
 
 ---
 
