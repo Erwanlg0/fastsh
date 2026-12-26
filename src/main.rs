@@ -200,6 +200,7 @@ enum StdinBatchItem {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RunArgs {
     /// POSIX/bash command or multi-line script (/f/... and F:\... paths both work)
+    #[serde(alias = "command", alias = "CommandLine")]
     cmd: String,
     /// Optional working directory (accepts /f/..., F:/..., or F:\...)
     cwd: Option<String>,
@@ -211,11 +212,12 @@ struct RunArgs {
     max_output_bytes: Option<usize>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 struct BatchJobArg {
     /// Optional job ID for DAG dependencies (`$OUT_<id>` / `$FILE_<id>`)
     id: Option<String>,
     /// POSIX/bash command or multi-line script
+    #[serde(alias = "command", alias = "CommandLine")]
     cmd: String,
     /// Optional working directory for this job (defaults to top-level `cwd`)
     cwd: Option<String>,
@@ -232,10 +234,21 @@ struct BatchJobArg {
     reserve_output_bytes: Option<usize>,
 }
 
+/// Accepts either a command string or a `BatchJobArg` object inside `cmds` at runtime while
+/// keeping the advertised JSON schema strictly `Vec<String>` (zero `anyOf`/`oneOf`).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum CmdOrJob {
+    Cmd(String),
+    Job(BatchJobArg),
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RunBatchArgs {
     /// Shorthand command strings sharing top-level `cwd` (use this or `jobs`)
-    cmds: Option<Vec<String>>,
+    #[serde(default, alias = "commands", alias = "items")]
+    #[schemars(with = "Option<Vec<String>>")]
+    cmds: Option<Vec<CmdOrJob>>,
     /// Detailed job objects supporting per-job `cwd`, `reserve_output_bytes`, and DAG `id`/`after` dependencies
     jobs: Option<Vec<BatchJobArg>>,
     /// Default working directory for all jobs in this batch
@@ -266,8 +279,10 @@ struct SessionArgs {
     #[schemars(schema_with = "session_action_schema")]
     action: String,
     /// Session ID returned by "start" (required for read, write, kill)
+    #[serde(alias = "session_id")]
     id: Option<String>,
     /// Command to launch (required for "start")
+    #[serde(alias = "command", alias = "CommandLine")]
     cmd: Option<String>,
     /// Optional working directory for "start"
     cwd: Option<String>,
@@ -876,33 +891,25 @@ impl FastshMcp {
         Parameters(args): Parameters<RunBatchArgs>,
     ) -> Result<CallToolResult, McpError> {
         let t0 = Instant::now();
-        let mut jobs: Vec<BatchJob> = Vec::new();
-        if let Some(cmds) = args.cmds {
-            for c in cmds {
-                jobs.push(BatchJob {
-                    id: None,
-                    cmd: c,
-                    cwd: args.cwd.clone(),
-                    timeout_ms: args.timeout_ms,
-                    after: Vec::new(),
-                    after_any: Vec::new(),
-                    reserve_output_bytes: None,
-                });
-            }
-        }
-        if let Some(obj_jobs) = args.jobs {
-            for j in obj_jobs {
-                jobs.push(BatchJob {
-                    id: j.id,
-                    cmd: j.cmd,
-                    cwd: j.cwd.or_else(|| args.cwd.clone()),
-                    timeout_ms: j.timeout_ms.or(args.timeout_ms),
-                    after: j.after.unwrap_or_default(),
-                    after_any: j.after_any.unwrap_or_default(),
-                    reserve_output_bytes: j.reserve_output_bytes,
-                });
-            }
-        }
+        let shorthand = args.cmds.into_iter().flatten().map(|entry| match entry {
+            CmdOrJob::Cmd(cmd) => BatchJobArg {
+                cmd,
+                ..Default::default()
+            },
+            CmdOrJob::Job(job) => job,
+        });
+        let jobs: Vec<BatchJob> = shorthand
+            .chain(args.jobs.into_iter().flatten())
+            .map(|j| BatchJob {
+                id: j.id,
+                cmd: j.cmd,
+                cwd: j.cwd.or_else(|| args.cwd.clone()),
+                timeout_ms: j.timeout_ms.or(args.timeout_ms),
+                after: j.after.unwrap_or_default(),
+                after_any: j.after_any.unwrap_or_default(),
+                reserve_output_bytes: j.reserve_output_bytes,
+            })
+            .collect();
         let compact = args.compact.unwrap_or(false);
         let fail_fast = args.fail_fast.unwrap_or(false);
         let client = self.client_for(&ctx);
@@ -1652,7 +1659,12 @@ mod tests {
         assert!(!raw.contains("\"anyOf\""), "schema must not use anyOf for Gemini/Antigravity compatibility");
         assert!(!raw.contains("\"oneOf\""), "schema must not use oneOf for Gemini/Antigravity compatibility");
         let parsed: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed[1]["inputSchema"]["properties"]["cmds"]["items"]["type"], "string");
         for tool in &parsed {
+            let props = tool["inputSchema"]["properties"].as_object().unwrap();
+            for alias in ["command", "CommandLine", "commands", "items", "session_id"] {
+                assert!(!props.contains_key(alias), "unexpected schema property {alias}");
+            }
             assert_eq!(
                 tool["_meta"]["anthropic/alwaysLoad"],
                 serde_json::Value::Bool(true),
@@ -3202,5 +3214,151 @@ mod tests {
             .unwrap()
             .id
             .is_none());
+    }
+
+    #[test]
+    fn mcp_parameter_aliases_reject_duplicates_and_invalid_entries() {
+        use serde_json::json;
+
+        let r1: RunArgs = serde_json::from_value(json!({"command": "echo hi"})).unwrap();
+        assert_eq!(r1.cmd, "echo hi");
+        let r2: RunArgs = serde_json::from_value(json!({"CommandLine": "git status"})).unwrap();
+        assert_eq!(r2.cmd, "git status");
+        assert!(serde_json::from_value::<RunArgs>(json!({"cmd": "a", "command": "b"})).is_err());
+
+        let b1: RunBatchArgs =
+            serde_json::from_value(json!({"commands": ["echo a", "echo b"]})).unwrap();
+        assert_eq!(b1.cmds.as_ref().map(Vec::len), Some(2));
+        let b2: RunBatchArgs = serde_json::from_value(json!({"items": ["echo c"]})).unwrap();
+        assert_eq!(b2.cmds.as_ref().map(Vec::len), Some(1));
+        let b3: RunBatchArgs = serde_json::from_value(json!({
+            "cmds": [
+                "echo plain",
+                {"cmd": "echo obj", "cwd": "/tmp"},
+                {"command": "echo aliased"}
+            ]
+        }))
+        .unwrap();
+        let entries = b3.cmds.unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(matches!(&entries[0], CmdOrJob::Cmd(s) if s == "echo plain"));
+        assert!(matches!(
+            &entries[1],
+            CmdOrJob::Job(j) if j.cmd == "echo obj" && j.cwd.as_deref() == Some("/tmp")
+        ));
+        assert!(matches!(&entries[2], CmdOrJob::Job(j) if j.cmd == "echo aliased"));
+        assert!(
+            serde_json::from_value::<RunBatchArgs>(json!({"cmds": ["a"], "commands": ["b"]}))
+                .is_err()
+        );
+
+        let s1: SessionArgs =
+            serde_json::from_value(json!({"action": "start", "command": "echo s"})).unwrap();
+        assert_eq!(s1.cmd.as_deref(), Some("echo s"));
+        let s2: SessionArgs =
+            serde_json::from_value(json!({"action": "read", "session_id": "s1"})).unwrap();
+        assert_eq!(s2.id.as_deref(), Some("s1"));
+        assert!(
+            serde_json::from_value::<SessionArgs>(json!({"action": "read", "id": "s1", "session_id": "s2"}))
+                .is_err()
+        );
+
+        for invalid in [json!([42]), json!([{}]), json!([{"cmd": "a", "command": "b"}])] {
+            assert!(serde_json::from_value::<RunBatchArgs>(json!({"cmds": invalid})).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_wire_tools_call_accepts_parameter_aliases() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let metrics_file = std::env::temp_dir().join(format!(
+            "fastsh-alias-wire-{}-{}.jsonl",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mcp = FastshMcp::with_metrics_path(None, metrics_file.clone());
+        let writer = mcp.metrics_writer.clone();
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let svc = mcp.serve(server_io).await.unwrap();
+            let _ = svc.waiting().await;
+        });
+
+        let (r, mut w) = tokio::io::split(client_io);
+        let mut reader = BufReader::new(r);
+
+        let msgs = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"command":"echo run_alias_ok"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run","arguments":{"CommandLine":"echo cl_alias_ok"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_batch","arguments":{"commands":["echo batch_a","echo batch_b"]}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run_batch","arguments":{"items":["echo items_ok"]}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":["echo str_ok",{"id":"first","cmd":"echo obj_ok"},{"command":"echo obj_alias_ok","after":["first"]}],"jobs":[{"CommandLine":"echo job_ok"}]}}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"session","arguments":{"action":"start","command":"echo sess_alias_ok"}}}"#,
+        ];
+        for m in msgs {
+            w.write_all(m.as_bytes()).await.unwrap();
+            w.write_all(b"\n").await.unwrap();
+        }
+        w.flush().await.unwrap();
+
+        let mut resps = Vec::new();
+        for _ in 0..7 {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            resps.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
+        }
+
+        for (id, expected) in [
+            (2, "run_alias_ok"),
+            (3, "cl_alias_ok"),
+            (4, "batch_b"),
+            (5, "items_ok"),
+            (6, "str_ok"),
+            (6, "obj_ok"),
+            (6, "obj_alias_ok"),
+            (6, "job_ok"),
+        ] {
+            let resp = resps.iter().find(|v| v["id"] == id).unwrap();
+            assert_ne!(resp["result"]["isError"], true, "call {id} failed: {resp}");
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(expected), "call {id} missing {expected}: {text}");
+        }
+
+        let start_resp = resps.iter().find(|v| v["id"] == 7).unwrap();
+        assert_ne!(start_resp["result"]["isError"], true, "session start failed: {start_resp}");
+        let start_text = start_resp["result"]["content"][0]["text"].as_str().unwrap();
+        let sess_id = start_text
+            .split_whitespace()
+            .skip_while(|w| *w != "session")
+            .nth(1)
+            .expect("missing session id in start output");
+        let kill_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {"name": "session", "arguments": {"action": "kill", "session_id": sess_id}}
+        });
+        w.write_all(kill_req.to_string().as_bytes()).await.unwrap();
+        w.write_all(b"\n").await.unwrap();
+        w.flush().await.unwrap();
+
+        let mut kill_line = String::new();
+        reader.read_line(&mut kill_line).await.unwrap();
+        let kill_resp: serde_json::Value = serde_json::from_str(&kill_line).unwrap();
+        assert_ne!(kill_resp["result"]["isError"], true, "session kill failed: {kill_resp}");
+
+        drop(w);
+        drop(reader);
+        server_task.await.unwrap();
+        writer.shutdown();
+        let _ = std::fs::remove_file(&metrics_file);
+        let _ = std::fs::remove_file(metrics_file.with_extension("jsonl.lock"));
     }
 }
